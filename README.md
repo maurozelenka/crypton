@@ -1,6 +1,10 @@
 <div align="center">
   <img src="client/public/logo.png" alt="Crypton Logo" width="84" />
   <h1>Crypton</h1>
+  <p>
+    <a href="https://github.com/maurozelenka/crypton/actions/workflows/ci.yml"><img src="https://github.com/maurozelenka/crypton/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/maurozelenka/crypton/releases/latest"><img src="https://img.shields.io/github/v/release/maurozelenka/crypton?color=dc2626" alt="Release" /></a>
+  </p>
   <p><strong>Local-first LLM arena &amp; studio.</strong></p>
   <p>242 uncensored models · Agentic tool-calling · Live Web Search · Side-by-side Arena · Single-binary Desktop App</p>
   <br />
@@ -25,6 +29,7 @@
 - **Context Window Control (`4K` to `32K`):** Override Ollama's default 4K context (`num_ctx`) directly from *Settings*.
 - **Rich Output & Reasoning Traces:** Collapsible `Thinking` / `Thought` blocks, syntax-highlighted code blocks, read-only terminal cards, diff views, sandboxed HTML/SVG previews, and Mermaid diagrams.
 - **Attachments & Voice Input:** Attach text, code, or image files from your browser, or dictate prompts using the Web Speech API.
+- **Export & Backup:** Export any conversation to clean Markdown (`.md`) from the top bar, or export/import full local JSON backups from *Settings*.
 - **Local-Only Security:** Bound strictly to `127.0.0.1:3005`. No remote shell, no arbitrary code execution, and no server-side file writes.
 
 ## Requirements

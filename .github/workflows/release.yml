@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Build frontend bundle
+        working-directory: client
+        run: |
+          npm install --legacy-peer-deps
+          npm run build
+
+      - name: Cross-compile standalone binaries
+        run: |
+          mkdir -p dist-release
+          GOOS=windows GOARCH=amd64 go build -ldflags="-s -w -H=windowsgui" -o dist-release/crypton-windows-amd64.exe ./cmd/crypton
+          GOOS=darwin  GOARCH=arm64 go build -ldflags="-s -w" -o dist-release/crypton-darwin-arm64 ./cmd/crypton
+          GOOS=darwin  GOARCH=amd64 go build -ldflags="-s -w" -o dist-release/crypton-darwin-amd64 ./cmd/crypton
+          GOOS=linux   GOARCH=amd64 go build -ldflags="-s -w" -o dist-release/crypton-linux-amd64 ./cmd/crypton
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist-release/*
