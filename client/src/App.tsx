@@ -8,6 +8,7 @@ import {
   ColumnsIcon,
   CopyIcon,
   CpuIcon,
+  DownloadSimpleIcon,
   FileTextIcon,
   GlobeIcon,
   MagnifyingGlassIcon,
@@ -21,6 +22,7 @@ import {
   ThumbsDownIcon,
   ThumbsUpIcon,
   TrashIcon,
+  UploadSimpleIcon,
   XIcon,
 } from "@phosphor-icons/react";
 import { Bubble, BubbleContent, BubbleGroup } from "@/components/kashy/bubble";
@@ -249,6 +251,7 @@ export default function App() {
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const recognitionRef = useRef<any>(null);
 
@@ -438,6 +441,77 @@ export default function App() {
       if (activeThreadId === id) setActiveThreadId(next[0]?.id ?? null);
       return next;
     });
+  };
+
+  const exportThreadMarkdown = () => {
+    if (!activeThread || activeThread.messages.length === 0) return;
+    const lines: string[] = [
+      `# ${activeThread.title || "Crypton Conversation"}`,
+      "",
+      `> Exported from Crypton on ${new Date().toISOString()}`,
+      "",
+    ];
+    for (const m of activeThread.messages) {
+      if (m.role === "user") {
+        lines.push(`## User (${m.timestamp})`, "", m.content, "");
+      } else if (m.compare) {
+        lines.push(`## Arena Comparison (${m.timestamp})`, "");
+        for (const br of m.compare) {
+          lines.push(`### ${br.model}`, "", br.content || "_No output_", "");
+        }
+      } else {
+        const tag = m.model ? ` · \`${m.model}\`` : "";
+        lines.push(`## Assistant${tag} (${m.timestamp})`, "", m.content, "");
+      }
+    }
+    const slug = (activeThread.title || "crypton-chat")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .slice(0, 48);
+    const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${slug || "crypton-chat"}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const exportAllBackupJson = () => {
+    const payload = {
+      app: "Crypton",
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      threads,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `crypton-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const importBackupJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      const incoming: Thread[] = Array.isArray(parsed?.threads)
+        ? parsed.threads
+        : Array.isArray(parsed)
+          ? parsed
+          : [];
+      if (!incoming.length) return;
+      setThreads((prev) => {
+        const existingIds = new Set(prev.map((t) => t.id));
+        const merged = [...incoming.filter((t) => t && t.id && !existingIds.has(t.id)), ...prev];
+        return merged;
+      });
+    } catch {}
   };
 
   const sendMessage = async (overrideText?: string) => {
@@ -973,7 +1047,18 @@ export default function App() {
             )}
           </div>
 
-          <div className="pointer-events-auto">
+          <div className="pointer-events-auto flex items-center gap-2">
+            {activeThread && activeThread.messages.length > 0 && (
+              <button
+                type="button"
+                onClick={exportThreadMarkdown}
+                title="Export conversation to Markdown (.md)"
+                className="interactive flex h-8 items-center gap-1.5 rounded-pill border border-white/[0.08] bg-black/50 px-3 text-xs text-fg-secondary backdrop-blur-md hover:border-white/[0.18] hover:text-white cursor-pointer"
+              >
+                <DownloadSimpleIcon className="size-3.5" />
+                Export .md
+              </button>
+            )}
             <GlassButton
               size="sm"
               material="clear"
@@ -1700,6 +1785,40 @@ export default function App() {
                   className="w-full rounded-xl border border-white/[0.08] bg-white/[0.03] p-3 text-sm text-fg outline-none focus:border-white/[0.2]"
                 />
               </label>
+
+              <div className="space-y-2 rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">
+                <div className="flex items-center justify-between text-xs text-fg-secondary">
+                  <span>Local Conversations Backup</span>
+                  <span className="font-mono text-[10.5px] text-fg-muted">
+                    {threads.length} thread{threads.length === 1 ? "" : "s"}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={exportAllBackupJson}
+                    className="interactive flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-3 py-1.5 text-xs text-white hover:border-red-500/40 hover:bg-red-500/10 cursor-pointer"
+                  >
+                    <DownloadSimpleIcon className="size-3.5" />
+                    Export JSON
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => backupInputRef.current?.click()}
+                    className="interactive flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-3 py-1.5 text-xs text-white hover:border-white/[0.25] hover:bg-white/[0.08] cursor-pointer"
+                  >
+                    <UploadSimpleIcon className="size-3.5" />
+                    Import JSON
+                  </button>
+                  <input
+                    ref={backupInputRef}
+                    type="file"
+                    accept="application/json,.json"
+                    onChange={importBackupJson}
+                    className="hidden"
+                  />
+                </div>
+              </div>
             </div>
             <div className="flex justify-end border-t border-white/[0.07] px-5 py-3">
               <button
