@@ -530,12 +530,16 @@ func main() {
 	mux.HandleFunc("/", srv.handleStatic)
 
 	addr := bindHost + ":" + port
+	url := "http://" + addr
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		log.Fatalf("Failed to bind %s: %v", addr, err)
+		// Already running on this port: just open a fresh desktop window and exit cleanly.
+		if !*noOpen {
+			openDesktopWindow(url)
+		}
+		return
 	}
 
-	url := "http://" + addr
 	fmt.Printf("\n  Crypton Desktop (Go) -> %s\n", url)
 	fmt.Printf("  Ollama target        -> %s (local only)\n", ollamaBase)
 	fmt.Printf("  Security             -> Loopback only, zero shell, zero file writes\n\n")
