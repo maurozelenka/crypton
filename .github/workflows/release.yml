@@ -37,6 +37,7 @@ jobs:
           GOOS=darwin  GOARCH=arm64 go build -ldflags="-s -w" -o dist-release/crypton-darwin-arm64 ./cmd/crypton
           GOOS=darwin  GOARCH=amd64 go build -ldflags="-s -w" -o dist-release/crypton-darwin-amd64 ./cmd/crypton
           GOOS=linux   GOARCH=amd64 go build -ldflags="-s -w" -o dist-release/crypton-linux-amd64 ./cmd/crypton
+          (cd dist-release && sha256sum crypton-* > SHA256SUMS.txt)
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

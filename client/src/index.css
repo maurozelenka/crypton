@@ -9,9 +9,20 @@ html,
 body,
 #root {
   height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+  position: fixed;
+  inset: 0;
   background: #000000;
   color: #f4f4f5;
   font-family: "Inter", system-ui, -apple-system, sans-serif;
+}
+
+* {
+  overscroll-behavior: none;
 }
 
 ::-webkit-scrollbar {
@@ -27,4 +38,48 @@ body,
 }
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.22);
+}
+
+/* React Bits-inspired Shiny Text for Hero highlight */
+@keyframes crypton-shiny-sweep {
+  0% { background-position: 180% 0; }
+  100% { background-position: -80% 0; }
+}
+.crypton-shiny-text {
+  background: linear-gradient(
+    110deg,
+    #ef4444 25%,
+    #fca5a5 48%,
+    #ffffff 50%,
+    #fca5a5 52%,
+    #ef4444 75%
+  );
+  background-size: 260% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: crypton-shiny-sweep 3.8s ease-in-out infinite;
+  filter: drop-shadow(0 0 18px rgba(239, 68, 68, 0.55));
+}
+
+/* React Bits-inspired Spotlight Card (zero re-renders via CSS vars) */
+.crypton-spotlight-card {
+  position: relative;
+  overflow: hidden;
+}
+.crypton-spotlight-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 220ms ease;
+  background: radial-gradient(
+    260px circle at var(--spot-x, 50%) var(--spot-y, 50%),
+    rgba(239, 68, 68, 0.14),
+    transparent 68%
+  );
+}
+.crypton-spotlight-card:hover::before {
+  opacity: 1;
 }

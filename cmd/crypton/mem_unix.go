@@ -4,12 +4,15 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"math"
 	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 func detectMemoryGB() (totalGb int, freeGb float64) {
@@ -55,4 +58,33 @@ func detectMemoryGB() (totalGb int, freeGb float64) {
 	totalGb = int(math.Round(totalKb / kibPerGib))
 	freeGb = math.Round((availKb/kibPerGib)*10) / 10
 	return totalGb, freeGb
+}
+
+var (
+	gpuOnce    sync.Once
+	cachedGPU  string
+	cachedVRAM int
+)
+
+func detectGPU() (name string, vramGb int) {
+	gpuOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+			cachedGPU = "Apple Silicon (Metal)"
+			return
+		}
+		cmd := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits")
+		if out, err := cmd.Output(); err == nil {
+			line := strings.TrimSpace(strings.Split(string(out), "\n")[0])
+			parts := strings.Split(line, ",")
+			if len(parts) >= 2 {
+				cachedGPU = strings.TrimSpace(parts[0])
+				if mb, err := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64); err == nil && mb > 0 {
+					cachedVRAM = int(math.Round(mb / 1024.0))
+				}
+			}
+		}
+	})
+	return cachedGPU, cachedVRAM
 }

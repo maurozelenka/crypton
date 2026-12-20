@@ -8,18 +8,59 @@ import {
 import { CodeDiffCard } from "@/components/uimaxxing/code-diff-card";
 import { TerminalCard } from "@/components/uimaxxing/terminal-card";
 
-function escapeInline(text: string): string {
+export type CitationSource = {
+  title: string;
+  url: string;
+  snippet: string;
+};
+
+function escapeHtml(text: string): string {
   return text
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
+    .replace(/"/g, "&quot;");
+}
+
+function stripEmojis(text: string): string {
+  return text
+    .replace(/[\p{Extended_Pictographic}\u{FE0F}\u{200D}]+/gu, "")
+    .replace(/ {2,}/g, " ");
+}
+
+function escapeInline(text: string, sources?: CitationSource[]): string {
+  let out = escapeHtml(stripEmojis(text))
     .replace(/`([^`]+)`/g, '<code class="rounded-md bg-white/[0.08] px-1.5 py-0.5 font-mono text-[0.86em] text-red-300">$1</code>')
     .replace(/\*\*([^*]+)\*\*/g, '<strong class="font-semibold text-white">$1</strong>')
     .replace(/\*([^*]+)\*/g, '<em class="italic text-zinc-200">$1</em>');
+
+  if (sources && sources.length > 0) {
+    out = out.replace(/\[(\d{1,2})\]/g, (full, numStr) => {
+      const idx = Number(numStr) - 1;
+      const src = sources[idx];
+      if (!src || !/^https?:\/\//i.test(src.url)) return full;
+      let host = src.url;
+      try {
+        host = new URL(src.url).hostname.replace(/^www\./, "");
+      } catch {}
+      const title = escapeHtml(src.title || host);
+      const safeUrl = escapeHtml(src.url);
+      const snippet = escapeHtml((src.snippet || "").slice(0, 150));
+      return (
+        `<span class="group/cite relative inline-block align-baseline mx-0.5">` +
+        `<a href="${safeUrl}" target="_blank" rel="noreferrer" class="inline-flex items-center rounded bg-red-600/20 px-1 py-0 font-mono text-[10.5px] text-red-300 border border-red-500/35 hover:bg-red-600/35 hover:text-white no-underline">${numStr}</a>` +
+        `<span class="pointer-events-none hidden group-hover/cite:block absolute bottom-full left-0 z-50 mb-1.5 w-64 rounded-xl border border-white/[0.12] bg-[#141418] p-2.5 text-left shadow-[0_16px_40px_-8px_rgba(0,0,0,0.95)]">` +
+        `<span class="block truncate text-[11.5px] font-semibold text-white">${title}</span>` +
+        `<span class="block truncate font-mono text-[10px] text-red-400/90 mt-0.5">${escapeHtml(host)}</span>` +
+        (snippet ? `<span class="mt-1 block text-[11px] leading-snug text-zinc-400">${snippet}</span>` : "") +
+        `</span></span>`
+      );
+    });
+  }
+  return out;
 }
 
-function highlightCode(code: string): string {
+export function highlightCode(code: string): string {
   const escaped = code
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -128,10 +169,12 @@ function CodeBlockCard({
 
 export function MarkdownRenderer({
   content,
+  sources,
   onPreviewHtml,
   onPreviewMermaid,
 }: {
   content: string;
+  sources?: CitationSource[];
   onPreviewHtml: (code: string) => void;
   onPreviewMermaid: (code: string) => void;
 }) {
@@ -184,6 +227,59 @@ export function MarkdownRenderer({
               const trimmed = block.trim();
               if (!trimmed) return null;
               const lines = trimmed.split("\n");
+              if (/^-{3,}$/.test(trimmed)) {
+                return <hr key={bIdx} className="my-2 border-white/[0.08]" />;
+              }
+              if (
+                lines.length >= 2 &&
+                lines[0].includes("|") &&
+                /^\|?[\s:-]+\|[\s|:-]*$/.test(lines[1].trim())
+              ) {
+                const parseRow = (row: string) =>
+                  row
+                    .trim()
+                    .replace(/^\|/, "")
+                    .replace(/\|$/, "")
+                    .split("|")
+                    .map((c) => c.trim());
+                const headers = parseRow(lines[0]);
+                const bodyRows = lines.slice(2).filter((l) => l.includes("|")).map(parseRow);
+                return (
+                  <div
+                    key={bIdx}
+                    className="my-2 overflow-x-auto rounded-xl border border-white/[0.08] bg-black/40"
+                  >
+                    <table className="w-full border-collapse text-left text-[12.5px]">
+                      <thead>
+                        <tr className="border-b border-white/[0.08] bg-white/[0.03]">
+                          {headers.map((h, hi) => (
+                            <th
+                              key={hi}
+                              className="px-3 py-2 font-semibold text-white"
+                              dangerouslySetInnerHTML={{ __html: escapeInline(h, sources) }}
+                            />
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {bodyRows.map((row, ri) => (
+                          <tr key={ri} className="border-b border-white/[0.05] last:border-b-0">
+                            {headers.map((_, ci) => (
+                              <td
+                                key={ci}
+                                className="px-3 py-1.5 text-zinc-200"
+                                dangerouslySetInnerHTML={{
+                                  __html: escapeInline(row[ci] ?? "", sources),
+                                }}
+                              />
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                );
+              }
               if (lines.every((l) => /^[-*]\s+/.test(l.trim()))) {
                 return (
                   <ul key={bIdx} className="list-disc space-y-1 pl-5 text-zinc-200">
@@ -191,7 +287,7 @@ export function MarkdownRenderer({
                       <li
                         key={lIdx}
                         dangerouslySetInnerHTML={{
-                          __html: escapeInline(l.trim().replace(/^[-*]\s+/, "")),
+                          __html: escapeInline(l.trim().replace(/^[-*]\s+/, ""), sources),
                         }}
                       />
                     ))}
@@ -204,7 +300,7 @@ export function MarkdownRenderer({
                   <h3
                     key={bIdx}
                     className="pt-1 text-[15px] font-semibold tracking-tight text-white"
-                    dangerouslySetInnerHTML={{ __html: escapeInline(heading) }}
+                    dangerouslySetInnerHTML={{ __html: escapeInline(heading, sources) }}
                   />
                 );
               }
@@ -213,7 +309,7 @@ export function MarkdownRenderer({
                   key={bIdx}
                   className="text-zinc-200"
                   dangerouslySetInnerHTML={{
-                    __html: lines.map(escapeInline).join("<br />"),
+                    __html: lines.map((line) => escapeInline(line, sources)).join("<br />"),
                   }}
                 />
               );

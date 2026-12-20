@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -13,9 +14,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/maurozelenka/crypton"
@@ -31,6 +34,7 @@ type Server struct {
 	distDir    string
 	embeddedFS fs.FS
 	httpClient *http.Client
+	engine     *NativeEngine
 }
 
 func sendJSON(w http.ResponseWriter, status int, payload any) {
@@ -63,21 +67,47 @@ func isValidHTTPURL(u string) bool {
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	req, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, ollamaBase+"/api/tags", nil)
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		sendJSON(w, http.StatusOK, map[string]bool{"connected": false})
+	client := &http.Client{Timeout: 2 * time.Second}
+	ollamaOK := false
+	if resp, err := client.Do(req); err == nil {
+		ollamaOK = resp.StatusCode >= 200 && resp.StatusCode < 300
+		resp.Body.Close()
+	}
+	sendJSON(w, http.StatusOK, map[string]any{
+		"connected":       ollamaOK,
+		"nativeReady":     true,
+		"engineInstalled": s.engine.IsBinaryInstalled(),
+	})
+}
+
+func (s *Server) handleEngineWarmup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		sendJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
 		return
 	}
-	defer resp.Body.Close()
-	sendJSON(w, http.StatusOK, map[string]bool{"connected": resp.StatusCode >= 200 && resp.StatusCode < 300})
+	var body struct {
+		Model  string `json:"model"`
+		NumCtx int    `json:"numCtx"`
+	}
+	if err := readJSONBody(r, &body); err != nil || strings.TrimSpace(body.Model) == "" {
+		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing model"})
+		return
+	}
+	// Pre-load model asynchronously so UI stays instant while GPU warms up
+	go func(m string, ctxSize int) {
+		_ = s.engine.EnsureModelLoaded(context.Background(), m, ctxSize)
+	}(strings.TrimSpace(body.Model), body.NumCtx)
+	sendJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleHardware(w http.ResponseWriter, _ *http.Request) {
 	totalGb, freeGb := detectMemoryGB()
+	gpuName, vramGb := detectGPU()
 	sendJSON(w, http.StatusOK, map[string]any{
 		"totalRamGb": totalGb,
 		"freeRamGb":  freeGb,
+		"gpuName":    gpuName,
+		"vramGb":     vramGb,
 		"cpus":       runtime.NumCPU(),
 		"platform":   runtime.GOOS,
 		"runtime":    "go",
@@ -87,6 +117,18 @@ func (s *Server) handleHardware(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		if r.URL.Query().Get("provider") == "native" {
+			models, err := s.engine.ListModels()
+			if err != nil {
+				sendJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			sendJSON(w, http.StatusOK, map[string]any{
+				"models":          models,
+				"engineInstalled": s.engine.IsBinaryInstalled(),
+			})
+			return
+		}
 		req, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, ollamaBase+"/api/tags", nil)
 		client := &http.Client{Timeout: 5 * time.Second}
 		resp, err := client.Do(req)
@@ -106,10 +148,19 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 
 	case http.MethodDelete:
 		var body struct {
-			Name string `json:"name"`
+			Name     string `json:"name"`
+			Provider string `json:"provider"`
 		}
 		if err := readJSONBody(r, &body); err != nil || strings.TrimSpace(body.Name) == "" {
 			sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing model name"})
+			return
+		}
+		if body.Provider == "native" {
+			if err := s.engine.DeleteModel(strings.TrimSpace(body.Name)); err != nil {
+				sendJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			sendJSON(w, http.StatusOK, map[string]bool{"ok": true})
 			return
 		}
 		payload, _ := json.Marshal(map[string]string{"name": strings.TrimSpace(body.Name)})
@@ -200,10 +251,35 @@ func (s *Server) handlePull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Model string `json:"model"`
+		Model    string `json:"model"`
+		Provider string `json:"provider"`
 	}
 	if err := readJSONBody(r, &body); err != nil || strings.TrimSpace(body.Model) == "" {
 		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing model name"})
+		return
+	}
+	if body.Provider == "native" {
+		flusher, _ := w.(http.Flusher)
+		setSSEHeaders(w)
+		emit := func(status string, completed, total int64) {
+			msg, _ := json.Marshal(map[string]any{
+				"status":    status,
+				"completed": completed,
+				"total":     total,
+			})
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", msg)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if err := s.engine.PullModel(r.Context(), strings.TrimSpace(body.Model), emit); err != nil {
+			errMsg, _ := json.Marshal(map[string]any{"error": err.Error()})
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", errMsg)
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
 		return
 	}
 	payload, _ := json.Marshal(map[string]any{
@@ -269,6 +345,15 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		if m.Role == "user" || m.Role == "assistant" {
 			finalMessages = append(finalMessages, m)
 		}
+	}
+
+	if body.Provider == "native" {
+		if err := s.engine.EnsureModelLoaded(r.Context(), body.Model, body.NumCtx); err != nil {
+			sendJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
+		s.proxyOpenAIChat(w, r, s.engine.BaseURL(), "", body.Model, temp, finalMessages)
+		return
 	}
 
 	if body.Provider == "openai" {
@@ -516,15 +601,33 @@ func main() {
 		distDir:    distDir,
 		embeddedFS: embeddedDist,
 		httpClient: &http.Client{Timeout: 0},
+		engine:     &NativeEngine{},
 	}
+	defer srv.engine.Stop()
+	go func() {
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		<-sigCh
+		srv.engine.Stop()
+		os.Exit(0)
+	}()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/status", srv.handleStatus)
 	mux.HandleFunc("/api/hardware", srv.handleHardware)
+	mux.HandleFunc("/api/state", srv.handleState)
 	mux.HandleFunc("/api/models", srv.handleModels)
+	mux.HandleFunc("/api/engine/warmup", srv.handleEngineWarmup)
+	mux.HandleFunc("/api/catalog/live", srv.handleCatalogLive)
+	mux.HandleFunc("/api/catalog/synced", srv.handleCatalogSynced)
 	mux.HandleFunc("/api/openai/models", srv.handleOpenAIModels)
 	mux.HandleFunc("/api/pull", srv.handlePull)
 	mux.HandleFunc("/api/web-search", srv.handleWebSearch)
+	mux.HandleFunc("/api/pick-folder", srv.handlePickFolder)
+	mux.HandleFunc("/api/workspace/tree", srv.handleWorkspaceTree)
+	mux.HandleFunc("/api/workspace/read", srv.handleWorkspaceRead)
+	mux.HandleFunc("/api/workspace/clone", srv.handleWorkspaceClone)
+	mux.HandleFunc("/api/agent/approve", srv.handleAgentApprove)
 	mux.HandleFunc("/api/agent", srv.handleAgent)
 	mux.HandleFunc("/api/chat", srv.handleChat)
 	mux.HandleFunc("/", srv.handleStatic)
