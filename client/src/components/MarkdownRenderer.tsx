@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import {
   CheckIcon,
   CopyIcon,
+  DownloadSimpleIcon,
   GlobeIcon,
   GraphIcon,
 } from "@phosphor-icons/react";
@@ -86,7 +87,7 @@ export function highlightCode(code: string): string {
   });
 }
 
-function CodeBlockCard({
+const CodeBlockCard = memo(function CodeBlockCard({
   lang,
   code,
   onPreviewHtml,
@@ -103,6 +104,27 @@ function CodeBlockCard({
     await navigator.clipboard.writeText(code);
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
+  };
+
+  const handleDownload = () => {
+    const extMap: Record<string, string> = {
+      python: "py", py: "py", javascript: "js", js: "js", jsx: "jsx",
+      typescript: "ts", ts: "ts", tsx: "tsx", html: "html", css: "css",
+      json: "json", yaml: "yml", yml: "yml", bash: "sh", sh: "sh",
+      shell: "sh", powershell: "ps1", ps1: "ps1", go: "go", golang: "go",
+      rust: "rs", rs: "rs", c: "c", cpp: "cpp", java: "java", sql: "sql",
+      markdown: "md", md: "md", xml: "xml", svg: "svg", dockerfile: "Dockerfile",
+    };
+    const key = (lang || "").trim().toLowerCase();
+    const ext = extMap[key] || (key && /^[a-z0-9]+$/.test(key) ? key : "txt");
+    const filename = ext === "Dockerfile" ? "Dockerfile" : `snippet.${ext}`;
+    const blob = new Blob([code], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (
@@ -135,6 +157,15 @@ function CodeBlockCard({
           )}
           <button
             type="button"
+            onClick={handleDownload}
+            title="Download code as file"
+            className="interactive flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-1 text-[11px] text-fg-secondary hover:border-white/[0.2] hover:text-white cursor-pointer"
+          >
+            <DownloadSimpleIcon className="size-3.5" />
+            Save
+          </button>
+          <button
+            type="button"
             onClick={handleCopy}
             className="interactive flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-1 text-[11px] text-fg-secondary hover:border-white/[0.2] hover:text-white cursor-pointer"
           >
@@ -165,9 +196,9 @@ function CodeBlockCard({
       </div>
     </div>
   );
-}
+});
 
-export function MarkdownRenderer({
+export const MarkdownRenderer = memo(function MarkdownRenderer({
   content,
   sources,
   onPreviewHtml,
@@ -319,4 +350,4 @@ export function MarkdownRenderer({
       })}
     </div>
   );
-}
+});

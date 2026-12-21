@@ -1,5 +1,22 @@
 [
     {
+        "name": "hf.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:IQ2_XXS",
+        "label": "Meta Muse Glimmer 1.5 30B Uncensored (8GB)",
+        "rawName": "Muse-Glimmer-1.5-30B-Uncensored-IQ2_XXS",
+        "params": "30B",
+        "size": 7.4,
+        "ram": 8,
+        "ugi": null,
+        "score": 95,
+        "answers": "",
+        "thinking": false,
+        "vision": true,
+        "tools": true,
+        "bestPick": false,
+        "context": "128K",
+        "family": "llama"
+    },
+    {
         "name": "hf.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:IQ3_XXS",
         "label": "Meta Muse Glimmer 1.5 30B Uncensored (16GB)",
         "rawName": "Muse-Glimmer-1.5-30B-Uncensored-IQ3_XXS",

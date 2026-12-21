@@ -55,7 +55,7 @@ export function GlassSlider({
     <div className="relative flex h-7 w-full items-center">
       <div className="relative h-2 w-full overflow-hidden rounded-full border border-white/[0.1] bg-black/70">
         <div
-          className="h-full rounded-full bg-gradient-to-r from-red-800 to-red-500 shadow-[0_0_14px_rgba(239,68,68,0.8)]"
+          className="glass-track h-full rounded-full bg-gradient-to-r from-red-800 to-red-500 shadow-[0_0_14px_rgba(239,68,68,0.8)]"
           style={{ width: `${pct}%` }}
         />
       </div>
@@ -64,7 +64,7 @@ export function GlassSlider({
         style={{ left: `${pct}%` }}
       />
       <input
-        type="range"
+        type="range" aria-label="Temperature"
         min={min}
         max={max}
         step={step}
@@ -102,7 +102,7 @@ export function GlassTabs<T extends string | number>({
     >
       {/* Sliding glass lens indicator */}
       <div
-        className="pointer-events-none absolute inset-y-1 rounded-lg border border-red-400/40 bg-gradient-to-b from-red-500/35 to-red-700/25 shadow-[inset_0_1px_1px_rgba(255,255,255,0.28),0_0_16px_-4px_rgba(239,68,68,0.75)] transition-all duration-200"
+        className="glass-lens pointer-events-none absolute inset-y-1 rounded-lg border border-red-400/40 bg-gradient-to-b from-red-500/35 to-red-700/25 shadow-[inset_0_1px_1px_rgba(255,255,255,0.28),0_0_16px_-4px_rgba(239,68,68,0.75)] transition-all duration-200"
         style={{
           width: `calc(${100 / count}% - 4px)`,
           left: `calc(${(activeIdx * 100) / count}% + 2px)`,
@@ -114,7 +114,7 @@ export function GlassTabs<T extends string | number>({
           <button
             key={String(opt.value)}
             type="button"
-            onClick={() => onChange(opt.value)}
+            aria-pressed={isActive} onClick={() => onChange(opt.value)}
             className={cn(
               "relative z-10 rounded-lg py-1.5 text-center text-[11.5px] font-medium transition-colors cursor-pointer",
               isActive ? "text-white" : "text-zinc-400 hover:text-zinc-200",

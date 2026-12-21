@@ -15,6 +15,7 @@ export function SlideToConfirm({
   const [progress, setProgress] = useState(0);
   const [dragging, setDragging] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
+  const [armed, setArmed] = useState(false);
 
   const updateFromClientX = (clientX: number) => {
     const track = trackRef.current;
@@ -29,7 +30,10 @@ export function SlideToConfirm({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (confirmed) return;
+    if (confirmed || !e.isPrimary || e.button !== 0) return;
+    // A click at the end of the track must never authorize an action.
+    if (e.clientX - e.currentTarget.getBoundingClientRect().left > 40) return;
+    setArmed(false);
     e.currentTarget.setPointerCapture(e.pointerId);
     setDragging(true);
     updateFromClientX(e.clientX);
@@ -56,6 +60,18 @@ export function SlideToConfirm({
   return (
     <div
       ref={trackRef}
+      role="button"
+      tabIndex={confirmed ? -1 : 0}
+      aria-label={armed ? "Press Enter again to approve" : label}
+      onBlur={() => setArmed(false)}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") setArmed(false);
+        if (e.key !== "Enter" || e.repeat || confirmed || dragging) return;
+        e.preventDefault();
+        if (!armed) return setArmed(true);
+        setConfirmed(true);
+        onConfirm();
+      }}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
@@ -88,7 +104,7 @@ export function SlideToConfirm({
         className="pointer-events-none relative z-10 w-full text-center font-sans text-[11.5px] font-medium tracking-wide text-zinc-200"
         style={{ opacity: confirmed ? 1 : Math.max(0.25, 1 - progress * 1.1) }}
       >
-        {confirmed ? "Approved" : label}
+        {confirmed ? "Approved" : armed ? "Enter again to approve" : label}
       </span>
 
       {/* Liquid glass draggable thumb */}

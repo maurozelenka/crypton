@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -22,19 +23,24 @@ import (
 const nativeLlamaPort = 11435
 
 type NativeEngine struct {
-	mu          sync.Mutex
-	cmd         *exec.Cmd
-	loadedPath  string
-	loadedCtx   int
-	stderrBuf   bytes.Buffer
+	mu         sync.Mutex
+	cmd        *exec.Cmd
+	done       chan struct{}
+	plan       inferencePlan
+	loadedPath string
+	loadedCtx  int
+	idle       *time.Timer
+	users      int
+	available  chan struct{}
 }
 
 type nativeModelMeta struct {
-	Name       string    `json:"name"`
-	Repo       string    `json:"repo"`
-	Filename   string    `json:"filename"`
-	Size       int64     `json:"size"`
-	ModifiedAt time.Time `json:"modified_at"`
+	Name         string    `json:"name"`
+	Repo         string    `json:"repo"`
+	Filename     string    `json:"filename"`
+	ExternalPath string    `json:"external_path,omitempty"`
+	Size         int64     `json:"size"`
+	ModifiedAt   time.Time `json:"modified_at"`
 }
 
 func cryptonBaseDataDir() (string, error) {
@@ -105,11 +111,18 @@ func (e *NativeEngine) Stop() {
 }
 
 func (e *NativeEngine) stopLocked() {
+	e.cancelIdleLocked()
 	if e.cmd != nil && e.cmd.Process != nil {
 		_ = e.cmd.Process.Kill()
-		_, _ = e.cmd.Process.Wait()
+		if e.done != nil {
+			<-e.done
+		} else {
+			_ = e.cmd.Wait()
+		}
 	}
 	e.cmd = nil
+	e.done = nil
+	e.plan = inferencePlan{}
 	e.loadedPath = ""
 	e.loadedCtx = 0
 }
@@ -545,6 +558,40 @@ func (e *NativeEngine) PullModel(ctx context.Context, modelName string, emit fun
 	return nil
 }
 
+func (e *NativeEngine) ImportLocalGGUF(ggufPath string) (string, error) {
+	clean := filepath.Clean(strings.TrimSpace(ggufPath))
+	if !strings.HasSuffix(strings.ToLower(clean), ".gguf") {
+		return "", fmt.Errorf("selected file must be a .gguf model")
+	}
+	info, err := os.Stat(clean)
+	if err != nil || info.IsDir() {
+		return "", fmt.Errorf("model file not found")
+	}
+	if err := scanGGUFChatTemplate(clean); err != nil {
+		return "", err
+	}
+	dir, err := cryptonModelsDir()
+	if err != nil {
+		return "", err
+	}
+	base := filepath.Base(clean)
+	displayName := strings.TrimSuffix(base, filepath.Ext(base))
+	metaFile := filepath.Join(dir, safeModelFilename(displayName)+".link.json")
+	meta := nativeModelMeta{
+		Name:         displayName,
+		Repo:         "local-file",
+		Filename:     base,
+		ExternalPath: clean,
+		Size:         info.Size(),
+		ModifiedAt:   info.ModTime().UTC(),
+	}
+	b, _ := json.MarshalIndent(meta, "", "  ")
+	if err := os.WriteFile(metaFile, b, 0o644); err != nil {
+		return "", err
+	}
+	return displayName, nil
+}
+
 func (e *NativeEngine) ListModels() ([]map[string]any, error) {
 	dir, err := cryptonModelsDir()
 	if err != nil {
@@ -555,11 +602,38 @@ func (e *NativeEngine) ListModels() ([]map[string]any, error) {
 		return []map[string]any{}, nil
 	}
 	out := make([]map[string]any, 0)
+	seen := make(map[string]bool)
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".gguf") {
+		if entry.IsDir() {
 			continue
 		}
+		lower := strings.ToLower(entry.Name())
 		fullPath := filepath.Join(dir, entry.Name())
+		if strings.HasSuffix(lower, ".link.json") {
+			if raw, err := os.ReadFile(fullPath); err == nil {
+				var meta nativeModelMeta
+				if json.Unmarshal(raw, &meta) == nil && meta.Name != "" && meta.ExternalPath != "" {
+					if info, err := os.Stat(meta.ExternalPath); err == nil && !info.IsDir() {
+						if !seen[strings.ToLower(meta.Name)] {
+							seen[strings.ToLower(meta.Name)] = true
+							out = append(out, map[string]any{
+								"name":        meta.Name,
+								"size":        info.Size(),
+								"modified_at": info.ModTime().UTC().Format(time.RFC3339),
+								"details": map[string]string{
+									"format": "gguf",
+									"family": "llama.cpp",
+								},
+							})
+						}
+					}
+				}
+			}
+			continue
+		}
+		if !strings.HasSuffix(lower, ".gguf") {
+			continue
+		}
 		info, err := entry.Info()
 		if err != nil {
 			continue
@@ -571,6 +645,10 @@ func (e *NativeEngine) ListModels() ([]map[string]any, error) {
 				displayName = meta.Name
 			}
 		}
+		if seen[strings.ToLower(displayName)] {
+			continue
+		}
+		seen[strings.ToLower(displayName)] = true
 		out = append(out, map[string]any{
 			"name":        displayName,
 			"size":        info.Size(),
@@ -598,10 +676,25 @@ func (e *NativeEngine) findGGUFPath(modelName string) (string, error) {
 	}
 	target := strings.TrimSpace(modelName)
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".gguf") {
+		if entry.IsDir() {
 			continue
 		}
+		lower := strings.ToLower(entry.Name())
 		fullPath := filepath.Join(dir, entry.Name())
+		if strings.HasSuffix(lower, ".link.json") {
+			if raw, err := os.ReadFile(fullPath); err == nil {
+				var meta nativeModelMeta
+				if json.Unmarshal(raw, &meta) == nil && strings.EqualFold(meta.Name, target) && meta.ExternalPath != "" {
+					if _, err := os.Stat(meta.ExternalPath); err == nil {
+						return meta.ExternalPath, nil
+					}
+				}
+			}
+			continue
+		}
+		if !strings.HasSuffix(lower, ".gguf") {
+			continue
+		}
 		if strings.EqualFold(entry.Name(), target) || strings.EqualFold(strings.TrimSuffix(entry.Name(), ".gguf"), target) {
 			return fullPath, nil
 		}
@@ -622,6 +715,10 @@ func (e *NativeEngine) DeleteModel(modelName string) error {
 	}
 	e.mu.Lock()
 	if e.loadedPath == ggufPath {
+		if e.users > 0 {
+			e.mu.Unlock()
+			return fmt.Errorf("model is currently in use")
+		}
 		e.stopLocked()
 	}
 	e.mu.Unlock()
@@ -676,98 +773,193 @@ func scanGGUFChatTemplate(ggufPath string) error {
 	return nil
 }
 
-// EnsureModelLoaded starts llama-server silently in the background with the requested GGUF.
-func (e *NativeEngine) EnsureModelLoaded(ctx context.Context, modelName string, numCtx int) error {
-	if numCtx < 2048 || numCtx > 65536 {
-		numCtx = 8192
+func (e *NativeEngine) exitedLocked() bool {
+	select {
+	case <-e.done:
+		return true
+	default:
+		return false
 	}
-	ggufPath, err := e.findGGUFPath(modelName)
-	if err != nil {
-		return err
-	}
-	if err := scanGGUFChatTemplate(ggufPath); err != nil {
-		return err
-	}
-	binPath, err := llamaServerBinaryPath()
-	if err != nil {
-		return err
-	}
-	if _, err := os.Stat(binPath); err != nil {
-		return fmt.Errorf("Crypton Native Engine not installed yet — click Install on a model first")
-	}
+}
 
+func (e *NativeEngine) currentPlan() inferencePlan {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-
-	if e.loadedPath == ggufPath && e.loadedCtx == numCtx && e.cmd != nil && e.isHealthy() {
-		return nil
+	if e.exitedLocked() {
+		return inferencePlan{}
 	}
+	return e.plan
+}
 
-	e.stopLocked()
-	e.stderrBuf.Reset()
+func (e *NativeEngine) acquireModel(ctx context.Context, model string, requested int) error {
+	return e.acquire(ctx, model, requested, false)
+}
 
-	physThreads := runtime.NumCPU() / 2
-	if physThreads < 4 {
-		physThreads = runtime.NumCPU()
+// A single llama.cpp slot serves one conversation at a time. Specialists
+// borrow their parent's lease. Background loads never evict a running model.
+func (e *NativeEngine) acquire(ctx context.Context, model string, requested int, warm bool) error {
+	if requested < 2048 || requested > 65536 {
+		requested = 8192
 	}
-	if physThreads < 1 {
-		physThreads = 4
-	}
-	// Cap thinking budget so reasoning models never loop for 10+ minutes and exhaust numCtx with empty output.
-	thinkBudget := 1536
-	if numCtx <= 4096 {
-		thinkBudget = 1024
-	}
-
-	args := []string{
-		"-m", ggufPath,
-		"--host", "127.0.0.1",
-		"--port", fmt.Sprintf("%d", nativeLlamaPort),
-		"-c", fmt.Sprintf("%d", numCtx),
-		"--jinja",
-		"-ngl", "auto",
-		"-t", fmt.Sprintf("%d", physThreads),
-		"-fa", "on",
-		"--cache-type-k", "q8_0",
-		"--cache-type-v", "q8_0",
-		"--parallel", "1",
-		"--reasoning-budget", fmt.Sprintf("%d", thinkBudget),
-		"--reasoning-budget-message", "\nEnough thinking, I will now write the clear final answer.\n",
-		"--no-reasoning-preserve",
-	}
-	cmd := exec.Command(binPath, args...)
-	cmd.Dir = filepath.Dir(binPath)
-	cmd.Stderr = &e.stderrBuf
-	hideCmdWindow(cmd)
-
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("failed to start llama-server: %w", err)
-	}
-	e.cmd = cmd
-	e.loadedPath = ggufPath
-	e.loadedCtx = numCtx
-
-	// Wait for /health to become ready (up to 90s for larger models)
-	deadline := time.Now().Add(90 * time.Second)
-	for time.Now().Before(deadline) {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-		if e.isHealthy() {
+	if warm {
+		if !e.mu.TryLock() {
 			return nil
 		}
-		time.Sleep(300 * time.Millisecond)
+	} else {
+		e.mu.Lock()
 	}
+	defer e.mu.Unlock()
+	for e.users > 0 {
+		if warm {
+			return nil
+		}
+		ready := e.available
+		e.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-ready:
+		}
+		e.mu.Lock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if warm && e.cmd != nil && !e.exitedLocked() {
+		return nil
+	}
+	if e.exitedLocked() {
+		e.stopLocked()
+	}
+	reuse := e.cmd != nil && (model == e.plan.Model || model == autoModel && e.plan.automatic) && requested == e.plan.requested && e.isHealthy()
+	if !reuse {
+		bin, err := llamaServerBinaryPath()
+		if err != nil {
+			return err
+		}
+		if !e.IsBinaryInstalled() {
+			return fmt.Errorf("install the native engine first")
+		}
+		automatic := model == autoModel
+		if !automatic {
+			if _, err = e.findGGUFPath(model); err != nil {
+				return err
+			}
+		}
+		e.stopLocked()
+		h := inspectResources(ctx, bin)
+		if automatic {
+			models, err := e.ListModels()
+			if err != nil {
+				return err
+			}
+			model, err = chooseModel(models, h.budget())
+			if err != nil {
+				return err
+			}
+		}
+		path, err := e.findGGUFPath(model)
+		if err != nil {
+			return err
+		}
+		if err = scanGGUFChatTemplate(path); err != nil {
+			return err
+		}
+		size, blocks, err := modelShape(path)
+		if err != nil {
+			return err
+		}
+		p := planInference(h, size, blocks, requested)
+		p.Model = model
+		p.automatic = automatic
+		if warm && p.Tight {
+			return nil
+		}
+		if err = e.startLocked(ctx, bin, path, p); err != nil {
+			if ctx.Err() != nil || p.Device == "none" || err == errEngineBusy {
+				return err
+			}
+			first := err
+			p.Recovery = true
+			p.Context = min(4096, p.Context)
+			p.Batch = 128
+			p.Device = "none"
+			p.Layers = "0"
+			p.GPU = ""
+			p.Tight = true
+			if err = e.startLocked(ctx, bin, path, p); err != nil {
+				return fmt.Errorf("%v; CPU retry: %w", first, err)
+			}
+		}
+	}
+	e.cancelIdleLocked()
+	e.plan.ShortIdle = false
+	e.users = 1
+	e.available = make(chan struct{})
+	if warm {
+		e.releaseLocked()
+	}
+	return nil
+}
 
-	errTail := strings.TrimSpace(e.stderrBuf.String())
-	if len(errTail) > 300 {
-		errTail = errTail[len(errTail)-300:]
+var errEngineBusy = fmt.Errorf("port %d is in use, close the other llama-server or Crypton instance", nativeLlamaPort)
+
+func (e *NativeEngine) startLocked(ctx context.Context, bin, path string, p inferencePlan) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	e.stopLocked()
-	if errTail != "" {
-		return fmt.Errorf("llama-server failed to load model: %s", errTail)
+	addr := fmt.Sprintf("127.0.0.1:%d", nativeLlamaPort)
+	if conn, err := net.DialTimeout("tcp4", addr, 150*time.Millisecond); err == nil {
+		conn.Close()
+		return errEngineBusy
 	}
-	return fmt.Errorf("llama-server timed out loading model")
+	ln, err := net.Listen("tcp4", addr)
+	if err != nil {
+		return errEngineBusy
+	}
+	ln.Close()
+	var diagnostics logTail
+	cmd := exec.Command(bin, p.args(path)...)
+	cmd.Dir = filepath.Dir(bin)
+	cmd.Stderr = &diagnostics
+	hideCmdWindow(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	cleanup, err := supervise(cmd)
+	if err != nil {
+		cmd.Process.Kill()
+		cmd.Wait()
+		return err
+	}
+	done := make(chan struct{})
+	e.done = done
+	e.cmd = cmd
+	e.loadedPath = path
+	e.loadedCtx = p.Context
+	e.plan = p
+	go func() { cmd.Wait(); cleanup(); close(done) }()
+	deadline := time.NewTimer(150 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(300 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			e.stopLocked()
+			return ctx.Err()
+		case <-deadline.C:
+			e.stopLocked()
+			return fmt.Errorf("llama-server timed out loading %s", p.Model)
+		case <-done:
+			e.stopLocked()
+			return fmt.Errorf("llama-server exited while loading %s: %s", p.Model, strings.TrimSpace(string(diagnostics)))
+		case <-tick.C:
+			if e.isHealthy() && !e.exitedLocked() {
+				return nil
+			}
+		}
+	}
 }

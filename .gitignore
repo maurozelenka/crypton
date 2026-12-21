@@ -17,3 +17,7 @@ __pycache__/
 *.pyc
 crypton.exe
 /crypton
+
+# Local scratch & promo renders
+build/
+promo/

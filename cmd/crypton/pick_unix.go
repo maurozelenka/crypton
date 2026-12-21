@@ -22,3 +22,17 @@ func pickFolderOS(ctx context.Context) (string, error) {
 	}
 	return strings.TrimSpace(string(out)), nil
 }
+
+func pickGGUFFileOS(ctx context.Context) (string, error) {
+	var cmd *exec.Cmd
+	if runtime.GOOS == "darwin" {
+		cmd = exec.CommandContext(ctx, "osascript", "-e", `POSIX path of (choose file of type {"gguf"} with prompt "Select a local .gguf model file for Crypton")`)
+	} else {
+		cmd = exec.CommandContext(ctx, "zenity", "--file-selection", "--file-filter=*.gguf", "--title=Select local GGUF model for Crypton")
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}

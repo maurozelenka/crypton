@@ -10,8 +10,10 @@ Crypton is engineered for local inference, code auditing, and security research 
    - Zero analytics, crash telemetry, or account sign-in are included.
 
 2. **Human-in-the-Loop Coding Agent (No Auto-Approve Mode)**:
-   - Read-only workspace tools (`list_files`, `read_file`, `search_files`) are strictly confined to the user-selected folder via path-traversal validation (`safeWorkspacePath`).
-   - Mutating actions (`write_file`, `run_command`) can never execute automatically. Every write or shell command pauses execution, displays a line-by-line colored diff or exact command string, and requires an explicit manual **Slide to Confirm** gesture.
+   - The agent checks project-relative paths and restricts Plan mode and specialists from requesting mutations. Project specialists can inspect local source files. The main agent also has web tools.
+   - Agent requests for `edit_file`, `write_file`, `run_command` and MCP calls display the proposed operation and require approval via the slider or two Enter presses. MCP calls transmit their arguments to the selected endpoint. Use trusted tools and avoid sharing credentials or private project data.
+   - The editor, Git panel and manual terminal act on the user's direct input. Shell commands run with the current account's permissions and can affect files outside the project. Git can execute configured hooks and filters. Only open trusted repositories.
+   - The local HTTP service assumes a trusted computer. Same-origin checks help limit browser access, but local clients are not authenticated. Project notes, command output and chat history may persist locally.
 
 3. **Supply-Chain Protection Against Poisoned GGUF Models**:
    - **GGUF `chat_template` Scanner**: Before `llama-server` loads any local `.gguf` file, Crypton inspects the GGUF metadata header (`tokenizer.chat_template`) and aborts loading if shell-execution or remote-download payloads (`powershell`, `Invoke-WebRequest`, `cmd.exe`, `curl http`, `wget http`, `certutil`, `mshta`, `/bin/sh -c`, `base64 -d`) are detected.

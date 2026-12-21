@@ -30,6 +30,9 @@ var skipDirs = map[string]bool{
 }
 
 func safeWorkspacePath(root, rel string) (string, error) {
+	if strings.TrimSpace(root) == "" {
+		return "", fmt.Errorf("no workspace selected")
+	}
 	absRoot, err := filepath.Abs(strings.TrimSpace(root))
 	if err != nil {
 		return "", err
@@ -38,11 +41,28 @@ func safeWorkspacePath(root, rel string) (string, error) {
 	if err != nil || !info.IsDir() {
 		return "", fmt.Errorf("workspace folder does not exist")
 	}
+	absRoot, err = filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return "", err
+	}
 	cleanRel := strings.TrimSpace(rel)
 	if cleanRel == "" || cleanRel == "." || cleanRel == "/" {
 		return absRoot, nil
 	}
-	target := filepath.Join(absRoot, filepath.Clean(cleanRel))
+	if !filepath.IsLocal(cleanRel) || (runtime.GOOS == "windows" && strings.Contains(cleanRel, ":")) {
+		return "", fmt.Errorf("expected a relative project path")
+	}
+	target := absRoot
+	for _, part := range strings.Split(filepath.Clean(cleanRel), string(filepath.Separator)) {
+		target = filepath.Join(target, part)
+		entry, statErr := os.Lstat(target)
+		if statErr != nil && !os.IsNotExist(statErr) {
+			return "", statErr
+		}
+		if entry != nil && entry.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("symbolic links are not supported")
+		}
+	}
 	absTarget, err := filepath.Abs(target)
 	if err != nil {
 		return "", err
@@ -64,7 +84,7 @@ func workspaceListFiles(root, subdir string) (string, string) {
 	const maxEntries = 120
 
 	_ = filepath.WalkDir(base, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
+		if walkErr != nil || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		if d.IsDir() {
@@ -143,7 +163,7 @@ func workspaceSearchFiles(root, query string) (string, string) {
 	const maxMatches = 30
 
 	_ = filepath.WalkDir(absRoot, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
+		if walkErr != nil || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		if d.IsDir() {
@@ -234,7 +254,7 @@ func (s *Server) handleWorkspaceTree(w http.ResponseWriter, r *http.Request) {
 	files := make([]string, 0, 64)
 	const maxFiles = 200
 	_ = filepath.WalkDir(absRoot, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
+		if walkErr != nil || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		if d.IsDir() {
@@ -280,58 +300,17 @@ func (s *Server) handleWorkspaceRead(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func workspaceWriteFile(root, relPath, content string) (string, string) {
-	target, err := safeWorkspacePath(root, relPath)
-	if err != nil {
-		return "Error: " + err.Error(), "Invalid path"
-	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return "Error creating directories: " + err.Error(), "Mkdir error"
-	}
-	if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
-		return "Error writing file: " + err.Error(), "Write error"
-	}
-	lines := strings.Count(content, "\n") + 1
-	return fmt.Sprintf("Successfully wrote %s (%d bytes, %d lines).", relPath, len(content), lines),
-		fmt.Sprintf("Wrote %d lines", lines)
+// Drain both pipes even after reaching the display limit, without growing memory.
+type terminalOutput struct {
+	buf       bytes.Buffer
+	truncated bool
 }
 
-func workspaceRunCommand(ctx context.Context, root, command string) (string, string) {
-	absRoot, err := safeWorkspacePath(root, "")
-	if err != nil {
-		return "Error: " + err.Error(), "Invalid workspace"
-	}
-	cmdStr := strings.TrimSpace(command)
-	if cmdStr == "" {
-		return "Error: empty command", "Empty command"
-	}
-	runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.CommandContext(runCtx, "powershell", "-NoProfile", "-Command", cmdStr)
-	} else {
-		cmd = exec.CommandContext(runCtx, "sh", "-c", cmdStr)
-	}
-	cmd.Dir = absRoot
-
-	var outBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &outBuf
-
-	runErr := cmd.Run()
-	output := outBuf.String()
-	if len(output) > 12000 {
-		output = output[:12000] + "\n... [output truncated]"
-	}
-	if runErr != nil {
-		return fmt.Sprintf("Exit error: %v\nOutput:\n%s", runErr, output), "Exit non-zero"
-	}
-	if strings.TrimSpace(output) == "" {
-		return "(Command exited with code 0, no output)", "Exit 0"
-	}
-	return output, "Exit 0"
+func (out *terminalOutput) Write(p []byte) (int, error) {
+	n := min(len(p), 12000-out.buf.Len())
+	out.buf.Write(p[:n])
+	out.truncated = out.truncated || n < len(p)
+	return len(p), nil
 }
 
 func (s *Server) handleWorkspaceClone(w http.ResponseWriter, r *http.Request) {

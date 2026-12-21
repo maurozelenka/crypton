@@ -86,3 +86,20 @@ func detectGPU() (name string, vramGb int) {
 	})
 	return cachedGPU, cachedVRAM
 }
+
+func detectFreeVRAMGB() float64 {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits")
+	hideCmdWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return 0
+	}
+	line := strings.TrimSpace(strings.Split(string(out), "\n")[0])
+	mb, err := strconv.ParseFloat(line, 64)
+	if err != nil || mb <= 0 {
+		return 0
+	}
+	return math.Round((mb/1024.0)*10) / 10
+}

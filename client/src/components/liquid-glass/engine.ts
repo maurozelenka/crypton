@@ -2641,7 +2641,7 @@ function createEngine(): GlassEngine | null {
       st.width = `${m.width}px`
       st.height = `${m.height}px`
     }
-    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const dpr = Math.min(window.devicePixelRatio || 1, reduced.matches ? 1 : 1.5)
     const devW = Math.max(2, Math.round(m.width * dpr))
     const devH = Math.max(2, Math.round(m.height * dpr))
     if (v.canvas.width !== devW || v.canvas.height !== devH) {
@@ -3088,7 +3088,7 @@ function createEngine(): GlassEngine | null {
   let last = 0
   const frame = (now: number) => {
     raf = 0
-    if (dead) return
+    if (dead || document.hidden) return
     const dt = last ? Math.min((now - last) / 1000, 1 / 30) : 1 / 60
     last = now
     const still = reduced.matches
@@ -3201,12 +3201,21 @@ function createEngine(): GlassEngine | null {
     if (turning.size || waiting) wake()
   }
   const wake = () => {
-    if (!raf && !dead) raf = requestAnimationFrame(frame)
+    if (!raf && !dead && !document.hidden) raf = requestAnimationFrame(frame)
   }
   const invalidateAll = () => {
     for (const v of views) v.dirty = true
     wake()
   }
+
+  const visibilityChanged = () => {
+    if (document.hidden) {
+      cancelAnimationFrame(raf)
+      raf = 0
+      last = 0
+    } else invalidateAll()
+  }
+  document.addEventListener('visibilitychange', visibilityChanged)
 
   // A box that scrolls within a rim's reach changes what that rim mirrors, under the glass or
   // beside it (a column of slides next to a button), and tells the glass nothing. So the engine
@@ -3483,6 +3492,7 @@ function createEngine(): GlassEngine | null {
   window.addEventListener('resize', invalidateAll, { passive: true })
   glCanvas.addEventListener('webglcontextlost', () => {
     dead = true
+    document.removeEventListener('visibilitychange', visibilityChanged)
     for (const v of views) {
       v.lost()
       v.ctx.clearRect(0, 0, v.canvas.width, v.canvas.height)

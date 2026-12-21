@@ -40,3 +40,31 @@ if ($res -eq [System.Windows.Forms.DialogResult]::OK) {
 	}
 	return strings.TrimSpace(string(out)), nil
 }
+
+func pickGGUFFileOS(ctx context.Context) (string, error) {
+	ps := `Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Title = 'Select a local .gguf model file for Crypton'
+$d.Filter = 'GGUF Models (*.gguf)|*.gguf|All Files (*.*)|*.*'
+$d.CheckFileExists = $true
+$owner = New-Object System.Windows.Forms.Form
+$owner.TopMost = $true
+$owner.StartPosition = 'CenterScreen'
+$owner.Opacity = 0
+$owner.ShowInTaskbar = $false
+$owner.Show()
+$owner.Activate()
+$res = $d.ShowDialog($owner)
+$owner.Close()
+if ($res -eq [System.Windows.Forms.DialogResult]::OK) {
+  Write-Output $d.FileName
+}`
+	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", ps)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}

@@ -36,10 +36,12 @@ jobs:
         working-directory: client
         run: |
           npm install --legacy-peer-deps
+          npm test
           npm run build
 
       - name: Build native Go proxy (Linux & Windows)
         run: |
           go vet ./...
+          go test ./...
           go build -ldflags="-s -w" -o crypton ./cmd/crypton
           GOOS=windows GOARCH=amd64 go build -ldflags="-s -w -H=windowsgui" -o crypton.exe ./cmd/crypton

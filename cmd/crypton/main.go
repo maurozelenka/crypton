@@ -31,6 +31,8 @@ const (
 )
 
 type Server struct {
+	index      indexCache
+	edits      editHistory
 	distDir    string
 	embeddedFS fs.FS
 	httpClient *http.Client
@@ -77,6 +79,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"connected":       ollamaOK,
 		"nativeReady":     true,
 		"engineInstalled": s.engine.IsBinaryInstalled(),
+		"loadedModel":     s.engine.LoadedModel(),
 	})
 }
 
@@ -95,19 +98,37 @@ func (s *Server) handleEngineWarmup(w http.ResponseWriter, r *http.Request) {
 	}
 	// Pre-load model asynchronously so UI stays instant while GPU warms up
 	go func(m string, ctxSize int) {
-		_ = s.engine.EnsureModelLoaded(context.Background(), m, ctxSize)
+		_ = s.engine.acquire(context.Background(), m, ctxSize, true)
 	}(strings.TrimSpace(body.Model), body.NumCtx)
+	sendJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleEngineUnload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		sendJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
+		return
+	}
+	s.engine.mu.Lock()
+	defer s.engine.mu.Unlock()
+	if s.engine.users > 0 {
+		sendJSON(w, http.StatusConflict, map[string]string{"error": "Generation in progress"})
+		return
+	}
+	s.engine.stopLocked()
 	sendJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleHardware(w http.ResponseWriter, _ *http.Request) {
 	totalGb, freeGb := detectMemoryGB()
 	gpuName, vramGb := detectGPU()
+	freeVramGb := detectFreeVRAMGB()
 	sendJSON(w, http.StatusOK, map[string]any{
 		"totalRamGb": totalGb,
+		"inference":  s.engine.currentPlan(),
 		"freeRamGb":  freeGb,
 		"gpuName":    gpuName,
 		"vramGb":     vramGb,
+		"freeVramGb": freeVramGb,
 		"cpus":       runtime.NumCPU(),
 		"platform":   runtime.GOOS,
 		"runtime":    "go",
@@ -315,14 +336,19 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Messages    []incomingMessage `json:"messages"`
-		Model       string            `json:"model"`
-		Temperature *float64          `json:"temperature"`
-		System      string            `json:"system"`
-		NumCtx      int               `json:"numCtx"`
-		Provider    string            `json:"provider"`
-		BaseURL     string            `json:"baseUrl"`
-		APIKey      string            `json:"apiKey"`
+		Messages      []incomingMessage `json:"messages"`
+		Model         string            `json:"model"`
+		Temperature   *float64          `json:"temperature"`
+		System        string            `json:"system"`
+		NumCtx        int               `json:"numCtx"`
+		Provider      string            `json:"provider"`
+		BaseURL       string            `json:"baseUrl"`
+		APIKey        string            `json:"apiKey"`
+		ThinkingLevel string            `json:"thinkingLevel"`
+		WorkspacePath string            `json:"workspacePath"`
+		ApprovalMode  string            `json:"approvalMode"`
+		Mode          string            `json:"mode"`
+		CLISessionID  string            `json:"cliSessionId"`
 	}
 	if err := readJSONBody(r, &body); err != nil || strings.TrimSpace(body.Model) == "" || body.Messages == nil {
 		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing model or messages"})
@@ -347,17 +373,23 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if isCLIProvider(body.Provider) {
+		s.streamCLIProvider(w, r, body.Provider, body.Model, body.System, body.ThinkingLevel, body.ApprovalMode, body.Mode, body.WorkspacePath, body.CLISessionID, body.Messages)
+		return
+	}
+
 	if body.Provider == "native" {
-		if err := s.engine.EnsureModelLoaded(r.Context(), body.Model, body.NumCtx); err != nil {
+		if err := s.engine.acquireModel(r.Context(), body.Model, body.NumCtx); err != nil {
 			sendJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 			return
 		}
-		s.proxyOpenAIChat(w, r, s.engine.BaseURL(), "", body.Model, temp, finalMessages)
+		defer s.engine.releaseModel()
+		s.proxyOpenAIChat(w, r, s.engine.BaseURL(), "", s.engine.describe(w), temp, finalMessages, true, body.ThinkingLevel)
 		return
 	}
 
 	if body.Provider == "openai" {
-		s.proxyOpenAIChat(w, r, body.BaseURL, body.APIKey, body.Model, temp, finalMessages)
+		s.proxyOpenAIChat(w, r, body.BaseURL, body.APIKey, body.Model, temp, finalMessages, false, body.ThinkingLevel)
 		return
 	}
 
@@ -365,18 +397,40 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if body.NumCtx >= 2048 && body.NumCtx <= 65536 {
 		opts["num_ctx"] = body.NumCtx
 	}
-	payload, _ := json.Marshal(map[string]any{
+	ollamaBody := map[string]any{
 		"model":    body.Model,
 		"messages": finalMessages,
 		"stream":   true,
 		"options":  opts,
-	})
+	}
+	if body.ThinkingLevel == "off" {
+		ollamaBody["think"] = false
+	}
+	payload, _ := json.Marshal(ollamaBody)
 	req, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, ollamaBase+"/api/chat", bytes.NewReader(payload))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
 		sendJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 		return
+	}
+	if resp.StatusCode == http.StatusBadRequest && body.ThinkingLevel == "off" {
+		errBody, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if strings.Contains(strings.ToLower(string(errBody)), "think") {
+			delete(ollamaBody, "think")
+			payload, _ = json.Marshal(ollamaBody)
+			req, _ = http.NewRequestWithContext(r.Context(), http.MethodPost, ollamaBase+"/api/chat", bytes.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			resp, err = s.httpClient.Do(req)
+			if err != nil {
+				sendJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+				return
+			}
+		} else {
+			sendJSON(w, resp.StatusCode, map[string]string{"error": strings.TrimSpace(string(errBody))})
+			return
+		}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -388,35 +442,75 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	s.streamNDJSONAsSSE(w, resp.Body)
 }
 
+func applyThinkingToNative(payload map[string]any, level string) {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "off":
+		payload["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
+		payload["reasoning_effort"] = "none"
+	case "low":
+		payload["reasoning_effort"] = "low"
+	case "medium":
+		payload["reasoning_effort"] = "medium"
+	case "high", "extra":
+		payload["reasoning_effort"] = "high"
+	}
+}
+
+func isReasoningModelID(model string) bool {
+	m := strings.ToLower(model)
+	for _, token := range []string{"o1", "o3", "o4", "gpt-5", "reasoner", "r1", "thinking", "claude", "gemini-2.5", "gemini-3"} {
+		if strings.Contains(m, token) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) proxyOpenAIChat(
 	w http.ResponseWriter,
 	r *http.Request,
 	baseURL, apiKey, model string,
 	temperature float64,
-	messages []incomingMessage,
+	messages []incomingMessage, native bool, thinkingLevel string,
 ) {
 	if !isValidHTTPURL(baseURL) {
 		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid OpenAI-compatible baseUrl"})
 		return
 	}
-	openAIMsgs := make([]map[string]string, 0, len(messages))
+	openAIMsgs := make([]map[string]any, 0, len(messages))
 	for _, m := range messages {
-		openAIMsgs = append(openAIMsgs, map[string]string{"role": m.Role, "content": m.Content})
+		openAIMsgs = append(openAIMsgs, map[string]any{"role": m.Role, "content": m.Content})
 	}
-	payload, _ := json.Marshal(map[string]any{
+	data := map[string]any{
 		"model":       model,
 		"messages":    openAIMsgs,
 		"stream":      true,
 		"temperature": temperature,
-	})
-	cleanBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	req, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, cleanBase+"/chat/completions", bytes.NewReader(payload))
-	req.Header.Set("Content-Type", "application/json")
-	if strings.TrimSpace(apiKey) != "" {
-		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
 	}
+	if native {
+		applyThinkingToNative(data, thinkingLevel)
+	} else if thinkingLevel != "" && thinkingLevel != "off" && isReasoningModelID(model) {
+		effort := thinkingLevel
+		if effort == "extra" {
+			effort = "high"
+		}
+		data["reasoning_effort"] = effort
+	}
+	var resp *http.Response
+	var err error
+	if native {
+		resp, err = s.nativeCompletion(r.Context(), data)
+	} else {
+		payload, _ := json.Marshal(data)
+		cleanBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+		req, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, cleanBase+"/chat/completions", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		if strings.TrimSpace(apiKey) != "" {
+			req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
+		}
 
-	resp, err := s.httpClient.Do(req)
+		resp, err = s.httpClient.Do(req)
+	}
 	if err != nil {
 		sendJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 		return
@@ -479,6 +573,10 @@ func (s *Server) proxyOpenAIChat(
 		}
 	}
 
+	if err := scanner.Err(); err != nil {
+		emitSSE(w, flusher, map[string]any{"message": map[string]string{"content": "Stream interrupted: " + err.Error()}, "done": true})
+		return
+	}
 	donePayload, _ := json.Marshal(map[string]any{
 		"done":          true,
 		"eval_count":    chunkCount,
@@ -584,7 +682,9 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 
 func main() {
 	noOpen := flag.Bool("no-open", false, "Do not automatically open the desktop app window")
+	allowLan := flag.Bool("lan", false, "Allow access from phones and devices on your local Wi-Fi network")
 	flag.Parse()
+	lanModeEnabled = *allowLan || os.Getenv("CRYPTON_LAN") == "1"
 
 	port := strings.TrimSpace(os.Getenv("PORT"))
 	if port == "" {
@@ -613,11 +713,20 @@ func main() {
 	}()
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("/api/project/", srv.handleProject)
+	mux.HandleFunc("/api/terminal/shells", srv.handleTerminalShells)
+	mux.HandleFunc("/api/terminal/ws", srv.handleTerminalWS)
 	mux.HandleFunc("/api/status", srv.handleStatus)
 	mux.HandleFunc("/api/hardware", srv.handleHardware)
+	mux.HandleFunc("/api/update-check", srv.handleUpdateCheck)
+	mux.HandleFunc("/api/network", srv.handleNetworkInfo)
+	mux.HandleFunc("/api/cli-providers", srv.handleCLIProviders)
 	mux.HandleFunc("/api/state", srv.handleState)
 	mux.HandleFunc("/api/models", srv.handleModels)
+	mux.HandleFunc("/api/models/import", srv.handleImportModel)
+	mux.HandleFunc("/api/extract-pdf", srv.handleExtractPDF)
 	mux.HandleFunc("/api/engine/warmup", srv.handleEngineWarmup)
+	mux.HandleFunc("/api/engine/unload", srv.handleEngineUnload)
 	mux.HandleFunc("/api/catalog/live", srv.handleCatalogLive)
 	mux.HandleFunc("/api/catalog/synced", srv.handleCatalogSynced)
 	mux.HandleFunc("/api/openai/models", srv.handleOpenAIModels)
@@ -628,12 +737,17 @@ func main() {
 	mux.HandleFunc("/api/workspace/read", srv.handleWorkspaceRead)
 	mux.HandleFunc("/api/workspace/clone", srv.handleWorkspaceClone)
 	mux.HandleFunc("/api/agent/approve", srv.handleAgentApprove)
+	mux.HandleFunc("/api/agent/undo", srv.handleAgentUndo)
 	mux.HandleFunc("/api/agent", srv.handleAgent)
 	mux.HandleFunc("/api/chat", srv.handleChat)
 	mux.HandleFunc("/", srv.handleStatic)
 
-	addr := bindHost + ":" + port
-	url := "http://" + addr
+	listenHost := bindHost
+	if lanModeEnabled {
+		listenHost = "0.0.0.0"
+	}
+	addr := listenHost + ":" + port
+	url := "http://" + bindHost + ":" + port
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		// Already running on this port: just open a fresh desktop window and exit cleanly.
@@ -645,7 +759,7 @@ func main() {
 
 	fmt.Printf("\n  Crypton Desktop (Go) -> %s\n", url)
 	fmt.Printf("  Ollama target        -> %s (local only)\n", ollamaBase)
-	fmt.Printf("  Security             -> Loopback only, zero shell, zero file writes\n\n")
+	fmt.Printf("  Security             -> Loopback only. Project commands run with your account permissions.\n\n")
 
 	if !*noOpen {
 		go func() {
@@ -655,7 +769,13 @@ func main() {
 	}
 
 	httpServer := &http.Server{
-		Handler:           mux,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/api/") && !lanModeEnabled && !localRequest(r) {
+				http.Error(w, "Local requests only", http.StatusForbidden)
+				return
+			}
+			mux.ServeHTTP(w, r)
+		}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	log.Fatal(httpServer.Serve(ln))
