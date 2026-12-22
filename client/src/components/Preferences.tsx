@@ -1,98 +1,172 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
-  Check,
-  ChevronRight,
-  Cpu,
+  Bot,
   Database,
+  GitBranch,
   Keyboard,
   Palette,
+  Plug,
   RefreshCw,
+  RotateCcw,
   Search,
+  Settings2,
   SlidersHorizontal,
   SquareTerminal,
   X,
 } from "lucide-react";
 
-const pages = [
-  [
-    "engine",
-    "Inference",
-    Cpu,
-    "Choose how Crypton runs your models.",
-    "gpu ram memory hardware model automatic native ollama openai api key url provider groq lm studio router unload vram",
-  ],
-  [
-    "generation",
-    "Generation",
-    SlidersHorizontal,
-    "Tune how the model responds.",
-    "temperature context tokens window effort",
-  ],
-  [
-    "appearance",
-    "Appearance",
-    Palette,
-    "Make the workspace yours.",
-    "theme accent size wallpaper image font blur sound chime color text background",
-  ],
-  [
-    "prompts",
-    "Instructions",
-    SquareTerminal,
-    "Set defaults and create reusable shortcuts.",
-    "system custom prompt slash shortcuts commands",
-  ],
-  [
-    "storage",
-    "Data & backups",
-    Database,
-    "Manage conversations and saved prompts.",
-    "archive history import export backup restore chats",
-  ],
-  [
-    "about",
-    "About & shortcuts",
-    Keyboard,
-    "Version information and keyboard controls.",
-    "update version keyboard keys command palette",
-  ],
-] as const;
-type Page = (typeof pages)[number][0];
+export type SettingsPageId =
+  | "general"
+  | "appearance"
+  | "voice"
+  | "providers"
+  | "models"
+  | "agents"
+  | "prompts"
+  | "git"
+  | "storage";
+
+type PageDef = {
+  id: SettingsPageId;
+  group: "Workspace" | "Intelligence" | "Code & Data";
+  title: string;
+  description: string;
+  terms: string;
+  Icon: typeof Settings2;
+};
+
+const PAGES: PageDef[] = [
+  {
+    id: "general",
+    group: "Workspace",
+    title: "General",
+    description: "Notifications, sidebar defaults, and confirmations.",
+    terms: "notifications toast chime sound desktop alert sidebar group sort delete confirm",
+    Icon: Settings2,
+  },
+  {
+    id: "appearance",
+    group: "Workspace",
+    title: "Appearance",
+    description: "Accent color, text size, ambient motion, and wallpaper.",
+    terms: "theme accent color ember jade iris ocean rose size font wallpaper image blur opacity motion",
+    Icon: Palette,
+  },
+  {
+    id: "voice",
+    group: "Workspace",
+    title: "Voice & shortcuts",
+    description: "Dictation language, read-aloud, and keyboard controls.",
+    terms: "voice microphone dictation language speech read aloud tts keyboard shortcuts keybindings hotkeys",
+    Icon: Keyboard,
+  },
+  {
+    id: "providers",
+    group: "Intelligence",
+    title: "Providers",
+    description: "Local engines, CLI subscriptions, and saved cloud APIs.",
+    terms: "native ollama openai api key url openrouter groq deepseek grok xai lm studio claude codex gemini opencode cli subscription",
+    Icon: Plug,
+  },
+  {
+    id: "models",
+    group: "Intelligence",
+    title: "Models & effort",
+    description: "Automatic selection, reasoning depth, temperature, and context.",
+    terms: "model automatic thinking level effort fast balanced deep temperature context window tokens",
+    Icon: SlidersHorizontal,
+  },
+  {
+    id: "agents",
+    group: "Intelligence",
+    title: "Agents & safety",
+    description: "Permissions, step limits, verification, and tool compaction.",
+    terms: "agent permissions approval review auto turbo steps verify test compact specialists mcp",
+    Icon: Bot,
+  },
+  {
+    id: "prompts",
+    group: "Intelligence",
+    title: "Prompts",
+    description: "Default instructions and reusable slash shortcuts.",
+    terms: "system prompt custom instructions slash shortcuts commands templates",
+    Icon: SquareTerminal,
+  },
+  {
+    id: "git",
+    group: "Code & Data",
+    title: "Git & editor",
+    description: "Diff layout, automatic checkpoints, and connected workspaces.",
+    terms: "git diff split unified checkpoint worktree workspace folder repo branch",
+    Icon: GitBranch,
+  },
+  {
+    id: "storage",
+    group: "Code & Data",
+    title: "Network & storage",
+    description: "Local Wi-Fi access, backups, archive cleanup, and updates.",
+    terms: "lan wifi phone network backup export import json restore archive clear version update",
+    Icon: Database,
+  },
+];
+
+const GROUPS: PageDef["group"][] = ["Workspace", "Intelligence", "Code & Data"];
 
 export function Preferences({
   children,
   onClose,
+  onResetDefaults,
+  initialPage = "general",
   version,
   notice,
 }: {
-  children: Record<Page, ReactNode>;
+  children: Record<SettingsPageId, ReactNode>;
   onClose: () => void;
+  onResetDefaults?: () => void;
+  initialPage?: SettingsPageId;
   version?: string;
   notice?: string;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
-  const [query, search] = useState("");
-  const [page, select] = useState<Page>("engine");
-  const matches = pages.filter(([, title, , description, terms]) =>
-    query
-      .toLowerCase()
-      .trim()
-      .split(/\s+/)
-      .every((word) =>
-        (title + " " + description + " " + terms).toLowerCase().includes(word),
-      ),
-  );
-  const current = matches.find(([key]) => key === page) ?? matches[0];
+  const searchRef = useRef<HTMLInputElement>(null);
+  const [query, setQuery] = useState("");
+  const [page, setPage] = useState<SettingsPageId>(initialPage);
+
+  const tokens = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const matches = PAGES.filter((p) => {
+    if (!tokens.length) return true;
+    const hay = `${p.group} ${p.title} ${p.description} ${p.terms}`.toLowerCase();
+    return tokens.every((word) => hay.includes(word));
+  });
+  const current = matches.find((p) => p.id === page) ?? matches[0];
+
   useEffect(() => {
     const el = ref.current!;
     el.showModal();
-    if (window.innerWidth <= 760)
-      el.querySelector<HTMLButtonElement>(".prefs-x")?.focus({
-        preventScroll: true,
-      });
-    return () => el.close();
+    if (window.innerWidth <= 760) {
+      el.querySelector<HTMLButtonElement>(".prefs-x")?.focus({ preventScroll: true });
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const active = document.activeElement;
+        if (
+          active &&
+          (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT")
+        ) {
+          return;
+        }
+        e.preventDefault();
+        searchRef.current?.focus();
+      }
+    };
+    el.addEventListener("keydown", onKey);
+    return () => {
+      el.removeEventListener("keydown", onKey);
+      el.close();
+    };
   }, []);
+
   return (
     <dialog
       ref={ref}
@@ -108,73 +182,128 @@ export function Preferences({
     >
       <div className="prefs-layout">
         <aside>
-          <h2>Settings</h2>
           <label className="prefs-search">
-            <Search size={15} />
+            <Search size={14} />
             <input
-              autoFocus={window.innerWidth > 760}
+              ref={searchRef}
               type="search"
               aria-label="Search settings"
               placeholder="Search settings"
               value={query}
-              onChange={(e) => search(e.target.value)}
+              onChange={(e) => setQuery(e.target.value)}
             />
+            <kbd className="prefs-kbd">/</kbd>
           </label>
+
           <nav aria-label="Settings sections">
-            {matches.map(([key, title, Icon]) => (
-              <button
-                key={key}
-                aria-current={current?.[0] === key ? "page" : undefined}
-                onClick={() => {
-                  select(key);
-                  search("");
-                }}
-              >
-                <Icon size={16} />
-                {title}
-                {current?.[0] === key && (
-                  <ChevronRight className="ml-auto" size={14} />
-                )}
-              </button>
-            ))}
+            {GROUPS.map((group) => {
+              const items = matches.filter((p) => p.group === group);
+              if (!items.length) return null;
+              return (
+                <div key={group} className="prefs-group">
+                  <div className="prefs-group-label">{group}</div>
+                  {items.map((item) => {
+                    const Icon = item.Icon;
+                    const active = current?.id === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        aria-current={active ? "page" : undefined}
+                        onClick={() => {
+                          setPage(item.id);
+                          setQuery("");
+                        }}
+                      >
+                        <Icon size={15} strokeWidth={1.75} />
+                        <span>{item.title}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            })}
           </nav>
+
           <footer>
-            <img src="/logo.png" width={17} alt="" /> Crypton{" "}
-            <span>{version}</span>
+            <img src="/logo.png" width={15} height={15} alt="" />
+            <span>Crypton</span>
+            <span className="ml-auto font-mono text-[10.5px]">{version || "v1.2.1"}</span>
           </footer>
         </aside>
+
         <section>
-          <button
-            className="prefs-x"
-            aria-label="Close settings"
-            onClick={onClose}
-          >
-            <X size={18} />
-          </button>
-          {current ? (
-            <>
-              <header>
-                <h2>{current[1]}</h2>
-                <p>{current[3]}</p>
-              </header>
-              <div className="prefs-body" key={current[0]}>
-                {children[current[0]]}
+          <header className="prefs-topbar">
+            {current ? (
+              <div className="min-w-0">
+                <div className="prefs-breadcrumb">
+                  <span>Settings</span>
+                  <span className="prefs-sep">/</span>
+                  <strong>{current.title}</strong>
+                </div>
+                <p>{current.description}</p>
               </div>
-            </>
-          ) : (
-            <header>
-              <h2>No settings found</h2>
-              <button className="mt-4 underline" onClick={() => search("")}>
-                Clear search
+            ) : (
+              <div>
+                <div className="prefs-breadcrumb">
+                  <span>Settings</span>
+                  <span className="prefs-sep">/</span>
+                  <strong>No matches</strong>
+                </div>
+              </div>
+            )}
+
+            <div className="prefs-top-actions">
+              {onResetDefaults && (
+                <button
+                  type="button"
+                  className="prefs-reset"
+                  onClick={() => {
+                    if (window.confirm("Restore default workspace preferences? Conversations and API keys are kept.")) {
+                      onResetDefaults();
+                    }
+                  }}
+                >
+                  <RotateCcw size={12.5} />
+                  <span>Reset defaults</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="prefs-x"
+                aria-label="Close settings"
+                onClick={onClose}
+              >
+                <X size={16} />
               </button>
-            </header>
+            </div>
+          </header>
+
+          {current ? (
+            <div className="prefs-body">
+              {children[current.id]}
+            </div>
+          ) : (
+            <div className="prefs-body">
+              <div className="py-8 text-center">
+                <p>No settings match &ldquo;{query}&rdquo;.</p>
+                <button
+                  type="button"
+                  className="mt-3 text-[12.5px] text-[var(--accent)] underline underline-offset-2"
+                  onClick={() => setQuery("")}
+                >
+                  Clear search
+                </button>
+              </div>
+            </div>
           )}
+
           <footer>
             <span role="status">
-              <Check size={14} />
-              {notice || "Changes apply immediately"}
+              <span className="prefs-status-dot" aria-hidden="true" />
+              {notice || "Saved automatically"}
             </span>
-            <button className="prefs-done" onClick={onClose}>
+            <button type="button" className="prefs-done" onClick={onClose}>
               Done
             </button>
           </footer>
@@ -252,10 +381,9 @@ export function RuntimePanel() {
         });
         if (!response.ok) throw Error();
         setData(await response.json());
-        setError(previous => previous === "Hardware information unavailable." ? "" : previous);
+        setError((previous) => (previous === "Hardware information unavailable." ? "" : previous));
       } catch {
-        if (!controller.signal.aborted)
-          setError("Hardware information unavailable.");
+        if (!controller.signal.aborted) setError("Hardware information unavailable.");
       } finally {
         if (!controller.signal.aborted) timer = window.setTimeout(read, 5000);
       }
@@ -271,12 +399,13 @@ export function RuntimePanel() {
     setError("");
     try {
       const result = await fetch("/api/engine/unload", { method: "POST" });
-      if (!result.ok)
+      if (!result.ok) {
         throw Error(
           result.status === 409
             ? "Finish the current generation first."
             : "Unable to unload the model.",
         );
+      }
       refresh((v) => v + 1);
     } catch (e) {
       setError((e as Error).message);
@@ -288,9 +417,10 @@ export function RuntimePanel() {
   return (
     <div className="runtime-panel">
       <div className="runtime-title">
-        <Activity size={17} />
+        <Activity size={15} />
         System resources
         <button
+          type="button"
           title="Refresh resources"
           aria-label="Refresh resources"
           onClick={() => {
@@ -298,7 +428,7 @@ export function RuntimePanel() {
             refresh((v) => v + 1);
           }}
         >
-          <RefreshCw size={14} />
+          <RefreshCw size={13} />
         </button>
       </div>
       {data && (
@@ -312,34 +442,28 @@ export function RuntimePanel() {
               .join(" · ")}
           </p>
           <div className="memory-grid">
-            <Meter
-              label="RAM"
-              total={data.totalRamGb}
-              free={data.freeRamGb || undefined}
-            />
-            <Meter
-              label="VRAM"
-              total={data.vramGb}
-              free={data.freeVramGb || undefined}
-            />
+            <Meter label="RAM" total={data.totalRamGb} free={data.freeRamGb || undefined} />
+            <Meter label="VRAM" total={data.vramGb} free={data.freeVramGb || undefined} />
           </div>
           {plan?.model ? (
             <>
               <div className="runtime-model">
-                <strong title={plan.model}>
-                  {plan.model.split("/").pop()}
-                </strong>
-                <button disabled={busy} onClick={unload}>
+                <strong title={plan.model}>{plan.model.split("/").pop()}</strong>
+                <button type="button" disabled={busy} onClick={unload}>
                   {busy ? "Unloading…" : "Unload model"}
                 </button>
               </div>
               <p>
-                {plan.device === "none"
-                  ? "CPU"
-                  : plan.device + " · GPU layers " + plan.layers}{" "}
-                · {plan.context} tokens · {plan.threads} threads
+                {plan.device === "none" ? "CPU" : plan.device + " · GPU layers " + plan.layers} ·{" "}
+                {plan.context} tokens · {plan.threads} threads
               </p>
-              {plan.tight && <p>{plan.shortIdle ? "Low RAM · Model unloads after 90 seconds of inactivity" : "Memory-saving mode active"}</p>}
+              {plan.tight && (
+                <p>
+                  {plan.shortIdle
+                    ? "Low RAM · Model unloads after 90 seconds of inactivity"
+                    : "Memory-saving mode active"}
+                </p>
+              )}
               {plan.recovery && <p>Running with recovery settings</p>}
             </>
           ) : (

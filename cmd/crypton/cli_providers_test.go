@@ -91,6 +91,54 @@ func TestParseCLIStreamLine(t *testing.T) {
 	if !strings.Contains(c, "plain fallback line") || done {
 		t.Fatalf("plain fallback mismatch: c=%q done=%v", c, done)
 	}
+
+	_, _, evt, _ = parseCLIStreamLine("claude-cli", `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"src/app.tsx"}}]}}`)
+	if evt == nil || evt["target"] != "src/app.tsx" {
+		t.Fatalf("expected claude tool target src/app.tsx, got %v", evt)
+	}
+
+	_, _, evt, _ = parseCLIStreamLine("gemini-cli", `{"type":"tool_use","tool_id":"g1","tool_name":"shell","parameters":{"command":"npm test"}}`)
+	if evt == nil || evt["target"] != "npm test" {
+		t.Fatalf("expected gemini tool target npm test, got %v", evt)
+	}
+
+	c, _, _, done = parseCLIStreamLine("opencode-cli", `{"type":"text","part":{"text":"hello opencode"}}`)
+	if c != "hello opencode" || done {
+		t.Fatalf("opencode text parse mismatch: c=%q done=%v", c, done)
+	}
+	_, _, evt, _ = parseCLIStreamLine("opencode-cli", `{"type":"tool_use","part":{"callID":"oc1","tool":"read","state":{"input":{"path":"README.md"}}}}`)
+	if evt == nil || evt["target"] != "README.md" {
+		t.Fatalf("expected opencode tool target README.md, got %v", evt)
+	}
+	_, _, _, done = parseCLIStreamLine("opencode-cli", `{"type":"step_finish"}`)
+	if !done {
+		t.Fatalf("expected opencode step_finish done=true")
+	}
+
+	if cid := extractCLISessionID("antigravity-cli", `{"event":"init","conversation_id":"conv-agy-1"}`); cid != "conv-agy-1" {
+		t.Fatalf("expected antigravity conversation_id conv-agy-1, got %q", cid)
+	}
+	c, th, _, done = parseCLIStreamLine("antigravity-cli", `{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"OK"}}`)
+	if c != "OK" || th != "" || done {
+		t.Fatalf("antigravity step_update mismatch: c=%q th=%q done=%v", c, th, done)
+	}
+	_, _, _, done = parseCLIStreamLine("antigravity-cli", `{"event":"result","result":{"status":"SUCCESS"}}`)
+	if !done {
+		t.Fatalf("expected antigravity result done=true")
+	}
+
+	if got := resolveAntigravityModel("gemini-4-neon-high", "medium"); got != "gemini-4-neon-medium" {
+		t.Fatalf("expected gemini-4-neon-medium, got %q", got)
+	}
+	if got := resolveAntigravityModel("gemini-4-neon-high", "extra"); got != "gemini-4-neon-xhigh" {
+		t.Fatalf("expected gemini-4-neon-xhigh, got %q", got)
+	}
+	if got := resolveAntigravityModel("claude-opus-5-5-high", "extra"); got != "claude-opus-5-5-high" {
+		t.Fatalf("expected claude-opus-5-5-high cap, got %q", got)
+	}
+	if got := resolveAntigravityModel("gemini-pro-orchestrator-neon", "low"); got != "gemini-pro-orchestrator-neon" {
+		t.Fatalf("expected orchestrator unchanged, got %q", got)
+	}
 }
 
 func TestHandleCLIProviders(t *testing.T) {
@@ -108,8 +156,8 @@ func TestHandleCLIProviders(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("invalid json: %v", err)
 	}
-	if len(payload.Providers) != 3 {
-		t.Fatalf("expected 3 cli providers, got %d", len(payload.Providers))
+	if len(payload.Providers) != 5 {
+		t.Fatalf("expected 5 cli providers, got %d", len(payload.Providers))
 	}
 	for _, p := range payload.Providers {
 		if len(p.Models) == 0 {

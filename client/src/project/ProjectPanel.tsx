@@ -4,7 +4,7 @@ import { FileCode, Folder, FolderOpen } from "lucide-react";
 import { TreeView, type TreeNode } from "@/components/ui/TreeView";
 import { getMemory, memoryKey, project, type Model, type Options, type ProjectIndex, type Tool } from "./api";
 import GitPanel from "./GitPanel";
-import Terminal from "./Terminal";
+import { TerminalPane } from "./BottomTerminal";
 import type { DocumentState } from "./Editor";
 import "./project.css";
 
@@ -23,13 +23,16 @@ type Props = {
   options: Options; configure: (options: Options) => void; model: Model;
   attach: (path: string, value: string) => void; dirtyRef: { current: boolean };
   activeTab?: string; onTabChange?: (tab: string) => void;
+  initialGitSubTab?: "changes" | "prs" | "history";
+  defaultDiffLayout?: "unified" | "split";
+  onDockTerminal?: () => void;
   onOpenWorkspace?: (item: { name: string; path: string }) => void;
   onPromptChat?: (text: string) => void;
 };
 
 export default function ProjectPanel({
   root, name, open, close, version, options, configure, model, attach, dirtyRef,
-  activeTab, onTabChange, onOpenWorkspace, onPromptChat,
+  activeTab, onTabChange, initialGitSubTab, defaultDiffLayout, onDockTerminal, onOpenWorkspace, onPromptChat,
 }: Props) {
   const [tab, setTab] = useState<string>(activeTab || "Code");
   useEffect(() => {
@@ -53,6 +56,7 @@ export default function ProjectPanel({
   const [tick, setTick] = useState(0);
   const refresh = () => setTick(t => t + 1);
   const loading = useRef(0);
+  const noopReg = useRef(() => {}).current;
   const dirty = Boolean(file && (file.content !== file.original || !file.revision));
   const currentFile = useRef(file);
   currentFile.current = file;
@@ -205,8 +209,38 @@ export default function ProjectPanel({
           </Suspense>}
         </div>
       </div>
-      {tab === "Git" && <GitPanel root={root} dirty={dirty} changed={refresh} model={model} onOpenWorkspace={onOpenWorkspace} onPromptChat={onPromptChat} />}
-      <div hidden={tab !== "Terminal"}><Terminal root={root} changed={refresh} /></div>
+      {tab === "Git" && (
+        <GitPanel
+          root={root}
+          dirty={dirty}
+          changed={refresh}
+          model={model}
+          initialSubTab={initialGitSubTab}
+          defaultDiffLayout={defaultDiffLayout}
+          onOpenWorkspace={onOpenWorkspace}
+          onPromptChat={onPromptChat}
+        />
+      )}
+      {tab === "Terminal" && (
+        <div className="work-stack h-[68vh]">
+          <div className="work-row">
+            <strong>Interactive shell</strong>
+            {onDockTerminal && (
+              <button type="button" onClick={onDockTerminal}>
+                Dock bottom
+              </button>
+            )}
+          </div>
+          <div className="min-h-0 flex-1 overflow-hidden rounded-lg border border-white/[0.08] bg-[#08080b]">
+            <TerminalPane
+              tab={{ id: "side-" + root, title: "PowerShell", shell: "powershell", cwd: root }}
+              active={true}
+              onRegisterBuffer={noopReg}
+              onChanged={refresh}
+            />
+          </div>
+        </div>
+      )}
       {tab === "Memory" && <div className="work-stack">
         <h3>Project memory</h3>
         <p>Keep conventions, build commands and decisions for this folder. Saved locally in this browser and included in native and Ollama agent requests. Avoid secrets.</p>

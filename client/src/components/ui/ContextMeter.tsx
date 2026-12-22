@@ -107,16 +107,19 @@ export function ContextMeter({
               <span className="font-mono tabular-nums text-zinc-200">{attachmentCount}</span>
             </div>
           </div>
-          {ratio >= 0.65 && onCompact && (
+          {messageCount >= 4 && onCompact && (
             <button
               type="button"
               onClick={() => {
                 setOpen(false);
                 onCompact();
               }}
-              className="mt-3 w-full border-t border-white/[0.08] pt-2 text-left text-[11.5px] font-medium text-red-300 hover:text-red-200 cursor-pointer"
+              className={cn(
+                "mt-3 w-full border-t border-white/[0.08] pt-2 text-left text-[11.5px] font-medium cursor-pointer",
+                ratio >= 0.65 ? "text-red-300 hover:text-red-200" : "text-zinc-300 hover:text-white",
+              )}
             >
-              Summarize to free space →
+              Compact context →
             </button>
           )}
         </div>

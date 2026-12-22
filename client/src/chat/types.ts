@@ -38,6 +38,9 @@ export type AgentStep = {
   canUndo?: boolean;
   output?: string;
   summary?: string;
+  durationMs?: number;
+  stepIndex?: number;
+  maxSteps?: number;
   status: "running" | "pending_approval" | "done" | "rejected" | "failed" | "undone";
 };
 
@@ -47,6 +50,12 @@ export type Message = {
   content: string;
   apiContent?: string;
   images?: string[];
+  generatedImage?: {
+    prompt: string;
+    url?: string;
+    loading?: boolean;
+    error?: string;
+  };
   attachments?: { name: string; kind: "image" | "text"; previewUrl?: string }[];
   sources?: WebSource[];
   agentSteps?: AgentStep[];
@@ -89,7 +98,9 @@ export type ProviderKind =
   | "openai"
   | "claude-cli"
   | "codex-cli"
-  | "gemini-cli";
+  | "antigravity-cli"
+  | "gemini-cli"
+  | "opencode-cli";
 
 export type ThinkingLevel = "off" | "low" | "medium" | "high" | "extra";
 
@@ -101,14 +112,28 @@ export type CLIProviderModel = {
 };
 
 export type CLIProviderInfo = {
-  id: "claude-cli" | "codex-cli" | "gemini-cli";
+  id: "antigravity-cli" | "claude-cli" | "codex-cli" | "gemini-cli" | "opencode-cli";
   name: string;
   cli: string;
   installed: boolean;
   path?: string;
+  version?: string;
+  authenticated?: boolean;
+  authDetail?: string;
   installCmd: string;
   loginHint: string;
   models: CLIProviderModel[];
+};
+
+export type ProviderProfile = {
+  id: string;
+  label: string;
+  provider: "openai";
+  baseUrl: string;
+  apiKey: string;
+  family: string;
+  modelCount?: number;
+  connectedAt?: number;
 };
 
 export type Settings = {

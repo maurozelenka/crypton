@@ -31,6 +31,19 @@ function BrandLogo({ family }: { family: string }) {
   return <OllamaMono size={15} className="text-zinc-200" />;
 }
 
+function shortModelLabel(raw: string): string {
+  const cleaned = raw
+    .replace(/\s*\(.*?\)\s*/g, " ")
+    .replace(/\s*(Uncensored|abliterated|heretic|instruct|gguf)\s*/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length <= 24) return cleaned;
+  const cut = cleaned.slice(0, 24);
+  const lastSpace = cut.lastIndexOf(" ");
+  const out = (lastSpace >= 10 ? cut.slice(0, lastSpace) : cut).replace(/[.\-_,;:]+$/, "").trim();
+  return out || cleaned.slice(0, 22);
+}
+
 export function FrontierChart({
   items,
   installedNames,
@@ -43,7 +56,9 @@ export function FrontierChart({
   onSelectModel: (query: string) => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const chartRef = useRef<import("echarts").ECharts | null>(null);
   const [onlyFitsPc, setOnlyFitsPc] = useState(true);
+  const [isZoomed, setIsZoomed] = useState(false);
   const [nodeCoords, setNodeCoords] = useState<
     { model: FrontierItem & { yVal: number }; x: number; y: number; installed: boolean }[]
   >([]);
@@ -105,11 +120,13 @@ export function FrontierChart({
     import("echarts").then((echarts) => {
       if (disposed || !el) return;
       chart = echarts.init(el, undefined, { renderer: "canvas" });
+      chartRef.current = chart;
+      setIsZoomed(false);
 
       chart.setOption({
         backgroundColor: "transparent",
         animationDuration: 280,
-        grid: { left: 44, right: 28, top: 38, bottom: 32 },
+        grid: { left: 44, right: 28, top: 44, bottom: 32 },
         tooltip: {
           trigger: "item",
           backgroundColor: "#141418",
@@ -200,11 +217,7 @@ export function FrontierChart({
             },
             labelLayout: { hideOverlap: true },
             data: frontier.map((m, idx) => {
-              const short = (m.label || m.rawName)
-                .replace(/\s*\(.*?\)\s*/g, "")
-                .replace(/\s*(Uncensored|abliterated|heretic)\s*/gi, " ")
-                .trim()
-                .slice(0, 20);
+              const short = shortModelLabel(m.label || m.rawName);
               const above = idx % 2 === 0;
               return {
                 value: [m.size, m.yVal],
@@ -230,7 +243,10 @@ export function FrontierChart({
       });
 
       syncCoords();
-      chart.on("dataZoom", syncCoords);
+      chart.on("dataZoom", () => {
+        setIsZoomed(true);
+        syncCoords();
+      });
       chart.on("finished", syncCoords);
       chart.on("click", (params: unknown) => {
         const p = params as { data?: { model?: FrontierItem } };
@@ -249,6 +265,7 @@ export function FrontierChart({
       disposed = true;
       ro?.disconnect();
       chart?.dispose();
+      chartRef.current = null;
     };
   }, [backgroundPts, frontier, installedNames, onSelectModel]);
 
@@ -258,7 +275,23 @@ export function FrontierChart({
         <h3 className="text-sm font-semibold tracking-tight text-white">
           Quality and size
         </h3>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          {isZoomed && (
+            <button
+              type="button"
+              onClick={() => {
+                chartRef.current?.dispatchAction({ type: "restore" });
+                setIsZoomed(false);
+              }}
+              className="rounded-md border border-white/[0.12] px-2 py-0.5 text-[11px] text-zinc-200 hover:bg-white/[0.08] cursor-pointer"
+            >
+              Reset zoom
+            </button>
+          )}
+          <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400">
+            <span className="size-2 rounded-full bg-emerald-400" />
+            Installed
+          </span>
           <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400">
             <span className="size-2.5 rounded-sm bg-red-600" />
             Best score for the size

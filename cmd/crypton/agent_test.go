@@ -235,3 +235,147 @@ func TestTerminalOutputIsBounded(t *testing.T) {
 		t.Fatal("unexpected output retention")
 	}
 }
+
+func TestMultiEditAtomicAndRollback(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "app.txt")
+	if err := os.WriteFile(path, []byte("alpha\nbeta\ngamma\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// If second edit fails, first must not mutate disk.
+	if _, err := proposeFile(root, "multi_edit", map[string]any{
+		"path": "app.txt",
+		"edits": []any{
+			map[string]any{"old_text": "alpha", "new_text": "ALPHA"},
+			map[string]any{"old_text": "missing", "new_text": "X"},
+		},
+	}); err == nil {
+		t.Fatal("expected multi_edit to fail when one edit misses")
+	}
+	if b, _ := os.ReadFile(path); string(b) != "alpha\nbeta\ngamma\n" {
+		t.Fatalf("file modified on failed multi_edit: %q", string(b))
+	}
+	p, err := proposeFile(root, "multi_edit", map[string]any{
+		"path": "app.txt",
+		"edits": []any{
+			map[string]any{"old_text": "alpha", "new_text": "ALPHA"},
+			map[string]any{"old_text": "gamma", "new_text": "GAMMA"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.commit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != "ALPHA\nbeta\nGAMMA\n" {
+		t.Fatalf("unexpected multi_edit result: %q", string(b))
+	}
+}
+
+func TestCompactAgentConvo(t *testing.T) {
+	longTool := strings.Repeat("x", 3000)
+	convo := []agentMessage{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "u1"},
+		{Role: "tool", Content: longTool},
+		{Role: "tool", Content: longTool},
+		{Role: "assistant", Content: "step1"},
+		{Role: "tool", Content: longTool},
+		{Role: "assistant", Content: "step2"},
+		{Role: "user", Content: "recent"},
+	}
+	compacted := compactAgentConvo(convo, 2048)
+	if compacted[0].Content != "sys" || compacted[1].Content != "u1" || compacted[len(compacted)-1].Content != "recent" {
+		t.Fatal("system/user/recent messages must stay intact")
+	}
+	if !strings.Contains(compacted[2].Content, "trimmed") {
+		t.Fatalf("expected old tool output to be trimmed, got len=%d", len(compacted[2].Content))
+	}
+	if compacted[len(compacted)-3].Content != longTool {
+		t.Fatal("recent tool output within last 4 messages should stay untouched")
+	}
+}
+
+func TestParseInlineToolCalls(t *testing.T) {
+	allowed := map[string]bool{"read_file": true}
+	raw := "Let me check.\n<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>\n<tool_call>{\"name\":\"run_command\",\"arguments\":{\"command\":\"rm\"}}</tool_call>"
+	cleaned, calls := parseInlineToolCalls(raw, allowed, 2)
+	if len(calls) != 1 || calls[0].Function.Name != "read_file" || calls[0].Function.Arguments["path"] != "a.go" {
+		t.Fatalf("unexpected inline calls: %+v", calls)
+	}
+	if strings.Contains(cleaned, "<tool_call>") {
+		t.Fatalf("expected tool_call tag stripped: %q", cleaned)
+	}
+}
+
+func TestLiveAutoApproveUpgradeMidTurn(t *testing.T) {
+	root := t.TempDir()
+	path1 := filepath.Join(root, "a.txt")
+	path2 := filepath.Join(root, "b.txt")
+	_ = os.WriteFile(path1, []byte("one"), 0644)
+	_ = os.WriteFile(path2, []byte("two"), 0644)
+
+	calls := []string{
+		`{"message":{"tool_calls":[{"function":{"name":"edit_file","arguments":{"path":"a.txt","old_text":"one","new_text":"ONE"}}},{"function":{"name":"edit_file","arguments":{"path":"b.txt","old_text":"two","new_text":"TWO"}}}]}}`,
+		`{"message":{"content":"done"}}`,
+	}
+	srv := &Server{httpClient: &http.Client{Transport: scriptedTransport(func(req *http.Request) (*http.Response, error) {
+		if len(calls) == 0 {
+			return nil, fmt.Errorf("unexpected request")
+		}
+		reply := calls[0]
+		calls = calls[1:]
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(reply))}, nil
+	})}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/agent", srv.handleAgent)
+	mux.HandleFunc("/approve", srv.handleAgentApprove)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	payload, _ := json.Marshal(map[string]any{"workspacePath": root, "model": "fixture", "approvalMode": "ask", "messages": []map[string]string{{"role": "user", "content": "edit both"}}})
+	resp, err := http.Post(ts.URL+"/agent", "application/json", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	approvals := 0
+	scan := bufio.NewScanner(resp.Body)
+	for scan.Scan() {
+		var ev struct {
+			Event string `json:"agent_event"`
+			ID    string `json:"id"`
+		}
+		if json.Unmarshal([]byte(strings.TrimPrefix(scan.Text(), "data: ")), &ev) != nil {
+			continue
+		}
+		if ev.Event == "approval_request" {
+			approvals++
+			body, _ := json.Marshal(map[string]any{"id": ev.ID, "approved": true, "autoApprove": "edits"})
+			r, err := http.Post(ts.URL+"/approve", "application/json", bytes.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Body.Close()
+		}
+	}
+	if approvals != 1 {
+		t.Fatalf("expected only 1 approval after autoApprove=edits, got %d", approvals)
+	}
+	if b, _ := os.ReadFile(path2); string(b) != "TWO" {
+		t.Fatalf("expected second edit auto-approved and applied, got %q", string(b))
+	}
+}
+
+func TestSearchFilesFiltered(t *testing.T) {
+	root := t.TempDir()
+	_ = os.WriteFile(filepath.Join(root, "main.go"), []byte("func AlphaBeta() {}\n"), 0644)
+	_ = os.WriteFile(filepath.Join(root, "notes.txt"), []byte("AlphaBeta text\n"), 0644)
+
+	txt, sum := workspaceSearchFilesFiltered(root, "Alpha.*Beta", "*.go", true)
+	if !strings.Contains(txt, "main.go:1:") || strings.Contains(txt, "notes.txt") {
+		t.Fatalf("unexpected filtered search result: %q (%s)", txt, sum)
+	}
+}

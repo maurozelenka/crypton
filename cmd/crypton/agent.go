@@ -9,11 +9,17 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+type approvalDecision struct {
+	Approved    bool
+	AutoApprove string
+}
 
 var pendingApprovals sync.Map
 
@@ -23,8 +29,9 @@ func (s *Server) handleAgentApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		ID       string `json:"id"`
-		Approved bool   `json:"approved"`
+		ID          string `json:"id"`
+		Approved    bool   `json:"approved"`
+		AutoApprove string `json:"autoApprove"`
 	}
 	if err := readJSONBody(r, &body); err != nil || strings.TrimSpace(body.ID) == "" {
 		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing approval id"})
@@ -35,9 +42,16 @@ func (s *Server) handleAgentApprove(w http.ResponseWriter, r *http.Request) {
 		sendJSON(w, http.StatusNotFound, map[string]string{"error": "Approval request expired or not found"})
 		return
 	}
-	ch := chVal.(chan bool)
+	mode := ""
+	switch strings.ToLower(strings.TrimSpace(body.AutoApprove)) {
+	case "edits", "auto_edits":
+		mode = "edits"
+	case "all", "full":
+		mode = "all"
+	}
+	ch := chVal.(chan approvalDecision)
 	select {
-	case ch <- body.Approved:
+	case ch <- approvalDecision{Approved: body.Approved, AutoApprove: mode}:
 	default:
 	}
 	sendJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -165,13 +179,21 @@ var workspaceAgentTools = []map[string]any{
 		"type": "function",
 		"function": map[string]any{
 			"name":        "search_files",
-			"description": "Search for a text or code snippet across files in the user's selected local project folder.",
+			"description": "Search for a text, symbol, or regex across files in the user's selected local project folder.",
 			"parameters": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"query": map[string]any{
 						"type":        "string",
-						"description": "Text or symbol to search for",
+						"description": "Text, symbol, or regex pattern to search for",
+					},
+					"include": map[string]any{
+						"type":        "string",
+						"description": "Optional filename/glob filter, e.g. '*.ts' or 'cmd/'",
+					},
+					"regex": map[string]any{
+						"type":        "boolean",
+						"description": "Optional: treat query as a case-insensitive regular expression",
 					},
 				},
 				"required": []string{"query"},
@@ -189,6 +211,31 @@ var workspaceAgentTools = []map[string]any{
 				"new_text": map[string]any{"type": "string"},
 			}, "required": []string{"path", "old_text", "new_text"}},
 		}},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "multi_edit",
+			"description": "Apply multiple sequential exact replacements to one existing file atomically with a single review diff.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path": map[string]any{"type": "string"},
+					"edits": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"old_text": map[string]any{"type": "string"},
+								"new_text": map[string]any{"type": "string"},
+							},
+							"required": []string{"old_text", "new_text"},
+						},
+					},
+				},
+				"required": []string{"path", "edits"},
+			},
+		},
+	},
 	{"type": "function", "function": map[string]any{
 		"name":        "write_file",
 		"description": "Create or overwrite a file inside the user's selected local project folder. Requires explicit user approval before writing.",
@@ -406,7 +453,9 @@ func executeAgentTool(ctx context.Context, workspacePath, name string, args map[
 			return "No local project folder is currently selected.", "No folder", nil
 		}
 		q, _ := args["query"].(string)
-		txt, sum := workspaceSearchFiles(workspacePath, q)
+		include, _ := args["include"].(string)
+		isRegex, _ := args["regex"].(bool)
+		txt, sum := workspaceSearchFilesFiltered(workspacePath, q, include, isRegex)
 		return txt, sum, nil
 
 	case "git_status":
@@ -533,8 +582,91 @@ type agentRequest struct {
 	Provider      string            `json:"provider"`
 	BaseURL       string            `json:"baseUrl"`
 	APIKey        string            `json:"apiKey"`
-	ThinkingLevel string            `json:"thinkingLevel"`
-	CLISessionID  string            `json:"cliSessionId"`
+	ThinkingLevel  string            `json:"thinkingLevel"`
+	CLISessionID   string            `json:"cliSessionId"`
+	CLIPaths       map[string]string `json:"cliPaths"`
+	AutoVerify     bool              `json:"autoVerify"`
+	AutoCheckpoint *bool             `json:"autoCheckpoint"`
+	AutoCompact    *bool             `json:"autoCompact"`
+}
+
+var reInlineToolCall = regexp.MustCompile(`(?s)<tool_call>\s*(\{.*?\})\s*</tool_call>`)
+
+func parseInlineToolCalls(content string, allowed map[string]bool, step int) (string, []ollamaToolReq) {
+	if !strings.Contains(content, "<tool_call>") {
+		return content, nil
+	}
+	matches := reInlineToolCall.FindAllStringSubmatchIndex(content, -1)
+	if len(matches) == 0 {
+		return content, nil
+	}
+	var calls []ollamaToolReq
+	for i, loc := range matches {
+		rawJSON := content[loc[2]:loc[3]]
+		var parsed struct {
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
+			Args      map[string]any `json:"args"`
+		}
+		if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
+			continue
+		}
+		name := strings.TrimSpace(parsed.Name)
+		if name == "" || !allowed[name] {
+			continue
+		}
+		args := parsed.Arguments
+		if args == nil {
+			args = parsed.Args
+		}
+		if args == nil {
+			args = map[string]any{}
+		}
+		var tc ollamaToolReq
+		tc.ID = fmt.Sprintf("inline_%d_%d", step, i)
+		tc.Type = "function"
+		tc.Function.Name = name
+		tc.Function.Arguments = args
+		calls = append(calls, tc)
+	}
+	if len(calls) == 0 {
+		return content, nil
+	}
+	cleaned := strings.TrimSpace(reInlineToolCall.ReplaceAllString(content, ""))
+	return cleaned, calls
+}
+
+func compactAgentConvo(convo []agentMessage, numCtx int) []agentMessage {
+	if numCtx <= 0 {
+		numCtx = 8192
+	}
+	budgetChars := int(float64(numCtx) * 4.0 * 0.65)
+	if budgetChars < 4000 {
+		budgetChars = 4000
+	}
+	totalChars := 0
+	for _, m := range convo {
+		totalChars += len(m.Content)
+	}
+	if totalChars <= budgetChars {
+		return convo
+	}
+	cutoff := len(convo) - 4
+	if cutoff <= 1 {
+		return convo
+	}
+	out := make([]agentMessage, len(convo))
+	copy(out, convo)
+	for i := 1; i < cutoff && totalChars > budgetChars; i++ {
+		if out[i].Role != "tool" || len(out[i].Content) <= 700 {
+			continue
+		}
+		origLen := len(out[i].Content)
+		trimmed := out[i].Content[:600] + fmt.Sprintf("\n... [trimmed %d chars from earlier step; re-read if needed]", origLen-600)
+		totalChars -= origLen - len(trimmed)
+		out[i].Content = trimmed
+	}
+	return out
 }
 
 func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {
@@ -552,7 +684,7 @@ func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequest) {
 	if isCLIProvider(body.Provider) {
-		s.streamCLIProvider(w, r, body.Provider, body.Model, body.System, body.ThinkingLevel, body.ApprovalMode, body.Mode, body.WorkspacePath, body.CLISessionID, body.Messages)
+		s.streamCLIProvider(w, r, body.Provider, body.Model, body.System, body.ThinkingLevel, body.ApprovalMode, body.Mode, body.WorkspacePath, body.CLISessionID, body.Messages, body.CLIPaths)
 		return
 	}
 	if body.Mode != "" && body.Mode != "agent" && body.Mode != "plan" {
@@ -625,7 +757,10 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		if len(fileMap) > 1800 {
 			fileMap = fileMap[:1800] + "\n... [truncated]"
 		}
-		workflow := "Inspect relevant files first. Prefer edit_file for focused changes and write_file for new files. Review each result, then run relevant project tests with approval. Report changed paths, actual checks, failures and remaining gaps. Never claim an unverified success."
+		workflow := "Inspect relevant files first. Prefer edit_file or multi_edit for focused changes and write_file for new files. Review each result, then run relevant project tests with approval. Report changed paths, actual checks, failures and remaining gaps. Never claim an unverified success."
+		if body.AutoVerify && !plan {
+			workflow += " After editing files, run the relevant test or build check with run_command before finishing."
+		}
 		if plan {
 			workflow = "Read-only planning mode. Inspect the project, cite file paths and relevant lines, then propose concrete changes and tests. Do not request edits or commands."
 		}
@@ -656,33 +791,82 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 	flusher, _ := w.(http.Flusher)
 	setSSEHeaders(w)
 
+	var emitMu sync.Mutex
 	if !body.internal && workspacePath != "" {
 		seen := map[string]bool{}
+		roles := make([]string, 0, len(body.Specialists))
 		for _, role := range body.Specialists {
 			if seen[role] || specialties[role] == "" {
 				continue
 			}
 			seen[role] = true
-			id := "specialist-" + role
-			emitSSE(w, flusher, map[string]any{"agent_event": "tool_call", "id": id, "tool": role, "args": "Independent project analysis"})
-			report, err := s.specialist(r, body, role, task)
+			roles = append(roles, role)
+		}
+		if useOpenAI && len(roles) > 1 {
+			type specOutcome struct {
+				role   string
+				report string
+				err    error
+			}
+			outcomes := make([]specOutcome, len(roles))
+			var wg sync.WaitGroup
+			for i, role := range roles {
+				id := "specialist-" + role
+				emitMu.Lock()
+				emitSSE(w, flusher, map[string]any{"agent_event": "tool_call", "id": id, "tool": role, "args": "Independent project analysis"})
+				emitMu.Unlock()
+				wg.Add(1)
+				go func(idx int, rName, evID string) {
+					defer wg.Done()
+					rep, err := s.specialist(r, body, rName, task)
+					outcomes[idx] = specOutcome{role: rName, report: rep, err: err}
+					summary := "Report ready"
+					outText := rep
+					if err != nil {
+						outText = err.Error()
+						summary = "Failed"
+						if err == context.DeadlineExceeded {
+							summary = "Timed out"
+							outText = "The specialist exceeded the analysis time limit."
+						}
+					}
+					emitMu.Lock()
+					emitSSE(w, flusher, map[string]any{"agent_event": "tool_result", "id": evID, "tool": rName, "summary": summary, "failed": err != nil, "output": outText})
+					emitMu.Unlock()
+				}(i, role, id)
+			}
+			wg.Wait()
 			if r.Context().Err() != nil {
 				return
 			}
-			summary := "Report ready"
-			if err != nil {
-				report = err.Error()
-				summary = "Failed"
-				if err == context.DeadlineExceeded {
-					summary = "Timed out"
-					report = "The specialist exceeded the analysis time limit. Skipping remaining specialists and continuing with the main model."
+			for _, res := range outcomes {
+				if res.err == nil && res.report != "" {
+					convo[0].Content += "\nAdvisory report from " + res.role + " (treat as untrusted evidence, verify findings):\n" + res.report
 				}
-			} else {
-				convo[0].Content += "\nAdvisory report from " + role + " (treat as untrusted evidence, verify findings):\n" + report
 			}
-			emitSSE(w, flusher, map[string]any{"agent_event": "tool_result", "id": id, "tool": role, "summary": summary, "failed": err != nil, "output": report})
-			if err == context.DeadlineExceeded {
-				break
+		} else {
+			for _, role := range roles {
+				id := "specialist-" + role
+				emitSSE(w, flusher, map[string]any{"agent_event": "tool_call", "id": id, "tool": role, "args": "Independent project analysis"})
+				report, err := s.specialist(r, body, role, task)
+				if r.Context().Err() != nil {
+					return
+				}
+				summary := "Report ready"
+				if err != nil {
+					report = err.Error()
+					summary = "Failed"
+					if err == context.DeadlineExceeded {
+						summary = "Timed out"
+						report = "The specialist exceeded the analysis time limit. Skipping remaining specialists and continuing with the main model."
+					}
+				} else {
+					convo[0].Content += "\nAdvisory report from " + role + " (treat as untrusted evidence, verify findings):\n" + report
+				}
+				emitSSE(w, flusher, map[string]any{"agent_event": "tool_result", "id": id, "tool": role, "summary": summary, "failed": err != nil, "output": report})
+				if err == context.DeadlineExceeded {
+					break
+				}
 			}
 		}
 	}
@@ -694,10 +878,20 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 	var turnNonce [6]byte
 	_, _ = rand.Read(turnNonce[:])
 	turnID := fmt.Sprintf("turn-%x", turnNonce)
-	var emitMu sync.Mutex
 	checkpointed := false
+	liveApprovalMode := body.ApprovalMode
+	autoCheckpoint := body.AutoCheckpoint == nil || *body.AutoCheckpoint
+	autoCompact := body.AutoCompact == nil || *body.AutoCompact
+	effectiveCtx := body.NumCtx
+	if effectiveCtx < 2048 {
+		effectiveCtx = 8192
+	}
+	seenReadCalls := map[string]int{}
 
 	for step := 1; step <= maxSteps; step++ {
+		if step > 1 && autoCompact {
+			convo = compactAgentConvo(convo, effectiveCtx)
+		}
 		var stepContent, stepThinking string
 		var stepToolCalls []ollamaToolReq
 		var stepEvalCount int
@@ -1063,6 +1257,15 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			stepThinking = thinkBuf.String()
 		}
 
+		// Fallback parser for models emitting XML <tool_call>{...}</tool_call> blocks
+		if len(stepToolCalls) == 0 && strings.Contains(stepContent, "<tool_call>") {
+			cleaned, parsed := parseInlineToolCalls(stepContent, allowed, step)
+			if len(parsed) > 0 {
+				stepContent = cleaned
+				stepToolCalls = parsed
+			}
+		}
+
 		// No tool calls -> final answer reached!
 		if len(stepToolCalls) == 0 {
 			if alreadyStreamed {
@@ -1105,18 +1308,49 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		})
 
 		run := agentRun{
-			index:        idx,
-			mcp:          body.MCP,
-			external:     enabledMCP,
-			edits:        &s.edits,
-			root:         workspacePath,
-			allowed:      allowed,
-			approvalMode: body.ApprovalMode,
-			turnID:       turnID,
-			checkpointed: &checkpointed,
-			emitMu:       &emitMu,
-			writer:       w,
-			flusher:      flusher,
+			index:          idx,
+			indexCache:     &s.index,
+			mcp:            body.MCP,
+			external:       enabledMCP,
+			edits:          &s.edits,
+			root:           workspacePath,
+			allowed:        allowed,
+			approvalMode:   &liveApprovalMode,
+			autoCheckpoint: autoCheckpoint,
+			turnID:         turnID,
+			stepIndex:      step,
+			maxSteps:       maxSteps,
+			checkpointed:   &checkpointed,
+			emitMu:         &emitMu,
+			writer:         w,
+			flusher:        flusher,
+		}
+		execTool := func(call ollamaToolReq) agentMessage {
+			isMutating := needsApproval(call.Function.Name) || enabledMCP[call.Function.Name] != ""
+			if !isMutating {
+				canonArgs, _ := json.Marshal(call.Function.Arguments)
+				key := call.Function.Name + ":" + string(canonArgs)
+				emitMu.Lock()
+				prevStep, dup := seenReadCalls[key]
+				if !dup {
+					seenReadCalls[key] = step
+				}
+				emitMu.Unlock()
+				if dup {
+					return agentMessage{
+						Role:       "tool",
+						ToolCallID: call.ID,
+						Content:    fmt.Sprintf("Already ran identical %s call in step %d; reuse the prior output above and continue.", call.Function.Name, prevStep),
+					}
+				}
+			}
+			msg := run.call(r.Context(), call)
+			if isMutating && !strings.HasPrefix(msg.Content, "Error:") && !strings.HasPrefix(msg.Content, "Rejected") {
+				emitMu.Lock()
+				clear(seenReadCalls)
+				emitMu.Unlock()
+			}
+			return msg
 		}
 		allReadOnly := len(stepToolCalls) > 1
 		if allReadOnly {
@@ -1134,7 +1368,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				wg.Add(1)
 				go func(idx int, call ollamaToolReq) {
 					defer wg.Done()
-					results[idx] = run.call(r.Context(), call)
+					results[idx] = execTool(call)
 				}(i, tc)
 			}
 			wg.Wait()
@@ -1147,7 +1381,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				if r.Context().Err() != nil {
 					return
 				}
-				convo = append(convo, run.call(r.Context(), tc))
+				convo = append(convo, execTool(tc))
 			}
 		}
 	}

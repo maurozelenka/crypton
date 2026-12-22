@@ -112,6 +112,21 @@ func (cache *indexCache) scan(ctx context.Context, root string, refresh bool) (p
 	return idx, err
 }
 
+func (cache *indexCache) invalidate(root string) {
+	if cache == nil {
+		return
+	}
+	base, err := safeWorkspacePath(root, "")
+	if err != nil {
+		return
+	}
+	cache.Lock()
+	if cache.root == base {
+		cache.at = time.Time{}
+	}
+	cache.Unlock()
+}
+
 var searchTerms = regexp.MustCompile(`[\pL\pN_$]{3,}`)
 
 func (idx projectIndex) relevant(query string, limit int) string {

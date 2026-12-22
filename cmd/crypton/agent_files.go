@@ -102,6 +102,58 @@ func proposeFile(root, tool string, args map[string]any) (*fileProposal, error) 
 			return nil, fmt.Errorf("old_text must match exactly once. Read the file and include unique surrounding lines%s", hint)
 		}
 		p.after = p.before[:pos] + replacement + p.before[pos+len(old):]
+	case "multi_edit":
+		if !p.exists {
+			return nil, fmt.Errorf("multi_edit needs an existing file")
+		}
+		rawEdits, ok := args["edits"].([]any)
+		if !ok || len(rawEdits) == 0 {
+			return nil, fmt.Errorf("multi_edit needs a nonempty edits array")
+		}
+		if len(rawEdits) > 25 {
+			return nil, fmt.Errorf("multi_edit supports at most 25 edits per call")
+		}
+		crlf := strings.Contains(p.before, "\r\n")
+		working := p.before
+		for i, item := range rawEdits {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("edit #%d must be an object with old_text and new_text", i+1)
+			}
+			old, _ := m["old_text"].(string)
+			replacement, okNew := m["new_text"].(string)
+			if old == "" || !okNew {
+				return nil, fmt.Errorf("edit #%d needs nonempty old_text and new_text", i+1)
+			}
+			if crlf {
+				old = windowsLines(old)
+				replacement = windowsLines(replacement)
+			}
+			pos := strings.Index(working, old)
+			if pos < 0 || pos != strings.LastIndex(working, old) {
+				hint := ""
+				if pos < 0 {
+					firstLine := ""
+					for _, l := range strings.Split(old, "\n") {
+						if t := strings.TrimSpace(l); t != "" {
+							firstLine = t
+							break
+						}
+					}
+					if firstLine != "" {
+						for li, l := range strings.Split(working, "\n") {
+							if strings.TrimSpace(l) == firstLine {
+								hint = fmt.Sprintf(" (hint: similar line near line %d — call read_file around that line)", li+1)
+								break
+							}
+						}
+					}
+				}
+				return nil, fmt.Errorf("edit #%d: old_text must match exactly once. Read the file and include unique surrounding lines%s", i+1, hint)
+			}
+			working = working[:pos] + replacement + working[pos+len(old):]
+		}
+		p.after = working
 	default:
 		return nil, fmt.Errorf("unsupported file action")
 	}

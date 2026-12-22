@@ -17,6 +17,7 @@ import {
   CircleStop,
   Cloud,
   Copy,
+  Download,
   FolderOpen,
   Lock,
   Plus,
@@ -26,6 +27,7 @@ import {
   ShieldAlert,
   Sparkles,
   Star,
+  Terminal,
   Trash2,
   X,
 } from "lucide-react";
@@ -40,9 +42,11 @@ import MistralColor from "@lobehub/icons/es/Mistral/components/Color";
 import OllamaMono from "@lobehub/icons/es/Ollama/components/Mono";
 import OpenAIMono from "@lobehub/icons/es/OpenAI/components/Mono";
 import QwenColor from "@lobehub/icons/es/Qwen/components/Color";
-import type { CLIProviderInfo, ProviderKind, ThinkingLevel } from "@/chat/types";
+import type { CLIProviderInfo, ProviderKind, ProviderProfile, ThinkingLevel } from "@/chat/types";
+import { ProviderBrandLogo } from "@/components/ConnectProviderModal";
 import { cn } from "@/lib/utils";
 import { FrontierChart } from "@/components/FrontierChart";
+import { AntigravityLogo } from "@/components/ConnectProviderModal";
 import { Loading, Skeleton } from "@/components/ui/Skeleton";
 
 export type PickerModel = {
@@ -50,7 +54,15 @@ export type PickerModel = {
   size?: number;
 };
 
-type RailTab = "favorites" | "local" | "codex-cli" | "claude-cli" | "gemini-cli" | "openai";
+type RailTab =
+  | "favorites"
+  | "local"
+  | "antigravity-cli"
+  | "codex-cli"
+  | "claude-cli"
+  | "gemini-cli"
+  | "opencode-cli"
+  | "openai";
 
 const THINKING_LEVELS: {
   id: ThinkingLevel;
@@ -58,10 +70,10 @@ const THINKING_LEVELS: {
   desc: string;
 }[] = [
   { id: "off", label: "Off", desc: "Direct reply · no thinking" },
-  { id: "low", label: "Low", desc: "Fast · 4K ctx · 2 steps" },
-  { id: "medium", label: "Medium", desc: "Balanced · 8K ctx · 5 steps" },
-  { id: "high", label: "High", desc: "Deep · 16K ctx · 8 steps" },
-  { id: "extra", label: "Extra", desc: "Max reasoning · 16K ctx · 8 steps" },
+  { id: "low", label: "Low", desc: "Fast · 4K ctx · 4 steps" },
+  { id: "medium", label: "Medium", desc: "Balanced · 8K ctx · 10 steps" },
+  { id: "high", label: "High", desc: "Deep · 16K ctx · 18 steps" },
+  { id: "extra", label: "Extra", desc: "Max reasoning · 16K ctx · 18 steps" },
 ];
 
 const families: [ModelFamily, RegExp][] = [
@@ -106,13 +118,27 @@ export function ModelBrandIcon({
 export type EffortLevel = "fast" | "balanced" | "deep";
 
 function providerToRail(provider: ProviderKind): RailTab {
-  if (provider === "claude-cli" || provider === "codex-cli" || provider === "gemini-cli") return provider;
+  if (
+    provider === "antigravity-cli" ||
+    provider === "claude-cli" ||
+    provider === "codex-cli" ||
+    provider === "gemini-cli" ||
+    provider === "opencode-cli"
+  ) {
+    return provider;
+  }
   if (provider === "openai") return "openai";
   return "local";
 }
 
 function getShortModelName(name: string, provider: ProviderKind, cliProviders?: CLIProviderInfo[]): string {
-  if (provider === "claude-cli" || provider === "codex-cli" || provider === "gemini-cli") {
+  if (
+    provider === "antigravity-cli" ||
+    provider === "claude-cli" ||
+    provider === "codex-cli" ||
+    provider === "gemini-cli" ||
+    provider === "opencode-cli"
+  ) {
     const cli = cliProviders?.find((p) => p.id === provider);
     const match = cli?.models.find((m) => m.id === name);
     if (match) return match.short;
@@ -138,6 +164,11 @@ export function ModelPicker({
   approvalMode = "ask",
   onApprovalModeChange,
   onOpenSettings,
+  onOpenConnectProvider,
+  onRunInTerminal,
+  savedProfiles = [],
+  onSelectProfile,
+  activeBaseUrl = "",
   openFrontierToken = 0,
   onSelect,
   onRefresh,
@@ -160,6 +191,11 @@ export function ModelPicker({
   approvalMode?: "ask" | "auto_edits" | "full";
   onApprovalModeChange?: (mode: "ask" | "auto_edits" | "full") => void;
   onOpenSettings?: () => void;
+  onOpenConnectProvider?: () => void;
+  onRunInTerminal?: (command: string) => void;
+  savedProfiles?: ProviderProfile[];
+  onSelectProfile?: (profile: ProviderProfile) => void;
+  activeBaseUrl?: string;
   openFrontierToken?: number;
   onSelect: (modelName: string) => void;
   onRefresh: () => void;
@@ -167,6 +203,14 @@ export function ModelPicker({
   const [open, setOpen] = useState(false);
   const [hubOpen, setHubOpen] = useState(false);
   const [railTab, setRailTab] = useState<RailTab>(() => providerToRail(provider));
+  const [stagedModel, setStagedModel] = useState<{
+    provider: ProviderKind;
+    model: string;
+    label: string;
+  } | null>(null);
+  useEffect(() => {
+    if (!open) setStagedModel(null);
+  }, [open]);
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -357,7 +401,12 @@ export function ModelPicker({
     }
   };
 
-  const isCLI = provider === "claude-cli" || provider === "codex-cli" || provider === "gemini-cli";
+  const isCLI =
+    provider === "antigravity-cli" ||
+    provider === "claude-cli" ||
+    provider === "codex-cli" ||
+    provider === "gemini-cli" ||
+    provider === "opencode-cli";
   const activeCLI = isCLI ? cliProviders.find((c) => c.id === provider) : undefined;
   const active = models.find((m) => m.name === selectedModel) ?? models[0];
   const automatic = Boolean(onAutomatic && selectedModel === "@auto" && provider === "native" && active);
@@ -372,19 +421,17 @@ export function ModelPicker({
   const triggerLabel = automatic
     ? "Automatic"
     : shortName
-      ? thinkingShort && !isCLI && provider !== "openai"
-        ? shortName
-        : shortName
+      ? shortName
       : provider === "native"
         ? "Install a model"
         : "Select model";
   const triggerFamily: ModelFamily =
-    provider === "claude-cli"
+    provider === "claude-cli" || (provider === "antigravity-cli" && /^claude/i.test(active?.name || selectedModel))
       ? "claude"
-      : provider === "gemini-cli"
+      : provider === "gemini-cli" || provider === "antigravity-cli"
         ? "gemini"
         : provider === "codex-cli"
-          ? "codex"
+          ? "openai"
           : (selected?.family ?? "generic");
 
   const source =
@@ -467,28 +514,56 @@ export function ModelPicker({
     else actions[(current + (event.key === "ArrowDown" ? 1 : -1) + actions.length) % actions.length].focus();
   }
 
+  const commitModelSelection = (
+    target: { provider: ProviderKind; model: string },
+    nextThinking?: ThinkingLevel,
+  ) => {
+    if (nextThinking) {
+      onThinkingLevelChange?.(nextThinking);
+    }
+    if (target.provider !== provider && onProviderChange) {
+      onProviderChange(target.provider, target.model);
+    } else if (
+      target.provider === "antigravity-cli" ||
+      target.provider === "claude-cli" ||
+      target.provider === "codex-cli" ||
+      target.provider === "gemini-cli" ||
+      target.provider === "opencode-cli"
+    ) {
+      onProviderChange?.(target.provider, target.model);
+    } else {
+      onSelect(target.model);
+    }
+    setStagedModel(null);
+    setOpen(false);
+  };
+
   function renderCompactInstalled(model: PickerModel, index: number, targetProvider?: ProviderKind) {
     const meta = getModelMeta(model.name);
+    const effectiveProv = targetProvider ?? provider;
+    const isStaged = stagedModel?.provider === effectiveProv && stagedModel?.model === model.name;
     const chosen =
-      !automatic &&
-      (!targetProvider || targetProvider === provider) &&
-      active?.name === model.name;
+      isStaged ||
+      (!stagedModel &&
+        !automatic &&
+        (!targetProvider || targetProvider === provider) &&
+        active?.name === model.name);
     const shortcut = index < 8 ? `Ctrl+${index + 1}` : undefined;
     return (
-      <div key={`${targetProvider || provider}:${model.name}`} className="mp-row mp-row-compact">
+      <div key={`${effectiveProv}:${model.name}`} className="mp-row mp-row-compact">
         <button
           data-model-action
           aria-pressed={chosen}
           title={model.name}
           className="mp-choice"
           onClick={() => {
-            if (targetProvider && targetProvider !== provider && onProviderChange) {
-              onProviderChange(targetProvider, model.name);
-            } else {
-              onSelect(model.name);
+            if (isStaged) {
+              commitModelSelection({ provider: effectiveProv, model: model.name });
+              return;
             }
-            setOpen(false);
+            setStagedModel({ provider: effectiveProv, model: model.name, label: meta.label });
           }}
+          onDoubleClick={() => commitModelSelection({ provider: effectiveProv, model: model.name })}
         >
           <ModelBrandIcon family={meta.family} />
           <span className="mp-name-inline">
@@ -619,7 +694,11 @@ export function ModelPicker({
 
   const results = hubOpen || query ? availableToDownload : availableToDownload.slice(0, 3);
   const railCLI =
-    railTab === "claude-cli" || railTab === "codex-cli" || railTab === "gemini-cli"
+    railTab === "antigravity-cli" ||
+    railTab === "claude-cli" ||
+    railTab === "codex-cli" ||
+    railTab === "gemini-cli" ||
+    railTab === "opencode-cli"
       ? cliProviders.find((c) => c.id === railTab)
       : undefined;
   const activeThinkingMeta = THINKING_LEVELS.find((l) => l.id === thinkingLevel) ?? THINKING_LEVELS[2];
@@ -638,6 +717,7 @@ export function ModelPicker({
       aria-pressed={railTab === id}
       onClick={() => {
         setRailTab(id);
+        setStagedModel(null);
         setCatalogQuery("");
       }}
       className={cn("mp-rail-btn", railTab === id && "is-active")}
@@ -654,21 +734,101 @@ export function ModelPicker({
         (m) => !q || `${m.label} ${m.id} ${m.desc || ""}`.toLowerCase().includes(q),
       );
       const cliFamily: ModelFamily =
-        railCLI.id === "claude-cli" ? "claude" : railCLI.id === "gemini-cli" ? "gemini" : "codex";
+        railCLI.id === "claude-cli"
+          ? "claude"
+          : railCLI.id === "gemini-cli" || railCLI.id === "antigravity-cli"
+            ? "gemini"
+            : "openai";
       return (
         <div className="mp-col-section">
           <div className={cn("mp-cli-status", railCLI.installed ? "is-ready" : "is-missing")}>
-            <span className={cn("mp-status-dot", railCLI.installed ? "bg-emerald-400" : "bg-zinc-500")} />
-            {railCLI.installed ? (
-              <span className="truncate">
-                Subscription ready · runs via local <code>{railCLI.cli}</code> CLI
-              </span>
-            ) : (
-              <span className="truncate">
-                Install <code>{railCLI.cli}</code> CLI to use your subscription
-              </span>
-            )}
+            <span
+              className={cn(
+                "mp-status-dot",
+                railCLI.installed
+                  ? railCLI.authenticated
+                    ? "bg-emerald-400"
+                    : "bg-amber-400"
+                  : "bg-zinc-500",
+              )}
+            />
+            <span className="truncate" title={railCLI.authDetail || railCLI.cli}>
+              {railCLI.installed
+                ? railCLI.authenticated
+                  ? (railCLI.authDetail
+                      ? railCLI.authDetail
+                          .replace(/^Signed in as\s+/i, "")
+                          .replace(/\s*\(Google OAuth\)\.?$/i, "")
+                          .replace(/\.$/, "")
+                      : `Ready · ${railCLI.cli}`)
+                  : `Installed · sign in to ${railCLI.cli}`
+                : `Install ${railCLI.cli} CLI`}
+            </span>
             <div className="ml-auto flex shrink-0 items-center gap-1">
+              {!railCLI.installed && onRunInTerminal && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRunInTerminal(railCLI.installCmd);
+                    setOpen(false);
+                  }}
+                  className="mp-mini-btn"
+                  title={railCLI.installCmd}
+                >
+                  <Terminal size={11} />
+                  Install
+                </button>
+              )}
+              {railCLI.installed && !railCLI.authenticated && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (
+                      railCLI.id === "antigravity-cli" ||
+                      railCLI.id === "codex-cli" ||
+                      railCLI.id === "claude-cli"
+                    ) {
+                      void fetch("/api/cli-providers/login", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ provider: railCLI.id }),
+                      }).then((r) => {
+                        if (!r.ok && onRunInTerminal) {
+                          onRunInTerminal(railCLI.loginHint);
+                          setOpen(false);
+                        }
+                      });
+                    } else if (onRunInTerminal) {
+                      onRunInTerminal(railCLI.loginHint);
+                      setOpen(false);
+                    }
+                  }}
+                  className="mp-mini-btn"
+                  title={`Sign in to ${railCLI.name}`}
+                >
+                  Sign in
+                </button>
+              )}
+              {railCLI.installed &&
+                railCLI.authenticated &&
+                (railCLI.id === "antigravity-cli" ||
+                  railCLI.id === "codex-cli" ||
+                  railCLI.id === "claude-cli") && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void fetch("/api/cli-providers/logout", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ provider: railCLI.id }),
+                      }).then(() => onRefreshCLI?.());
+                    }}
+                    className="mp-mini-btn"
+                    title={`Sign out of ${railCLI.name}`}
+                  >
+                    Sign out
+                  </button>
+                )}
               {!railCLI.installed && (
                 <button
                   type="button"
@@ -681,7 +841,7 @@ export function ModelPicker({
                   title={railCLI.installCmd}
                 >
                   {copiedCmd === railCLI.id ? <Check size={11} className="text-emerald-400" /> : <Copy size={11} />}
-                  {copiedCmd === railCLI.id ? "Copied" : "Copy cmd"}
+                  {copiedCmd === railCLI.id ? "Copied" : "Copy"}
                 </button>
               )}
               {onRefreshCLI && (
@@ -699,7 +859,8 @@ export function ModelPicker({
           </div>
 
           {cliModels.map((m, idx) => {
-            const chosen = provider === railCLI.id && selectedModel === m.id;
+            const isStaged = stagedModel?.provider === railCLI.id && stagedModel?.model === m.id;
+            const chosen = isStaged || (!stagedModel && provider === railCLI.id && selectedModel === m.id);
             return (
               <div key={m.id} className="mp-row mp-row-compact">
                 <button
@@ -714,11 +875,17 @@ export function ModelPicker({
                       setTimeout(() => setCopiedCmd((c) => (c === railCLI.id ? null : c)), 1800);
                       return;
                     }
-                    onProviderChange?.(railCLI.id, m.id);
-                    setOpen(false);
+                    if (isStaged) {
+                      commitModelSelection({ provider: railCLI.id, model: m.id });
+                      return;
+                    }
+                    setStagedModel({ provider: railCLI.id, model: m.id, label: m.short || m.label });
+                  }}
+                  onDoubleClick={() => {
+                    if (railCLI.installed) commitModelSelection({ provider: railCLI.id, model: m.id });
                   }}
                 >
-                  <ModelBrandIcon family={cliFamily} />
+                  <ModelBrandIcon family={/^claude/i.test(m.id) ? "claude" : cliFamily} />
                   <span className="mp-name-inline">
                     <span className={cn("truncate", !railCLI.installed && "text-zinc-400")}>{m.label}</span>
                     {chosen && <Check size={14} className="mp-check-inline" />}
@@ -733,28 +900,72 @@ export function ModelPicker({
     }
 
     if (railTab === "openai") {
-      if (provider === "openai" && models.length > 0) {
-        return (
-          <div className="mp-col-section">
-            {installed.map((m, idx) => renderCompactInstalled(m, idx, "openai"))}
-            {!installed.length && <p className="mp-empty">No matching API models</p>}
-          </div>
-        );
-      }
       return (
-        <div className="mp-api-empty">
-          <Cloud size={22} className="text-zinc-400" />
-          <p>Connect OpenRouter, OpenAI, DeepSeek, Gemini API, Groq, or LM Studio.</p>
-          <button
-            type="button"
-            onClick={() => {
-              setOpen(false);
-              onOpenSettings?.();
-            }}
-            className="mp-mini-btn mp-mini-btn-accent"
-          >
-            Configure API key in Settings →
-          </button>
+        <div className="mp-col-section">
+          {savedProfiles.length > 0 && (
+            <div className="mb-1 border-b border-white/[0.06] pb-1.5">
+              <div className="mp-subhead">
+                <span>Saved connections</span>
+                {onOpenConnectProvider && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpen(false);
+                      onOpenConnectProvider();
+                    }}
+                  >
+                    + Add
+                  </button>
+                )}
+              </div>
+              {savedProfiles.map((prof) => {
+                const isActive = provider === "openai" && activeBaseUrl === prof.baseUrl;
+                return (
+                  <div key={prof.id} className="mp-row mp-row-compact">
+                    <button
+                      type="button"
+                      className="mp-choice"
+                      aria-pressed={isActive}
+                      onClick={() => onSelectProfile?.(prof)}
+                    >
+                      <ProviderBrandLogo family={prof.family} size={15} />
+                      <span className="mp-name-inline">
+                        <span className="truncate">{prof.label}</span>
+                        {isActive && <Check size={13} className="mp-check-inline" />}
+                      </span>
+                      {prof.modelCount != null && (
+                        <span className="text-[10.5px] text-zinc-500">{prof.modelCount}</span>
+                      )}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {provider === "openai" && models.length > 0 ? (
+            <>
+              {installed.map((m, idx) => renderCompactInstalled(m, idx, "openai"))}
+              {!installed.length && <p className="mp-empty">No matching API models</p>}
+            </>
+          ) : savedProfiles.length === 0 ? (
+            <div className="mp-api-empty">
+              <Cloud size={22} className="text-zinc-400" />
+              <p>Connect OpenRouter, OpenAI, DeepSeek, Groq, xAI, Gemini API, or LM Studio.</p>
+              <button
+                type="button"
+                onClick={() => {
+                  setOpen(false);
+                  if (onOpenConnectProvider) onOpenConnectProvider();
+                  else onOpenSettings?.();
+                }}
+                className="mp-mini-btn mp-mini-btn-accent"
+              >
+                Connect API provider →
+              </button>
+            </div>
+          ) : (
+            <p className="mp-empty">Select a saved connection above to load models.</p>
+          )}
         </div>
       );
     }
@@ -1075,6 +1286,12 @@ export function ModelPicker({
                     {renderRailButton("favorites", "Favorites & Installed", <Star size={16} />)}
                     {renderRailButton("local", "Local Open-Source (Native / Ollama)", <OllamaMono size={16} />)}
                     {renderRailButton(
+                      "antigravity-cli",
+                      "Antigravity CLI subscription",
+                      <AntigravityLogo size={16} />,
+                      cliProviders.find((c) => c.id === "antigravity-cli")?.installed,
+                    )}
+                    {renderRailButton(
                       "codex-cli",
                       "Codex CLI subscription",
                       <OpenAIMono size={16} />,
@@ -1086,23 +1303,42 @@ export function ModelPicker({
                       <ClaudeColor size={16} />,
                       cliProviders.find((c) => c.id === "claude-cli")?.installed,
                     )}
-                    {renderRailButton(
-                      "gemini-cli",
-                      "Gemini CLI subscription",
-                      <GeminiColor size={16} />,
-                      cliProviders.find((c) => c.id === "gemini-cli")?.installed,
-                    )}
-                    {renderRailButton("openai", "Cloud APIs (OpenAI, DeepSeek, OpenRouter, Groq…)", <Cloud size={16} strokeWidth={1.75} />)}
+                    {cliProviders.find((c) => c.id === "opencode-cli")?.installed &&
+                      renderRailButton(
+                        "opencode-cli",
+                        "OpenCode CLI",
+                        <Terminal size={15} strokeWidth={1.8} />,
+                        true,
+                      )}
+                    {renderRailButton("openai", "Cloud APIs (OpenRouter, OpenAI, DeepSeek, Groq, xAI…)", <Cloud size={16} strokeWidth={1.75} />)}
                   </div>
-                  <button
-                    type="button"
-                    className="mp-rail-add"
-                    title="Browse open-source model catalog"
-                    aria-label="Open model catalog"
-                    onClick={() => changeView(true)}
-                  >
-                    <Plus size={16} />
-                  </button>
+                  <div className="flex w-full flex-col items-center gap-0.5">
+                    <button
+                      type="button"
+                      className="mp-rail-add"
+                      title="Browse GGUF model catalog"
+                      aria-label="Open model catalog"
+                      onClick={() => changeView(true)}
+                    >
+                      <Download size={15} />
+                    </button>
+                    <button
+                      type="button"
+                      className="mp-rail-add"
+                      title="Connect provider"
+                      aria-label="Connect provider"
+                      onClick={() => {
+                        if (onOpenConnectProvider) {
+                          setOpen(false);
+                          onOpenConnectProvider();
+                        } else {
+                          changeView(true);
+                        }
+                      }}
+                    >
+                      <Plus size={16} />
+                    </button>
+                  </div>
                 </nav>
 
                 {/* Middle models column */}
@@ -1177,7 +1413,7 @@ export function ModelPicker({
                 <div className="mp-thinking">
                   <div className="mp-thinking-head">
                     <span>Thinking Level</span>
-                    <span className="truncate text-zinc-500">{shortName || "Auto"}</span>
+                    <span className="truncate text-zinc-300">{stagedModel?.label || shortName || "Auto"}</span>
                   </div>
                   <div className="mp-thinking-list">
                     {THINKING_LEVELS.map((lvl) => {
@@ -1187,7 +1423,14 @@ export function ModelPicker({
                           key={lvl.id}
                           type="button"
                           aria-pressed={activeLvl}
-                          onClick={() => onThinkingLevelChange?.(lvl.id)}
+                          onClick={() => {
+                            if (stagedModel) {
+                              commitModelSelection(stagedModel, lvl.id);
+                            } else {
+                              onThinkingLevelChange?.(lvl.id);
+                              setOpen(false);
+                            }
+                          }}
                           className={cn("mp-thinking-item", activeLvl && "is-active")}
                         >
                           <span>{lvl.label}</span>
@@ -1196,7 +1439,19 @@ export function ModelPicker({
                       );
                     })}
                   </div>
-                  <div className="mp-thinking-desc">{activeThinkingMeta.desc}</div>
+                  <div className="mp-thinking-desc">
+                    {stagedModel ? (
+                      <button
+                        type="button"
+                        onClick={() => commitModelSelection(stagedModel)}
+                        className="w-full rounded-md bg-[var(--accent)] px-2.5 py-1.5 text-center text-[11.5px] font-semibold text-black hover:opacity-90 cursor-pointer"
+                      >
+                        Use {stagedModel.label}
+                      </button>
+                    ) : (
+                      activeThinkingMeta.desc
+                    )}
+                  </div>
                 </div>
               </div>
 

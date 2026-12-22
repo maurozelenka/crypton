@@ -1,6 +1,7 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useState } from "react";
 import {
   Check,
+  Copy,
   FileCode,
   FilePen,
   FileSearch,
@@ -15,13 +16,52 @@ import type { AgentStep } from "@/chat/types";
 type Undo = (step: AgentStep) => Promise<void>;
 
 function toolIcon(name: string) {
-  if (name === "read_file" || name === "list_files") return FileCode;
-  if (name === "edit_file" || name === "write_file") return FilePen;
-  if (name === "search_files" || name === "find_symbol") return FileSearch;
+  if (name === "read_file" || name === "view_file" || name === "list_files" || name === "list_dir") return FileCode;
+  if (name === "edit_file" || name === "write_file" || name === "multi_edit" || name === "write_to_file" || name === "replace_file_content") return FilePen;
+  if (name === "search_files" || name === "find_symbol" || name === "grep_search" || name === "find_by_name") return FileSearch;
   if (name === "run_command") return Terminal;
-  if (name === "web_search" || name === "fetch_url") return Globe;
+  if (name === "web_search" || name === "fetch_url" || name === "search_web") return Globe;
   if (name.startsWith("git_")) return GitBranch;
   return Sparkles;
+}
+
+function toolVerb(name: string): string {
+  switch (name) {
+    case "write_file":
+    case "write_to_file":
+      return "Wrote";
+    case "edit_file":
+    case "multi_edit":
+    case "replace_file_content":
+    case "multi_replace_file_content":
+      return "Edited";
+    case "read_file":
+    case "view_file":
+      return "Read";
+    case "list_files":
+    case "list_dir":
+      return "Listed";
+    case "search_files":
+    case "grep_search":
+    case "find_by_name":
+    case "find_symbol":
+      return "Searched";
+    case "run_command":
+      return "Ran command";
+    case "web_search":
+    case "search_web":
+      return "Searched web";
+    default:
+      return name.replaceAll("_", " ");
+  }
+}
+
+function cleanStepTarget(step: AgentStep): string {
+  const raw = (step.target || "").trim();
+  if (raw && raw !== "null" && raw !== "undefined" && raw !== "{}") return raw;
+  const args = (step.args || "").trim();
+  if (!args || args === "null" || args === "undefined" || args === "{}" || args === "[]") return "";
+  return args;
 }
 
 function Preview({ text, command }: { text: string; command: boolean }) {
@@ -72,7 +112,11 @@ function Approval({
       const response = await fetch("/api/agent/approve", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: step.id, approved }),
+        body: JSON.stringify({
+          id: step.id,
+          approved,
+          autoApprove: approved && autoApprove ? (command ? "all" : "edits") : "",
+        }),
       });
       if (!response.ok) {
         throw new Error(
@@ -208,42 +252,71 @@ const Step = memo(function Step({
   undo?: Undo;
   onAutoApproveSession?: (tool: string) => void;
 }) {
+  const [copied, setCopied] = useState(false);
   const pending = step.status === "pending_approval" && live;
   const interrupted = !live && (step.status === "pending_approval" || step.status === "running");
-  const status = interrupted
-    ? "Interrupted"
-    : pending
-      ? "Review required"
-      : step.status === "running"
-        ? "Running…"
-        : step.summary || step.status;
   const command = step.tool === "run_command";
   const external = step.tool.startsWith("mcp_");
-  const label = step.target || (step.args === "{}" ? "" : step.args);
+  const label = cleanStepTarget(step);
   const Icon = toolIcon(step.tool);
+  const verb = toolVerb(step.tool);
+  const looksLikePath = Boolean(label) && !command && (/[\\/]/.test(label) || /\.[a-z0-9]{1,6}$/i.test(label));
+  const durationText =
+    !pending && step.status === "done" && typeof step.durationMs === "number" && step.durationMs > 0
+      ? step.durationMs >= 1000
+        ? `${(step.durationMs / 1000).toFixed(1)}s`
+        : `${step.durationMs}ms`
+      : "";
 
   return (
     <div
-      className={`min-w-0 border-b border-white/[0.05] py-1.5 font-mono text-[11px] last:border-b-0 ${
-        pending ? "pl-2 border-l-2 border-l-red-500/80" : ""
+      className={`group/step min-w-0 border-b border-white/[0.045] py-1.5 text-[12px] last:border-b-0 ${
+        pending ? "border-l-2 border-l-[var(--accent)] pl-2.5" : ""
       }`}
     >
       <div className="flex items-center gap-2">
-        <Icon size={12.5} className={pending ? "shrink-0 text-red-400" : "shrink-0 text-zinc-500"} />
-        <span className="shrink-0 font-medium text-zinc-200">{step.tool.replaceAll("_", " ")}</span>
-        <span className="min-w-0 flex-1 truncate text-zinc-400" title={label}>
-          {label}
-        </span>
-        <span
-          className={`shrink-0 text-[10.5px] ${
-            step.status === "failed"
-              ? "text-red-400"
-              : step.status === "done"
-                ? "text-emerald-400/90"
-                : "text-amber-300"
-          }`}
-        >
-          {status}
+        <Icon
+          size={13}
+          className={
+            pending
+              ? "shrink-0 text-[var(--accent)]"
+              : step.status === "failed"
+                ? "shrink-0 text-red-400"
+                : "shrink-0 text-zinc-500"
+          }
+        />
+        <span className="shrink-0 font-medium text-zinc-300">{verb}</span>
+        {label && (
+          <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-zinc-400" title={label}>
+            {label}
+          </span>
+        )}
+        {!label && <span className="flex-1" />}
+        {looksLikePath && (
+          <button
+            type="button"
+            onClick={() => {
+              void navigator.clipboard.writeText(label);
+              setCopied(true);
+              setTimeout(() => setCopied(false), 1200);
+            }}
+            title={`Copy path: ${label}`}
+            className="inline-flex shrink-0 items-center rounded p-0.5 text-zinc-500 opacity-0 transition-opacity hover:bg-white/[0.06] hover:text-zinc-200 group-hover/step:opacity-100 cursor-pointer"
+          >
+            {copied ? <Check size={11} className="text-emerald-400" /> : <Copy size={11} />}
+          </button>
+        )}
+        <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] text-zinc-500">
+          {durationText && <span>{durationText}</span>}
+          {pending ? (
+            <span className="text-[var(--accent)]">Approval needed</span>
+          ) : interrupted ? (
+            <span className="text-amber-400/90">Stopped</span>
+          ) : step.status === "running" ? (
+            <span className="size-1.5 animate-pulse rounded-full bg-[var(--accent)]" />
+          ) : step.status === "failed" ? (
+            <span className="text-red-400">Failed</span>
+          ) : null}
         </span>
       </div>
       {pending && step.id && <Approval step={step} onAutoApproveSession={onAutoApproveSession} />}
@@ -281,6 +354,8 @@ export const AgentActivity = memo(function AgentActivity({
   checkpointId,
   onRestoreCheckpoint,
   onAutoApproveSession,
+  onViewDiff,
+  onRunTests,
 }: {
   steps: AgentStep[];
   live: boolean;
@@ -289,61 +364,31 @@ export const AgentActivity = memo(function AgentActivity({
   checkpointId?: string;
   onRestoreCheckpoint?: (id: string) => Promise<void>;
   onAutoApproveSession?: (tool: string) => void;
+  onViewDiff?: () => void;
+  onRunTests?: () => void;
 }) {
-  const [elapsedSec, setElapsedSec] = useState(0);
   const [confirmRestore, setConfirmRestore] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [restoreErr, setRestoreErr] = useState("");
 
-  useEffect(() => {
-    if (!live) return;
-    const start = Date.now();
-    setElapsedSec(0);
-    const id = window.setInterval(() => {
-      setElapsedSec((Date.now() - start) / 1000);
-    }, 200);
-    return () => window.clearInterval(id);
-  }, [live]);
-
   const files = new Set(
     steps
-      .filter((s) => s.status === "done" && ["edit_file", "write_file"].includes(s.tool))
-      .map((s) => s.target),
+      .filter((s) => s.status === "done" && ["edit_file", "write_file", "write_to_file", "multi_edit", "replace_file_content"].includes(s.tool))
+      .map((s) => cleanStepTarget(s))
+      .filter(Boolean),
   );
-  const failures = steps.filter((s) => s.status === "failed").length;
   const allSources = steps.flatMap(
     (s) => (s as { sources?: { title: string; url: string }[] }).sources || [],
   );
   const shownSources = allSources.slice(0, 4);
   const extraSources = Math.max(0, allSources.length - shownSources.length);
+  const hasFooterActions =
+    !live && ((files.size > 0 && (onViewDiff || onRunTests)) || (checkpointId && onRestoreCheckpoint));
 
   return (
     <div className="flex w-full min-w-0 flex-col gap-1 py-0.5">
-      {/* Header */}
-      <div className="flex flex-wrap items-center gap-2 text-[12px] font-medium text-zinc-200" role="status">
-        <span className="grid grid-cols-3 gap-[2px]" aria-hidden="true">
-          {Array.from({ length: 9 }).map((_, idx) => (
-            <span
-              key={idx}
-              className={`size-[2.5px] rounded-[0.5px] ${live ? "animate-pulse bg-red-400" : "bg-sky-400"}`}
-            />
-          ))}
-        </span>
-        <span>
-          {live
-            ? `Working… ${elapsedSec.toFixed(1)}s`
-            : `Completed ${steps.length} ${steps.length === 1 ? "step" : "steps"}`}
-        </span>
-        {files.size > 0 && (
-          <span className="text-[11px] text-emerald-400">
-            · {files.size} {files.size === 1 ? "file" : "files"} changed
-          </span>
-        )}
-        {failures > 0 && <span className="text-[11px] text-red-400">· {failures} failed</span>}
-      </div>
-
-      {/* Flat vertical timeline */}
-      <div className="ml-[4px] flex flex-col border-l border-white/[0.08] pl-3.5 pt-0.5">
+      {/* Clean hairline vertical timeline (no redundant inner header) */}
+      <div className="ml-[3px] flex flex-col border-l border-white/[0.08] pl-3">
         {shownSources.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5 pb-1.5">
             {shownSources.map((src, i) => {
@@ -391,18 +436,29 @@ export const AgentActivity = memo(function AgentActivity({
         ))}
       </div>
 
-      {/* Footer */}
-      {!live && (
-        <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11.5px] text-zinc-300">
-          <span className="inline-flex items-center gap-1.5 font-medium">
-            <span className="flex size-3.5 items-center justify-center rounded-full bg-sky-500/90 text-black">
-              <Check size={9} strokeWidth={3} />
-            </span>
-            Finished thinking
-          </span>
-
+      {/* Compact inline actions only when relevant */}
+      {hasFooterActions && (
+        <div className="mt-1 flex flex-wrap items-center gap-3 pl-3 text-[11px] text-zinc-400">
+          {files.size > 0 && onViewDiff && (
+            <button
+              type="button"
+              onClick={onViewDiff}
+              className="hover:text-white underline underline-offset-2 cursor-pointer"
+            >
+              View diff
+            </button>
+          )}
+          {files.size > 0 && onRunTests && (
+            <button
+              type="button"
+              onClick={onRunTests}
+              className="hover:text-white underline underline-offset-2 cursor-pointer"
+            >
+              Run tests
+            </button>
+          )}
           {checkpointId && onRestoreCheckpoint && (
-            <span className="ml-2 inline-flex items-center gap-1.5 text-[11px]">
+            <span className="inline-flex items-center gap-1.5">
               {confirmRestore ? (
                 <>
                   <span className="text-zinc-400">Restore files to before this turn?</span>

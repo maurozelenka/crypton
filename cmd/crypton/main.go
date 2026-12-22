@@ -349,6 +349,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		ApprovalMode  string            `json:"approvalMode"`
 		Mode          string            `json:"mode"`
 		CLISessionID  string            `json:"cliSessionId"`
+		CLIPaths      map[string]string `json:"cliPaths"`
 	}
 	if err := readJSONBody(r, &body); err != nil || strings.TrimSpace(body.Model) == "" || body.Messages == nil {
 		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing model or messages"})
@@ -374,7 +375,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isCLIProvider(body.Provider) {
-		s.streamCLIProvider(w, r, body.Provider, body.Model, body.System, body.ThinkingLevel, body.ApprovalMode, body.Mode, body.WorkspacePath, body.CLISessionID, body.Messages)
+		s.streamCLIProvider(w, r, body.Provider, body.Model, body.System, body.ThinkingLevel, body.ApprovalMode, body.Mode, body.WorkspacePath, body.CLISessionID, body.Messages, body.CLIPaths)
 		return
 	}
 
@@ -721,6 +722,11 @@ func main() {
 	mux.HandleFunc("/api/update-check", srv.handleUpdateCheck)
 	mux.HandleFunc("/api/network", srv.handleNetworkInfo)
 	mux.HandleFunc("/api/cli-providers", srv.handleCLIProviders)
+	mux.HandleFunc("/api/cli-providers/login", srv.handleCLIProviderLogin)
+	mux.HandleFunc("/api/cli-providers/logout", srv.handleCLIProviderLogout)
+	mux.HandleFunc("/api/open-path", srv.handleOpenLocalPath)
+	mux.HandleFunc("/api/local-image", srv.handleLocalImage)
+	mux.HandleFunc("/api/generate-image", srv.handleGenerateImage)
 	mux.HandleFunc("/api/state", srv.handleState)
 	mux.HandleFunc("/api/models", srv.handleModels)
 	mux.HandleFunc("/api/models/import", srv.handleImportModel)

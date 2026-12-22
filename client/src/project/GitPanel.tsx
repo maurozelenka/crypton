@@ -55,13 +55,15 @@ type SubTab = "changes" | "prs" | "history";
 function DiffViewer({
   text,
   path,
+  defaultSplit = false,
   onReview,
 }: {
   text: string;
   path?: string;
+  defaultSplit?: boolean;
   onReview?: () => void;
 }) {
-  const [split, setSplit] = useState(false);
+  const [split, setSplit] = useState(defaultSplit);
   const [copied, setCopied] = useState(false);
   const lines = text.split("\n");
 
@@ -173,6 +175,8 @@ export default function GitPanel({
   dirty,
   changed,
   model,
+  initialSubTab,
+  defaultDiffLayout = "unified",
   onOpenWorkspace,
   onPromptChat,
 }: {
@@ -180,10 +184,15 @@ export default function GitPanel({
   dirty: boolean;
   changed: () => void;
   model?: Model;
+  initialSubTab?: SubTab;
+  defaultDiffLayout?: "unified" | "split";
   onOpenWorkspace?: (item: { name: string; path: string }) => void;
   onPromptChat?: (text: string) => void;
 }) {
-  const [subTab, setSubTab] = useState<SubTab>("changes");
+  const [subTab, setSubTab] = useState<SubTab>(initialSubTab || "changes");
+  useEffect(() => {
+    if (initialSubTab) setSubTab(initialSubTab);
+  }, [initialSubTab]);
   const [status, setStatus] = useState<Status>();
   const [commits, setCommits] = useState<CommitEntry[]>([]);
   const [prState, setPrState] = useState<{ available: boolean; reason?: string; prs: PREntry[] } | null>(null);
@@ -279,6 +288,9 @@ export default function GitPanel({
           provider: model.provider,
           model: model.selectedModel,
           numCtx: model.numCtx,
+          baseUrl: model.baseUrl,
+          apiKey: model.apiKey,
+          thinkingLevel: "off",
           temperature: 0.2,
           system: "Write one concise conventional commit message (max 72 chars) describing this staged diff. Output only the commit message, nothing else.",
           messages: [{ role: "user", content: status.staged.slice(0, 8000) }],
@@ -522,6 +534,7 @@ export default function GitPanel({
             <DiffViewer
               text={diff}
               path={diffPath}
+              defaultSplit={defaultDiffLayout === "split"}
               onReview={
                 onPromptChat
                   ? () =>

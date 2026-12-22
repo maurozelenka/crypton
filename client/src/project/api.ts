@@ -2,7 +2,7 @@ export type SymbolEntry = { name: string; path: string; kind: string; line: numb
 export type ProjectIndex = { files: string[]; symbols: SymbolEntry[]; partial: boolean };
 export type Tool = { name: string; description: string; inputSchema: Record<string, unknown> };
 export type Options = { root: string; endpoint: string; tools: Tool[]; specialists: string[] };
-export type Model = { provider: string; selectedModel: string; numCtx: number };
+export type Model = { provider: string; selectedModel: string; numCtx: number; baseUrl?: string; apiKey?: string };
 export const emptyOptions = (root: string): Options => ({ root, endpoint: "", tools: [], specialists: [] });
 export const memoryKey = (root: string) => "crypton.project.notes.v1:" + root;
 export function getMemory(root: string) {

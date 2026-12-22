@@ -69,10 +69,12 @@ func (s *Server) handleNetworkInfo(w http.ResponseWriter, r *http.Request) {
 	if ip != "" {
 		lanURL = "http://" + ip + ":" + p
 	}
+	hostname, _ := os.Hostname()
 	sendJSON(w, http.StatusOK, map[string]any{
 		"lanEnabled": lanModeEnabled,
 		"lanIp":      ip,
 		"lanUrl":     lanURL,
+		"hostname":   hostname,
 	})
 }
 

@@ -12,7 +12,7 @@ import (
 )
 
 func needsApproval(name string) bool {
-	return name == "edit_file" || name == "write_file" || name == "run_command"
+	return name == "edit_file" || name == "write_file" || name == "multi_edit" || name == "run_command"
 }
 
 func toolsForProject(hasProject, plan bool) ([]map[string]any, map[string]bool) {
@@ -33,18 +33,48 @@ func toolsForProject(hasProject, plan bool) ([]map[string]any, map[string]bool) 
 }
 
 type agentRun struct {
-	index        projectIndex
-	mcp          string
-	external     map[string]string
-	edits        *editHistory
-	root         string
-	allowed      map[string]bool
-	approvalMode string
-	turnID       string
-	checkpointed *bool
-	emitMu       *sync.Mutex
-	writer       http.ResponseWriter
-	flusher      http.Flusher
+	index          projectIndex
+	indexCache     *indexCache
+	mcp            string
+	external       map[string]string
+	edits          *editHistory
+	root           string
+	allowed        map[string]bool
+	approvalMode   *string
+	autoCheckpoint bool
+	turnID         string
+	stepIndex      int
+	maxSteps       int
+	checkpointed   *bool
+	emitMu         *sync.Mutex
+	writer         http.ResponseWriter
+	flusher        http.Flusher
+}
+
+func (a agentRun) currentApprovalMode() string {
+	if a.approvalMode == nil {
+		return "ask"
+	}
+	if a.emitMu != nil {
+		a.emitMu.Lock()
+		defer a.emitMu.Unlock()
+	}
+	return *a.approvalMode
+}
+
+func (a agentRun) upgradeApprovalMode(level string) {
+	if a.approvalMode == nil || level == "" {
+		return
+	}
+	if a.emitMu != nil {
+		a.emitMu.Lock()
+		defer a.emitMu.Unlock()
+	}
+	if level == "all" {
+		*a.approvalMode = "full"
+	} else if level == "edits" && *a.approvalMode != "full" {
+		*a.approvalMode = "auto_edits"
+	}
 }
 
 func (a agentRun) emit(event map[string]any) {
@@ -56,6 +86,7 @@ func (a agentRun) emit(event map[string]any) {
 }
 
 func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
+	stepStart := time.Now()
 	name, args := tc.Function.Name, tc.Function.Arguments
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
@@ -72,11 +103,32 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		if len(output) > 12500 {
 			output = output[:12500] + "\n... [truncated]"
 		}
-		a.emit(map[string]any{"agent_event": "tool_result", "canUndo": canUndo, "id": id, "tool": name, "target": target, "summary": summary, "output": output, "failed": failed, "rejected": rejected, "sources": sources})
+		if !failed && !rejected && a.root != "" && a.indexCache != nil &&
+			(name == "write_file" || name == "edit_file" || name == "multi_edit" || name == "run_command") {
+			a.indexCache.invalidate(a.root)
+		}
+		a.emit(map[string]any{
+			"agent_event": "tool_result",
+			"canUndo":     canUndo,
+			"id":          id,
+			"tool":        name,
+			"target":      target,
+			"summary":     summary,
+			"output":      output,
+			"failed":      failed,
+			"rejected":    rejected,
+			"sources":     sources,
+			"durationMs":  time.Since(stepStart).Milliseconds(),
+		})
 		return agentMessage{Role: "tool", ToolCallID: tc.ID, Content: text}
 	}
 	start := func(label string) {
-		a.emit(map[string]any{"agent_event": "tool_call", "id": id, "tool": name, "target": target, "args": label})
+		ev := map[string]any{"agent_event": "tool_call", "id": id, "tool": name, "target": target, "args": label}
+		if a.stepIndex > 0 {
+			ev["stepIndex"] = a.stepIndex
+			ev["maxSteps"] = a.maxSteps
+		}
+		a.emit(ev)
 	}
 	fail := func(err error) agentMessage {
 		start(target)
@@ -88,7 +140,13 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 	if name == "find_symbol" {
 		q, _ := args["query"].(string)
 		start(q)
-		matches := a.index.relevant(q, 30)
+		idx := a.index
+		if a.indexCache != nil && a.root != "" {
+			if refreshed, err := a.indexCache.scan(ctx, a.root, false); err == nil {
+				idx = refreshed
+			}
+		}
+		matches := idx.relevant(q, 30)
 		if matches == "" {
 			matches = "No matching declarations. Try search_files."
 		}
@@ -123,19 +181,36 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 	} else if strings.TrimSpace(target) == "" {
 		return fail(fmt.Errorf("empty command"))
 	}
-	autoApproved := a.approvalMode == "full" ||
-		(a.approvalMode == "auto_edits" && (name == "edit_file" || name == "write_file"))
+	modeNow := a.currentApprovalMode()
+	autoApproved := modeNow == "full" ||
+		(modeNow == "auto_edits" && (name == "edit_file" || name == "write_file" || name == "multi_edit"))
 	if !autoApproved {
-		ch := make(chan bool, 1)
+		ch := make(chan approvalDecision, 1)
 		pendingApprovals.Store(id, ch)
 		defer pendingApprovals.Delete(id)
-		a.emit(map[string]any{"agent_event": "approval_request", "id": id, "tool": name, "target": target, "workspace": a.root, "args": target, "preview": preview})
+		ev := map[string]any{
+			"agent_event": "approval_request",
+			"id":          id,
+			"tool":        name,
+			"target":      target,
+			"workspace":   a.root,
+			"args":        target,
+			"preview":     preview,
+		}
+		if a.stepIndex > 0 {
+			ev["stepIndex"] = a.stepIndex
+			ev["maxSteps"] = a.maxSteps
+		}
+		a.emit(ev)
 		timer := time.NewTimer(5 * time.Minute)
 		defer timer.Stop()
 		select {
-		case approved := <-ch:
-			if !approved {
+		case decision := <-ch:
+			if !decision.Approved {
 				return finish("Rejected by user. Do not retry unless asked.", "Rejected", false, true, nil)
+			}
+			if decision.AutoApprove != "" && external == "" {
+				a.upgradeApprovalMode(decision.AutoApprove)
 			}
 		case <-ctx.Done():
 			return agentMessage{Role: "tool", ToolCallID: tc.ID, Content: "Cancelled"}
@@ -144,7 +219,7 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		}
 	}
 	a.emit(map[string]any{"agent_event": "tool_approved", "id": id, "tool": name})
-	if external == "" && a.root != "" && a.checkpointed != nil && a.turnID != "" {
+	if a.autoCheckpoint && external == "" && a.root != "" && a.checkpointed != nil && a.turnID != "" {
 		a.emitMu.Lock()
 		alreadyCP := *a.checkpointed
 		if !alreadyCP {

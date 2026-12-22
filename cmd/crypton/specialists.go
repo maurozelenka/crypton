@@ -65,7 +65,8 @@ func (s *Server) specialist(r *http.Request, parent agentRequest, role, task str
 		task += idx.explicitContext(parent.WorkspacePath, task)
 	}
 	child := agentRequest{
-		Model: parent.Model, Provider: parent.Provider, NumCtx: parent.NumCtx, WorkspacePath: parent.WorkspacePath, Mode: "plan",
+		Model: parent.Model, Provider: parent.Provider, BaseURL: parent.BaseURL, APIKey: parent.APIKey,
+		ThinkingLevel: "off", NumCtx: parent.NumCtx, WorkspacePath: parent.WorkspacePath, Mode: "plan",
 		MaxSteps: 3, Memory: parent.Memory, internal: true,
 		System:   "You are the " + role + ". " + description + " Inspect files if needed. Return a concise report under 350 words. Do not claim to have changed files or run commands.",
 		Messages: []incomingMessage{{Role: "user", Content: task}},

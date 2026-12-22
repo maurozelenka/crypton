@@ -328,6 +328,7 @@ dialog.model-picker.is-floating {
 .mp-progress,
 .mp-error {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 8px;
   padding: 0 var(--inset);
@@ -631,6 +632,8 @@ dialog.model-picker.mp-hub {
 }
 .mp-tabs {
   display: flex;
+  flex: none;
+  min-height: 40px;
   gap: 22px;
   align-items: center;
   overflow-x: auto;

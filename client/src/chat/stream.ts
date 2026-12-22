@@ -19,6 +19,9 @@ type ChatEvent = {
   canUndo?: boolean;
   output?: string;
   summary?: string;
+  durationMs?: number;
+  stepIndex?: number;
+  maxSteps?: number;
   sources?: WebSource[];
 };
 
@@ -83,11 +86,21 @@ export function applyAgentEvent(message: Message, event: ChatEvent): Message {
         target: String(event.target || ""),
         preview: String(event.preview || ""),
         workspace: event.workspace,
+        stepIndex: event.stepIndex,
+        maxSteps: event.maxSteps,
         status: "pending_approval",
       });
       break;
     case "tool_call":
-      agentSteps.push({ id: event.id, target: event.target, tool, args, status: "running" });
+      agentSteps.push({
+        id: event.id,
+        target: event.target,
+        tool,
+        args,
+        stepIndex: event.stepIndex,
+        maxSteps: event.maxSteps,
+        status: "running",
+      });
       break;
     case "tool_approved": {
       const index = agentSteps.findIndex((step) => step.id && step.id === event.id);
@@ -129,6 +142,7 @@ function finishStep(steps: AgentStep[], event: ChatEvent) {
     steps[i] = {
       ...step,
       canUndo: event.canUndo,
+      durationMs: event.durationMs,
       status: event.rejected ? "rejected" : event.failed ? "failed" : "done",
       summary: String(event.summary || (event.rejected ? "Rejected" : event.failed ? "Failed" : "done")),
       output: step.tool === "run_command" && step.output ? step.output : event.output,

@@ -150,8 +150,12 @@ func workspaceReadFile(root, relPath string) (string, string) {
 }
 
 func workspaceSearchFiles(root, query string) (string, string) {
-	q := strings.ToLower(strings.TrimSpace(query))
-	if q == "" {
+	return workspaceSearchFilesFiltered(root, query, "", false)
+}
+
+func workspaceSearchFilesFiltered(root, query, include string, isRegex bool) (string, string) {
+	rawQuery := strings.TrimSpace(query)
+	if rawQuery == "" {
 		return "Error: empty search query", "Empty query"
 	}
 	absRoot, err := safeWorkspacePath(root, "")
@@ -159,8 +163,19 @@ func workspaceSearchFiles(root, query string) (string, string) {
 		return "Error: " + err.Error(), "Invalid workspace"
 	}
 
+	var re *regexp.Regexp
+	q := strings.ToLower(rawQuery)
+	if isRegex {
+		re, err = regexp.Compile("(?i)" + rawQuery)
+		if err != nil {
+			return "Error: invalid regex: " + err.Error(), "Invalid regex"
+		}
+	}
+	inc := strings.TrimSpace(strings.ReplaceAll(include, "\\", "/"))
+	incLower := strings.ToLower(inc)
+
 	var matches []string
-	const maxMatches = 30
+	const maxMatches = 40
 
 	_ = filepath.WalkDir(absRoot, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil || d.Type()&os.ModeSymlink != 0 {
@@ -175,6 +190,16 @@ func workspaceSearchFiles(root, query string) (string, string) {
 		if len(matches) >= maxMatches {
 			return filepath.SkipAll
 		}
+		rel, _ := filepath.Rel(absRoot, path)
+		relSlash := filepath.ToSlash(rel)
+		if inc != "" {
+			base := filepath.Base(relSlash)
+			matchedGlob, _ := filepath.Match(incLower, strings.ToLower(base))
+			matchedRelGlob, _ := filepath.Match(incLower, strings.ToLower(relSlash))
+			if !matchedGlob && !matchedRelGlob && !strings.Contains(strings.ToLower(relSlash), incLower) {
+				return nil
+			}
+		}
 		info, err := d.Info()
 		if err != nil || info.Size() > 512*1024 {
 			return nil
@@ -185,14 +210,18 @@ func workspaceSearchFiles(root, query string) (string, string) {
 		}
 		defer f.Close()
 
-		rel, _ := filepath.Rel(absRoot, path)
-		relSlash := filepath.ToSlash(rel)
 		scanner := bufio.NewScanner(f)
 		lineNo := 0
 		for scanner.Scan() {
 			lineNo++
 			line := scanner.Text()
-			if strings.Contains(strings.ToLower(line), q) {
+			hit := false
+			if re != nil {
+				hit = re.MatchString(line)
+			} else {
+				hit = strings.Contains(strings.ToLower(line), q)
+			}
+			if hit {
 				trimmed := strings.TrimSpace(line)
 				if len(trimmed) > 160 {
 					trimmed = trimmed[:160] + "..."
@@ -207,7 +236,7 @@ func workspaceSearchFiles(root, query string) (string, string) {
 	})
 
 	if len(matches) == 0 {
-		return "No matches found for: " + query, "0 matches"
+		return "No matches found for: " + rawQuery, "0 matches"
 	}
 	return strings.Join(matches, "\n"), fmt.Sprintf("%d match(es)", len(matches))
 }

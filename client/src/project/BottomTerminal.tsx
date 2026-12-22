@@ -3,7 +3,7 @@ import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
-import { Plus, SendHorizontal, Terminal as TerminalIcon, Trash2, X } from "lucide-react";
+import { FolderOpen, Plus, SendHorizontal, Terminal as TerminalIcon, Trash2, X } from "lucide-react";
 
 type ShellOption = {
   id: string;
@@ -11,11 +11,16 @@ type ShellOption = {
   path?: string;
 };
 
-type TermTab = {
+export type TermTab = {
   id: string;
   title: string;
   shell: string;
   cwd: string;
+};
+
+export type PendingTerminalCommand = {
+  id: number;
+  command: string;
 };
 
 const XTERM_THEME = {
@@ -42,15 +47,19 @@ const XTERM_THEME = {
   brightWhite: "#ffffff",
 };
 
-function TerminalPane({
+export function TerminalPane({
   tab,
   active,
   onRegisterBuffer,
+  onRegisterSender,
+  onReady,
   onChanged,
 }: {
   tab: TermTab;
   active: boolean;
   onRegisterBuffer: (id: string, getter: (() => string) | null, clearer: (() => void) | null) => void;
+  onRegisterSender?: (id: string, sender: ((data: string) => boolean) | null) => void;
+  onReady?: (id: string) => void;
   onChanged: () => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -59,6 +68,8 @@ function TerminalPane({
   const termRef = useRef<XTerm | null>(null);
   const onChangedRef = useRef(onChanged);
   onChangedRef.current = onChanged;
+  const onReadyRef = useRef(onReady);
+  onReadyRef.current = onReady;
 
   useEffect(() => {
     const el = containerRef.current;
@@ -113,6 +124,7 @@ function TerminalPane({
       }
       sendWS({ type: "resize", cols: term.cols, rows: term.rows });
       term.focus();
+      onReadyRef.current?.(tab.id);
     };
 
     ws.onmessage = (ev) => {
@@ -162,7 +174,17 @@ function TerminalPane({
       return lines.join("\n").trim();
     };
     const clearTerm = () => term.clear();
+    const sendRaw = (data: string) => {
+      const sock = wsRef.current;
+      if (sock && sock.readyState === WebSocket.OPEN) {
+        sock.send(JSON.stringify({ type: "input", data }));
+        term.focus();
+        return true;
+      }
+      return false;
+    };
     onRegisterBuffer(tab.id, getRecentText, clearTerm);
+    onRegisterSender?.(tab.id, sendRaw);
 
     const ro = new ResizeObserver(() => {
       if (!el.offsetWidth || !el.offsetHeight) return;
@@ -177,6 +199,7 @@ function TerminalPane({
 
     return () => {
       onRegisterBuffer(tab.id, null, null);
+      onRegisterSender?.(tab.id, null);
       ro.disconnect();
       ws.close();
       term.dispose();
@@ -184,7 +207,7 @@ function TerminalPane({
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [tab.id, tab.shell, tab.cwd, onRegisterBuffer]);
+  }, [tab.id, tab.shell, tab.cwd, onRegisterBuffer, onRegisterSender]);
 
   useEffect(() => {
     if (!active) return;
@@ -216,6 +239,8 @@ function TerminalPane({
 export default function BottomTerminal({
   root,
   workspaceName,
+  pendingCommand,
+  onCommandSent,
   onPickFolder: _onPickFolder,
   onClose,
   onChanged,
@@ -223,6 +248,8 @@ export default function BottomTerminal({
 }: {
   root?: string;
   workspaceName?: string;
+  pendingCommand?: PendingTerminalCommand | null;
+  onCommandSent?: (id: number) => void;
   onPickFolder: () => void;
   onClose: () => void;
   onChanged: () => void;
@@ -238,6 +265,10 @@ export default function BottomTerminal({
   const [activeId, setActiveId] = useState<string>("");
   const buffersRef = useRef(new Map<string, () => string>());
   const clearersRef = useRef(new Map<string, () => void>());
+  const sendersRef = useRef(new Map<string, (data: string) => boolean>());
+  const sentCmdIdRef = useRef<number>(0);
+  const pendingRef = useRef<PendingTerminalCommand | null>(null);
+  pendingRef.current = pendingCommand ?? null;
   const seqRef = useRef(1);
 
   const registerBuffer = useCallback(
@@ -249,6 +280,34 @@ export default function BottomTerminal({
     },
     [],
   );
+
+  const registerSender = useCallback(
+    (id: string, sender: ((data: string) => boolean) | null) => {
+      if (sender) sendersRef.current.set(id, sender);
+      else sendersRef.current.delete(id);
+    },
+    [],
+  );
+
+  const flushPending = useCallback(
+    (targetId?: string) => {
+      const pending = pendingRef.current;
+      if (!pending || pending.id === sentCmdIdRef.current) return;
+      const id = targetId || activeId;
+      const sender = sendersRef.current.get(id);
+      if (sender && sender(pending.command + "\r")) {
+        sentCmdIdRef.current = pending.id;
+        onCommandSent?.(pending.id);
+      }
+    },
+    [activeId, onCommandSent],
+  );
+
+  useEffect(() => {
+    if (pendingCommand && activeId) {
+      flushPending(activeId);
+    }
+  }, [pendingCommand, activeId, flushPending]);
 
   useEffect(() => {
     let active = true;
@@ -389,6 +448,27 @@ export default function BottomTerminal({
               ))}
             </select>
           )}
+          {root && (
+            <button
+              type="button"
+              onClick={() => {
+                const activeTab = tabs.find((t) => t.id === activeId);
+                const escaped = root.replace(/'/g, "''");
+                const cmd =
+                  activeTab?.shell === "cmd"
+                    ? `cd /d "${root}"`
+                    : activeTab?.shell === "bash"
+                      ? `cd "${root.replace(/\\/g, "/")}"`
+                      : `Set-Location -LiteralPath '${escaped}'`;
+                sendersRef.current.get(activeId)?.(cmd + "\r");
+              }}
+              title={`Jump shell to ${root}`}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:bg-white/[0.07] hover:text-white cursor-pointer"
+            >
+              <FolderOpen size={11} />
+              cd project
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -430,6 +510,8 @@ export default function BottomTerminal({
             tab={tab}
             active={tab.id === activeId}
             onRegisterBuffer={registerBuffer}
+            onRegisterSender={registerSender}
+            onReady={(id) => flushPending(id)}
             onChanged={onChanged}
           />
         ))}

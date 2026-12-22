@@ -93,7 +93,13 @@ export default function Editor({ root, file, update, symbols, model, refresh, re
       const res = await fetch("/api/chat", {
         method: "POST", headers: { "Content-Type": "application/json" }, signal: job.signal,
         body: JSON.stringify({
-          provider: model.provider, model: model.selectedModel, numCtx: model.numCtx, temperature: 0.15,
+          provider: model.provider,
+          model: model.selectedModel,
+          numCtx: model.numCtx,
+          baseUrl: model.baseUrl,
+          apiKey: model.apiKey,
+          thinkingLevel: "off",
+          temperature: 0.15,
           system: "Complete code at <cursor>. Return only the inserted text. No Markdown, explanation or surrounding code.",
           messages: [{ role: "user", content: file.path + "\n" + context +
             (from !== to ? "\nImprove this selected code in place:\n" + source.slice(from, to).slice(0, 3000) : "") }],
@@ -122,8 +128,8 @@ export default function Editor({ root, file, update, symbols, model, refresh, re
         attach(file.path, selected || file.content);
       }}>Attach</button>
       {suggesting ? <button onClick={() => controller.current?.abort()}>Cancel</button> :
-        <button disabled={!model.selectedModel || model.provider === "openai"} onClick={suggest}
-          title="Use a native or Ollama model to complete at the cursor or rewrite selected code">AI suggestion</button>}
+        <button disabled={!model.selectedModel} onClick={suggest}
+          title="Use the active model to complete at the cursor or rewrite selected code">AI suggestion</button>}
     </div>
     {notice && <p role="status">{notice}</p>}
     {suggestion && <div className="work-stack">

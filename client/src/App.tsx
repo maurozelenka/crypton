@@ -1,5 +1,7 @@
 import "@fontsource-variable/geist";
-import { Preferences, RuntimePanel } from "@/components/Preferences";
+import { Preferences, type SettingsPageId } from "@/components/Preferences";
+import { buildSettingsPages } from "@/components/SettingsPages";
+import { ConnectProviderModal } from "@/components/ConnectProviderModal";
 import { Welcome, accents } from "@/components/Welcome";
 import "./app/studio.css";
 import { Conversation } from "@/components/Conversation";
@@ -21,7 +23,7 @@ import {
 import { Tooltip } from "@/components/ui/Tooltip";
 import { ContextMeter } from "@/components/ui/ContextMeter";
 import { TelemetryDrawer } from "@/components/TelemetryDrawer";
-import BottomTerminal from "@/project/BottomTerminal";
+import BottomTerminal, { type PendingTerminalCommand } from "@/project/BottomTerminal";
 import { mergeThreads, openHistory } from "@/chat/history";
 import { createFrameBatch } from "@/chat/frameBatch";
 import { applyAgentEvent, patchResponse, readChatEvents } from "@/chat/stream";
@@ -58,11 +60,11 @@ import {
   ThumbsDownIcon,
   ThumbsUpIcon,
   TrashIcon,
-  UploadSimpleIcon,
   XIcon,
 } from "@phosphor-icons/react";
 import { Bubble, BubbleContent, BubbleGroup } from "@/components/kashy/bubble";
 import { DotRingLoader } from "@/components/kashy/dot-ring-loader";
+import { ImageGenLoader } from "@/components/uimaxxing/image-gen-loader";
 import {
   Trace,
   TraceCollapsible,
@@ -78,13 +80,14 @@ import { ModelPicker } from "@/components/ModelPicker";
 import { ThreadRow } from "@/components/ThreadRow";
 import { ChatExportMenu } from "@/components/ChatExportMenu";
 import { GlassInput } from "@/components/liquid-glass/glass-input";
-import { GlassSlider, GlassSwitch, GlassTabs } from "@/components/ui/glass-controls";
+import { GlassSwitch } from "@/components/ui/glass-controls";
 import { AgentActivity } from "@/components/AgentActivity";
 import type {
   AgentStep,
   CLIProviderInfo,
   Message,
   ProviderKind,
+  ProviderProfile,
   ThinkingLevel,
 } from "@/chat/types";
 import { cn } from "@/lib/utils";
@@ -192,18 +195,6 @@ type Settings = {
   selectedModel: string;
   presetIndex: number;
 };
-
-const BACKEND_PRESETS = [
-  { label: "Crypton Native", provider: "native" as const, baseUrl: "" },
-  { label: "Ollama", provider: "ollama" as const, baseUrl: "http://127.0.0.1:11434" },
-  { label: "LM Studio", provider: "openai" as const, baseUrl: "http://127.0.0.1:1234/v1" },
-  { label: "OpenUncensored", provider: "openai" as const, baseUrl: "https://api.openuncensored.com/v1" },
-  { label: "OpenRouter", provider: "openai" as const, baseUrl: "https://openrouter.ai/api/v1" },
-  { label: "Groq", provider: "openai" as const, baseUrl: "https://api.groq.com/openai/v1" },
-  { label: "OpenAI", provider: "openai" as const, baseUrl: "https://api.openai.com/v1" },
-  { label: "DeepSeek", provider: "openai" as const, baseUrl: "https://api.deepseek.com/v1" },
-  { label: "Gemini", provider: "openai" as const, baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai" },
-];
 
 function getSavedApiKey(baseUrl: string): string {
   if (!baseUrl) return "";
@@ -367,12 +358,35 @@ export default function App() {
   const [panelOpen, setPanelOpen] = useState(false);
   const [panelLoaded, setPanelLoaded] = useState(false);
   const [panelTab, setPanelTab] = useState<string>("Code");
+  const [gitSubTab, setGitSubTab] = useState<"changes" | "prs" | "history">("changes");
   const [bottomTerminalOpen, setBottomTerminalOpen] = useState(false);
+  const [pendingTermCmd, setPendingTermCmd] = useState<PendingTerminalCommand | null>(null);
+  const termCmdSeqRef = useRef(1);
+  const runInTerminal = (command: string) => {
+    const clean = command.trim();
+    if (!clean) return;
+    setBottomTerminalOpen(true);
+    setPendingTermCmd({ id: termCmdSeqRef.current++, command: clean });
+  };
   const [telemetryOpen, setTelemetryOpen] = useState(false);
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const toolsMenuRef = useRef<HTMLDivElement | null>(null);
+  const approvalMenuRef = useRef<HTMLDivElement | null>(null);
   const [openFrontierToken, setOpenFrontierToken] = useState(0);
   const [cliProviders, setCliProviders] = useState<CLIProviderInfo[]>([]);
+  const [cliPaths, setCliPaths] = useState<Record<string, string>>(() =>
+    loadJson<Record<string, string>>("crypton.cliPaths", {}),
+  );
+  const [savedProfiles, setSavedProfiles] = useState<ProviderProfile[]>(() =>
+    loadJson<ProviderProfile[]>("crypton.providerProfiles", []),
+  );
+  const [connectModal, setConnectModal] = useState<{
+    open: boolean;
+    providerId?: string;
+    profile?: ProviderProfile | null;
+    step?: 1 | 2 | 3;
+  }>({ open: false });
+  const [settingsInitialPage, setSettingsInitialPage] = useState<SettingsPageId>("general");
   const [gitSummary, setGitSummary] = useState<{ branch: string; changes: number } | null>(null);
   const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
   const [mentionIdx, setMentionIdx] = useState(0);
@@ -408,15 +422,50 @@ export default function App() {
     }
     return [];
   });
-  const [newPromptCmd, setNewPromptCmd] = useState("");
-  const [newPromptText, setNewPromptText] = useState("");
   const [chatSearchOpen, setChatSearchOpen] = useState(false);
   const [chatSearchQuery, setChatSearchQuery] = useState("");
+  const [chatSearchCursor, setChatSearchCursor] = useState(0);
   const [fontSize, setFontSize] = useState<"compact" | "normal" | "large">(() => {
     const saved = localStorage.getItem("crypton.fontSize");
     return saved === "compact" || saved === "large" ? saved : "normal";
   });
   const [soundOnDone, setSoundOnDone] = useState<boolean>(() => localStorage.getItem("crypton.soundOnDone") === "1");
+  const [desktopNotifications, setDesktopNotifications] = useState<boolean>(
+    () => localStorage.getItem("crypton.desktopNotifs") === "1",
+  );
+  const [inAppToasts, setInAppToasts] = useState<boolean>(
+    () => localStorage.getItem("crypton.inAppToasts") !== "0",
+  );
+  const [confirmDeleteThread, setConfirmDeleteThread] = useState<boolean>(
+    () => localStorage.getItem("crypton.confirmDelete") !== "0",
+  );
+  const [ambientMotion, setAmbientMotion] = useState<boolean>(
+    () => localStorage.getItem("crypton.ambientMotion") !== "0",
+  );
+  const [voiceLang, setVoiceLang] = useState<string>(
+    () => localStorage.getItem("crypton.voiceLang") || "",
+  );
+  const [autoSpeak, setAutoSpeak] = useState<boolean>(
+    () => localStorage.getItem("crypton.autoSpeak") === "1",
+  );
+  const [maxAgentSteps, setMaxAgentSteps] = useState<number>(() => {
+    const v = Number(localStorage.getItem("crypton.maxAgentSteps"));
+    return Number.isFinite(v) && v >= 4 && v <= 20 ? v : EFFORT_PROFILES[settings.effort || "balanced"].maxSteps;
+  });
+  const [autoVerify, setAutoVerify] = useState<boolean>(
+    () => localStorage.getItem("crypton.autoVerify") === "1",
+  );
+  const [autoCompact, setAutoCompact] = useState<boolean>(
+    () => localStorage.getItem("crypton.autoCompact") !== "0",
+  );
+  const [autoCheckpoint, setAutoCheckpoint] = useState<boolean>(
+    () => localStorage.getItem("crypton.autoCheckpoint") !== "0",
+  );
+  const [diffLayout, setDiffLayout] = useState<"unified" | "split">(() =>
+    localStorage.getItem("crypton.diffLayout") === "split" ? "split" : "unified",
+  );
+  const [setupPulling, setSetupPulling] = useState<string | null>(null);
+  const [setupPullStatus, setSetupPullStatus] = useState("");
   const [wallpaper, setWallpaper] = useState<string>(() => localStorage.getItem("crypton.wallpaper") || "");
   const [wallpaperOpacity, setWallpaperOpacity] = useState<number>(() => {
     const v = Number(localStorage.getItem("crypton.wallpaperOpacity"));
@@ -455,9 +504,67 @@ export default function App() {
   useEffect(() => {
     try { localStorage.setItem("crypton.soundOnDone", soundOnDone ? "1" : "0"); } catch { /* ignore */ }
   }, [soundOnDone]);
+  useEffect(() => {
+    try { localStorage.setItem("crypton.desktopNotifs", desktopNotifications ? "1" : "0"); } catch { /* ignore */ }
+  }, [desktopNotifications]);
+  useEffect(() => {
+    try { localStorage.setItem("crypton.inAppToasts", inAppToasts ? "1" : "0"); } catch { /* ignore */ }
+  }, [inAppToasts]);
+  useEffect(() => {
+    try { localStorage.setItem("crypton.confirmDelete", confirmDeleteThread ? "1" : "0"); } catch { /* ignore */ }
+  }, [confirmDeleteThread]);
+  useEffect(() => {
+    try { localStorage.setItem("crypton.ambientMotion", ambientMotion ? "1" : "0"); } catch { /* ignore */ }
+  }, [ambientMotion]);
+  useEffect(() => {
+    try { localStorage.setItem("crypton.voiceLang", voiceLang); } catch { /* ignore */ }
+  }, [voiceLang]);
+  useEffect(() => {
+    try { localStorage.setItem("crypton.autoSpeak", autoSpeak ? "1" : "0"); } catch { /* ignore */ }
+  }, [autoSpeak]);
+  useEffect(() => {
+    try { localStorage.setItem("crypton.maxAgentSteps", String(maxAgentSteps)); } catch { /* ignore */ }
+  }, [maxAgentSteps]);
+  useEffect(() => {
+    try { localStorage.setItem("crypton.autoVerify", autoVerify ? "1" : "0"); } catch { /* ignore */ }
+  }, [autoVerify]);
+  useEffect(() => {
+    try { localStorage.setItem("crypton.autoCompact", autoCompact ? "1" : "0"); } catch { /* ignore */ }
+  }, [autoCompact]);
+  useEffect(() => {
+    try { localStorage.setItem("crypton.autoCheckpoint", autoCheckpoint ? "1" : "0"); } catch { /* ignore */ }
+  }, [autoCheckpoint]);
+  useEffect(() => {
+    try { localStorage.setItem("crypton.diffLayout", diffLayout); } catch { /* ignore */ }
+  }, [diffLayout]);
+  useEffect(() => {
+    try { localStorage.setItem("crypton.cliPaths", JSON.stringify(cliPaths)); } catch { /* ignore */ }
+  }, [cliPaths]);
+  useEffect(() => {
+    try { localStorage.setItem("crypton.providerProfiles", JSON.stringify(savedProfiles)); } catch { /* ignore */ }
+  }, [savedProfiles]);
+
+  const notifyDesktop = (title: string, body: string) => {
+    if (!desktopNotifications || typeof window === "undefined" || !("Notification" in window)) return;
+    if (document.visibilityState === "visible" && document.hasFocus()) return;
+    if (Notification.permission === "granted") {
+      try {
+        new Notification(title, { body });
+      } catch {
+        /* ignore */
+      }
+    }
+  };
 
   const wasStreamingRef = useRef(false);
   useEffect(() => {
+    if (wasStreamingRef.current && !isStreaming) {
+      notifyDesktop("Crypton", "Response finished.");
+      if (autoSpeak && activeThread?.messages.length) {
+        const last = [...activeThread.messages].reverse().find((m) => m.role === "assistant" && m.content);
+        if (last) toggleSpeak(last.id, last.content);
+      }
+    }
     if (wasStreamingRef.current && !isStreaming && soundOnDone) {
       try {
         const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -527,6 +634,7 @@ export default function App() {
   const [toasts, setToasts] = useState<{ id: number; text: string }[]>([]);
 
   const showToast = (text: string) => {
+    if (!inAppToasts) return;
     const id = Date.now() + Math.random();
     setToasts((prev) => [...prev.slice(-2), { id, text }]);
     window.setTimeout(() => {
@@ -534,8 +642,20 @@ export default function App() {
     }, 2600);
   };
   const [showArchived, setShowArchived] = useState(false);
-  const [sidebarGroupBy, setSidebarGroupBy] = useState<"date" | "model" | "folder" | "none">("date");
-  const [sidebarSortBy, setSidebarSortBy] = useState<"updated" | "oldest" | "title">("updated");
+  const [sidebarGroupBy, setSidebarGroupBy] = useState<"date" | "model" | "folder" | "none">(() => {
+    const v = localStorage.getItem("crypton.sidebarGroupBy");
+    return v === "model" || v === "folder" || v === "none" ? v : "date";
+  });
+  const [sidebarSortBy, setSidebarSortBy] = useState<"updated" | "oldest" | "title">(() => {
+    const v = localStorage.getItem("crypton.sidebarSortBy");
+    return v === "oldest" || v === "title" ? v : "updated";
+  });
+  useEffect(() => {
+    try { localStorage.setItem("crypton.sidebarGroupBy", sidebarGroupBy); } catch { /* ignore */ }
+  }, [sidebarGroupBy]);
+  useEffect(() => {
+    try { localStorage.setItem("crypton.sidebarSortBy", sidebarSortBy); } catch { /* ignore */ }
+  }, [sidebarSortBy]);
   const [archivedOnly, setArchivedOnly] = useState(false);
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
@@ -549,11 +669,9 @@ export default function App() {
   } | null>(null);
   const [feedbackOpen, setFeedbackOpen]=useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [lanInfo, setLanInfo] = useState<{ lanEnabled?: boolean; lanIp?: string; lanUrl?: string } | null>(null);
+  const [lanInfo, setLanInfo] = useState<{ lanEnabled?: boolean; lanIp?: string; lanUrl?: string; hostname?: string } | null>(null);
 
-  useEffect(() => {
-    if (!settingsOpen) return;
-
+  const refreshUpdateAndNet = () => {
     fetch("/api/update-check")
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
@@ -566,7 +684,15 @@ export default function App() {
         if (d) setLanInfo(d);
       })
       .catch(() => {});
+  };
 
+  useEffect(() => {
+    refreshUpdateAndNet();
+  }, []);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    refreshUpdateAndNet();
   }, [settingsOpen]);
   const [setupOpen, setSetupOpen] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
@@ -575,7 +701,6 @@ export default function App() {
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const backupInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const recognitionRef = useRef<any>(null);
   const historyRef = useRef<Pick<Awaited<ReturnType<typeof openHistory>>, "save" | "close"> | null>(null);
@@ -680,7 +805,7 @@ export default function App() {
       return;
     }
     const rec = new SpeechRec();
-    rec.lang = "en-US";
+    if (voiceLang) rec.lang = voiceLang;
     rec.interimResults = true;
     rec.continuous = false;
     const baseText = input;
@@ -905,7 +1030,25 @@ export default function App() {
     showToast("Branched conversation from checkpoint");
   };
 
-  const pickLocalFolder = async () => {
+  useEffect(() => {
+    if (!approvalMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (approvalMenuRef.current && !approvalMenuRef.current.contains(e.target as Node)) {
+        setApprovalMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setApprovalMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [approvalMenuOpen]);
+
+  const pickLocalFolder = async (targetTab?: string, nextGitSubTab?: "changes" | "prs" | "history") => {
     if (pickingFolder) return;
     setPickingFolder(true);
     try {
@@ -914,7 +1057,8 @@ export default function App() {
       const data = (await resp.json()) as { cancelled?: boolean; path?: string; name?: string };
       if (!data.cancelled && data.path) {
         const item: WorkspaceItem = { name: data.name || data.path, path: data.path };
-        openProject(item);
+        if (nextGitSubTab) setGitSubTab(nextGitSubTab);
+        openProject(item, targetTab);
         setWorkspaces((prev) => [item, ...prev.filter((w) => w.path !== item.path)].slice(0, 8));
         showToast(`Workspace connected: ${item.name}`);
       }
@@ -936,9 +1080,17 @@ export default function App() {
     return () => window.removeEventListener("mousedown", onDown);
   }, [toolsMenuOpen]);
 
-  const fetchCLIProviders = async () => {
+  const fetchCLIProviders = async (pathsOverride?: Record<string, string>) => {
     try {
-      const res = await fetch("/api/cli-providers");
+      const paths = pathsOverride ?? cliPaths;
+      const hasPaths = Object.values(paths).some((v) => v && v.trim());
+      const res = hasPaths
+        ? await fetch("/api/cli-providers?fresh=1", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ cliPaths: paths }),
+          })
+        : await fetch("/api/cli-providers?fresh=1");
       if (!res.ok) return null;
       const data = (await res.json()) as { providers?: CLIProviderInfo[] };
       if (Array.isArray(data.providers)) {
@@ -1001,7 +1153,9 @@ export default function App() {
     if (
       activeCfg.provider === "claude-cli" ||
       activeCfg.provider === "codex-cli" ||
-      activeCfg.provider === "gemini-cli"
+      activeCfg.provider === "antigravity-cli" ||
+      activeCfg.provider === "gemini-cli" ||
+      activeCfg.provider === "opencode-cli"
     ) {
       const cliList = overrideCLI ?? cliProviders;
       const info = cliList.find((p) => p.id === activeCfg.provider);
@@ -1058,7 +1212,9 @@ export default function App() {
       if (
         settings.provider === "claude-cli" ||
         settings.provider === "codex-cli" ||
-        settings.provider === "gemini-cli"
+        settings.provider === "antigravity-cli" ||
+        settings.provider === "gemini-cli" ||
+        settings.provider === "opencode-cli"
       ) {
         void fetchModels(settings, list ?? undefined);
       }
@@ -1099,6 +1255,7 @@ export default function App() {
   };
 
   const deleteThread = (id: string) => {
+    if (confirmDeleteThread && !window.confirm("Delete this conversation permanently?")) return;
     setThreads((prev) => {
       const next = prev.filter((t) => t.id !== id);
       if (activeThreadId === id) setActiveThreadId(next[0]?.id ?? null);
@@ -1226,9 +1383,10 @@ export default function App() {
   const exportAllBackupJson = () => {
     const payload = {
       app: "Crypton",
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
       threads,
+      savedPrompts,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
     const url = URL.createObjectURL(blob);
@@ -1240,10 +1398,7 @@ export default function App() {
     showToast(`Exported ${threads.length} conversation(s)`);
   };
 
-  const importBackupJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
+  const importBackupFile = async (file: File) => {
     try {
       const parsed = JSON.parse(await file.text());
       const incoming: Thread[] = Array.isArray(parsed?.threads)
@@ -1251,7 +1406,13 @@ export default function App() {
         : Array.isArray(parsed)
           ? parsed
           : [];
-      if (!incoming.length) return;
+      if (Array.isArray(parsed?.savedPrompts)) {
+        setSavedPrompts(parsed.savedPrompts);
+      }
+      if (!incoming.length) {
+        showToast(Array.isArray(parsed?.savedPrompts) ? "Imported saved prompts" : "No conversations in backup");
+        return;
+      }
       let added = 0;
       setThreads((prev) => {
         const existingIds = new Set(prev.map((t) => t.id));
@@ -1260,14 +1421,110 @@ export default function App() {
         return [...fresh, ...prev];
       });
       showToast(added > 0 ? `Imported ${added} conversation(s)` : "No new conversations in backup");
-    } catch {}
+    } catch {
+      showToast("Invalid backup file");
+    }
   };
 
-  const sendMessage = async (overrideText?: string) => {
+  const compactActiveThread = async () => {
+    if (!activeThread || activeThread.messages.length < 4 || isStreaming) return;
+    const model = settings.selectedModel || models[0]?.name;
+    if (!model) return;
+    const older = activeThread.messages.slice(0, -2);
+    const recent = activeThread.messages.slice(-2);
+    const beforeChars = older.reduce((a, m) => a + (m.apiContent || m.content || "").length, 0);
+    showToast("Compacting conversation context…");
+    try {
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: settings.provider,
+          baseUrl: settings.baseUrl,
+          apiKey: settings.apiKey,
+          model: settings.provider === "native" && settings.autoModel ? "@auto" : model,
+          numCtx: settings.numCtx,
+          temperature: 0.2,
+          thinkingLevel: "off",
+          cliPaths,
+          system: "Summarize the earlier conversation into a concise technical brief (under 250 words) keeping all decisions, file paths, errors, and next steps.",
+          messages: older.map((m) => ({ role: m.role, content: (m.apiContent || m.content || "").slice(0, 4000) })),
+        }),
+      });
+      if (!res.ok) throw new Error("Compaction failed");
+      let out = "";
+      for await (const ev of readChatEvents(res.body)) out += ev.message?.content || "";
+      const summary = splitReasoning(out).content.trim();
+      if (!summary) throw new Error("Empty summary");
+      const savedTok = Math.max(0, Math.round((beforeChars - summary.length) / 4));
+      const summaryMsg: Message = {
+        id: `compact-${Date.now()}`,
+        role: "assistant",
+        content: `**Context compacted** (${older.length} earlier messages summarized):\n\n${summary}`,
+        model: "Compacted",
+        timestamp: new Date().toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" }),
+      };
+      setThreads((prev) =>
+        prev.map((t) =>
+          t.id === activeThread.id
+            ? { ...t, cliSessions: undefined, messages: [summaryMsg, ...recent], updatedAt: Date.now() }
+            : t,
+        ),
+      );
+      showToast(`Compacted · saved ~${savedTok.toLocaleString()} tokens`);
+    } catch {
+      showToast("Could not compact context right now");
+    }
+  };
+
+  const installRecommendedModel = async (cmd: string) => {
+    const modelName = cmd.replace(/^ollama pull\s+/i, "").trim();
+    if (!modelName || setupPulling) return;
+    setSetupPulling(modelName);
+    setSetupPullStatus("Starting…");
+    try {
+      const resp = await fetch("/api/pull", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: modelName, provider: settings.provider === "ollama" ? "ollama" : "native" }),
+      });
+      if (!resp.ok || !resp.body) throw new Error("Download failed");
+      for await (const ev of readChatEvents(resp.body)) {
+        const obj = ev as unknown as { status?: string; total?: number; completed?: number; error?: string };
+        if (obj.error) {
+          setSetupPullStatus(`Error: ${obj.error}`);
+          return;
+        }
+        if (obj.total && obj.completed) {
+          setSetupPullStatus(`${Math.round((obj.completed / obj.total) * 100)}%`);
+        } else if (obj.status) {
+          setSetupPullStatus(obj.status);
+        }
+      }
+      setSetupPullStatus("Installed");
+      showToast(`Installed ${modelName}`);
+      void fetchModels();
+    } catch {
+      setSetupPullStatus("Failed — check connection or run in terminal");
+    } finally {
+      setTimeout(() => setSetupPulling(null), 1500);
+    }
+  };
+
+  const sendMessage = async (
+    overrideTextOrOpts?:
+      | string
+      | { overrideText?: string; overrideModel?: string; replaceFromIndex?: number },
+  ) => {
+    const opts =
+      typeof overrideTextOrOpts === "string"
+        ? { overrideText: overrideTextOrOpts }
+        : (overrideTextOrOpts ?? {});
+    const overrideText = opts.overrideText;
     const trimmed = (overrideText ?? input).trim();
     const pendingAttachments = overrideText ? [] : attachments;
     if ((!trimmed && pendingAttachments.length === 0) || isStreaming) return;
-    const model = settings.selectedModel || models[0]?.name;
+    const model = opts.overrideModel || settings.selectedModel || models[0]?.name;
     if (!model) return;
 
     const textParts: string[] = [];
@@ -1291,6 +1548,93 @@ export default function App() {
     }
     const threadId = targetThread.id;
 
+    // Built-in /image <prompt> command with Dot Field ImageGenLoader
+    const imgMatch = trimmed.match(/^\/(?:image|img)\s+([\s\S]+)$/i);
+    if (imgMatch && !opts.replaceFromIndex) {
+      const imgPrompt = imgMatch[1].trim();
+      const nowImg = Date.now();
+      const nowIso = new Date(nowImg).toISOString();
+      const userId = `u-${nowImg}`;
+      const assistantId = `a-${nowImg + 1}`;
+      const uMsg: Message = { id: userId, role: "user", content: trimmed, timestamp: nowIso };
+      const aMsg: Message = {
+        id: assistantId,
+        role: "assistant",
+        content: "",
+        model: "Image Generator",
+        generatedImage: { prompt: imgPrompt, loading: true },
+        timestamp: nowIso,
+      };
+      setInput("");
+      setThreads((prev) =>
+        prev.map((t) =>
+          t.id === threadId
+            ? {
+                ...t,
+                title: t.messages.length === 0 ? imgPrompt.slice(0, 42) : t.title,
+                messages: [...t.messages, uMsg, aMsg],
+                updatedAt: nowImg,
+              }
+            : t,
+        ),
+      );
+      const apiBase =
+        settings.provider === "openai"
+          ? settings.baseUrl
+          : savedProfiles[0]?.baseUrl || "";
+      const apiKey =
+        settings.provider === "openai"
+          ? settings.apiKey
+          : savedProfiles[0]?.apiKey || "";
+      try {
+        const res = await fetch("/api/generate-image", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt: imgPrompt, baseUrl: apiBase, apiKey }),
+        });
+        const data = await res.json().catch(() => ({}));
+        setThreads((prev) =>
+          prev.map((t) =>
+            t.id === threadId
+              ? {
+                  ...t,
+                  messages: t.messages.map((m) =>
+                    m.id === assistantId
+                      ? {
+                          ...m,
+                          content: res.ok ? `Generated image for: ${imgPrompt}` : "",
+                          generatedImage: res.ok
+                            ? { prompt: imgPrompt, url: String(data.imageUrl || ""), loading: false }
+                            : { prompt: imgPrompt, loading: false, error: String(data.error || "Image generation failed") },
+                        }
+                      : m,
+                  ),
+                }
+              : t,
+          ),
+        );
+      } catch {
+        setThreads((prev) =>
+          prev.map((t) =>
+            t.id === threadId
+              ? {
+                  ...t,
+                  messages: t.messages.map((m) =>
+                    m.id === assistantId
+                      ? {
+                          ...m,
+                          generatedImage: { prompt: imgPrompt, loading: false, error: "Could not reach image server." },
+                        }
+                      : m,
+                  ),
+                }
+              : t,
+          ),
+        );
+      }
+      return;
+    }
+
     const userMsg: Message = {
       id: `u-${Date.now()}`,
       role: "user",
@@ -1310,6 +1654,24 @@ export default function App() {
     const modelB = compareModelB || models.find((m) => m.name !== model)?.name || model;
     const assistantId = `a-${Date.now() + 1}`;
     const useAgent = !isArena;
+    const resolveRuntimeModelName = (m: string) => {
+      if (settings.provider !== "antigravity-cli") return m;
+      const base = m.replace(/-(xhigh|high|medium|low)$/, "");
+      if (base === m) return m;
+      const lvl = settings.thinkingLevel;
+      if (lvl === "off" || lvl === "low") return `${base}-low`;
+      if (lvl === "medium") return `${base}-medium`;
+      if (lvl === "high") return `${base}-high`;
+      if (lvl === "extra") {
+        const supportsXHigh =
+          base.startsWith("gemini-4-neon") ||
+          base.startsWith("gemini-helium") ||
+          base.startsWith("gemini-4-hydrogen");
+        return `${base}-${supportsXHigh ? "xhigh" : "high"}`;
+      }
+      return m;
+    };
+    const resolvedModel = resolveRuntimeModelName(model);
     const assistantPlaceholder: Message = {
       id: assistantId,
       role: "assistant",
@@ -1318,7 +1680,7 @@ export default function App() {
       searchingWeb: webSearch && Boolean(trimmed),
       agentSteps: useAgent ? [] : undefined,
       planWorkspace: useAgent && projectMode === "plan" ? activeWorkspace?.path : undefined,
-      model: !isArena && settings.provider==="native" && settings.autoModel ? "Automatic" : model,
+      model: !isArena && settings.provider==="native" && settings.autoModel ? "Automatic" : resolvedModel,
       compare: isArena
         ? [
             { model, content: "", reasoning: "", done: false },
@@ -1328,7 +1690,11 @@ export default function App() {
       timestamp: now,
     };
 
-    const historyForApi = [...targetThread.messages, userMsg].map((m) => ({
+    const isReplacing = typeof opts.replaceFromIndex === "number" && opts.replaceFromIndex >= 0;
+    const baseMessages = isReplacing
+      ? targetThread.messages.slice(0, opts.replaceFromIndex)
+      : targetThread.messages;
+    const historyForApi = [...baseMessages, ...(isReplacing ? [] : [userMsg])].map((m) => ({
       role: m.role,
       content: m.apiContent ?? m.content,
       ...(m.images?.length ? { images: m.images } : {}),
@@ -1339,10 +1705,12 @@ export default function App() {
         t.id === threadId
           ? {
               ...t,
-              title: t.messages.length === 0 ? displayContent.slice(0, 42) : t.title,
+              title: baseMessages.length === 0 ? displayContent.slice(0, 42) : t.title,
               workspaceName: activeWorkspace?.name || t.workspaceName,
               updatedAt: Date.now(),
-              messages: [...t.messages, userMsg, assistantPlaceholder],
+              messages: isReplacing
+                ? [...baseMessages, assistantPlaceholder]
+                : [...baseMessages, userMsg, assistantPlaceholder],
             }
           : t,
       ),
@@ -1439,18 +1807,21 @@ export default function App() {
 
       try {
         const endpoint = useAgent ? "/api/agent" : "/api/chat";
-        const activeProfile = EFFORT_PROFILES[settings.effort || "balanced"];
         const resp = await fetch(endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            model: settings.provider==="native" && settings.autoModel && !isArena ? "@auto" : targetModel,
+            model: settings.provider==="native" && settings.autoModel && !isArena && !opts.overrideModel ? "@auto" : targetModel,
             messages: historyForApi,
             temperature: settings.temperature,
             numCtx: settings.numCtx,
-            maxSteps: activeProfile.maxSteps,
+            maxSteps: maxAgentSteps,
             workspacePath: activeWorkspace?.path || "",
             approvalMode,
+            autoVerify,
+            autoCheckpoint,
+            autoCompact,
+            cliPaths,
             mode: activeWorkspace ? projectMode : "agent",
             ...(useAgent && activeWorkspace ? {
               projectMemory: getMemory(activeWorkspace.path),
@@ -1474,7 +1845,7 @@ export default function App() {
         }
 
         const actualModel = resp.headers.get("X-Crypton-Model");
-        if(actualModel && settings.provider==="native" && !isArena) updateAssistant(message=>({...message,model:decodeURIComponent(actualModel),contextSize:Number(resp.headers.get("X-Crypton-Context")) || undefined}));
+        if(actualModel && (settings.provider==="native" || settings.provider==="antigravity-cli") && !isArena) updateAssistant(message=>({...message,model:decodeURIComponent(actualModel),contextSize:Number(resp.headers.get("X-Crypton-Context")) || undefined}));
         for await (const json of readChatEvents(resp.body)) {
           if (json.cli_session_id && json.cli_provider) {
             const sid = json.cli_session_id;
@@ -1490,7 +1861,10 @@ export default function App() {
           }
           if (json.agent_event) {
             batch.flush();
-            if (json.agent_event === "tool_result" && (json.tool === "write_file" || json.tool === "edit_file" || json.tool === "run_command") &&
+            if (json.agent_event === "approval_request") {
+              notifyDesktop("Crypton · Approval needed", `${json.tool || "Action"}: ${json.target || ""}`);
+            }
+            if (json.agent_event === "tool_result" && (json.tool === "write_file" || json.tool === "edit_file" || json.tool === "multi_edit" || json.tool === "run_command") &&
                 !json.rejected && activeWorkspace?.path) {
               setProjectVersion(v => v + 1);
             }
@@ -1646,7 +2020,8 @@ export default function App() {
       numCtx: prof.numCtx,
       temperature: prof.temperature,
     }));
-    showToast(`Effort: ${prof.label} (${prof.numCtx / 1024}K ctx)`);
+    setMaxAgentSteps(prof.maxSteps);
+    showToast(`Effort: ${prof.label} (${prof.numCtx / 1024}K ctx · ${prof.maxSteps} steps)`);
   };
 
   const applyThinkingLevel = (level: ThinkingLevel) => {
@@ -1660,6 +2035,7 @@ export default function App() {
       numCtx: prof.numCtx,
       temperature: prof.temperature,
     }));
+    setMaxAgentSteps(prof.maxSteps);
     showToast(`Thinking: ${level.charAt(0).toUpperCase() + level.slice(1)}`);
   };
 
@@ -1752,9 +2128,10 @@ export default function App() {
       { id: "toggle-arena", group: "Actions", label: compareMode ? "Disable Arena Mode" : "Enable Arena Mode (Side-by-side)", hint: "Arena", run: () => { setCompareMode((v) => !v); showToast(compareMode ? "Arena mode off" : "Arena mode on"); } },
       { id: "toggle-web", group: "Actions", label: webSearch ? "Disable Live Web Search" : "Enable Live Web Search", hint: "Web", run: () => { setWebSearch((v) => !v); showToast(webSearch ? "Web search off" : "Web search on"); } },
       { id: "pick-folder", group: "Actions", label: "Open local project folder...", hint: "Workspace", run: () => pickLocalFolder() },
-      { id: "effort-fast", group: "Effort", label: "Set Effort: Fast (4K ctx · 2 steps)", run: () => applyEffort("fast") },
-      { id: "effort-balanced", group: "Effort", label: "Set Effort: Balanced (8K ctx · 5 steps)", run: () => applyEffort("balanced") },
-      { id: "effort-deep", group: "Effort", label: "Set Effort: Deep (16K ctx · 8 steps)", run: () => applyEffort("deep") },
+      { id: "effort-fast", group: "Effort", label: "Set Effort: Fast (4K ctx · 4 steps)", run: () => applyEffort("fast") },
+      { id: "effort-balanced", group: "Effort", label: "Set Effort: Balanced (8K ctx · 10 steps)", run: () => applyEffort("balanced") },
+      { id: "effort-deep", group: "Effort", label: "Set Effort: Deep (16K ctx · 18 steps)", run: () => applyEffort("deep") },
+      { id: "connect-provider", group: "Actions", label: "Connect provider (CLI / Cloud API)...", hint: "Provider", run: () => setConnectModal({ open: true, step: 1 }) },
       { id: "export-md", group: "Actions", label: "Export current chat to Markdown (.md)", run: () => exportThreadMarkdown() },
       { id: "export-json", group: "Actions", label: "Export all conversations backup (.json)", run: () => exportAllBackupJson() },
       { id: "open-settings", group: "Actions", label: "Open Settings", run: () => setSettingsOpen(true) },
@@ -1874,7 +2251,10 @@ export default function App() {
 
   return (
     <div
-      className="studio flex h-full w-full overflow-hidden overscroll-none bg-black text-fg"
+      className={cn(
+        "studio flex h-full w-full overflow-hidden overscroll-none bg-black text-fg",
+        !ambientMotion && "reduce-ambient",
+      )}
       style={
         {
           "--accent": accents[settings.accent],
@@ -2162,6 +2542,7 @@ export default function App() {
                 type="button"
                 aria-label="Settings"
                 onClick={() => {
+                  setSettingsInitialPage("general");
                   setSettingsOpen(true);
                   if (innerWidth <= 760) setShowSidebar(false);
                 }}
@@ -2177,10 +2558,13 @@ export default function App() {
                 aria-label="Pull requests"
                 onClick={() => {
                   if (activeWorkspace) {
-                    if (panelOpen && panelTab === "Git") setPanelOpen(false);
-                    else openProject(activeWorkspace, "Git");
+                    if (panelOpen && panelTab === "Git" && gitSubTab === "prs") setPanelOpen(false);
+                    else {
+                      setGitSubTab("prs");
+                      openProject(activeWorkspace, "Git");
+                    }
                   } else {
-                    void pickLocalFolder();
+                    void pickLocalFolder("Git", "prs");
                   }
                   if (innerWidth <= 760) setShowSidebar(false);
                 }}
@@ -2243,7 +2627,7 @@ export default function App() {
                     onClick={() => {
                       setToolsMenuOpen(false);
                       if (activeWorkspace) openProject(activeWorkspace, "Team");
-                      else void pickLocalFolder();
+                      else void pickLocalFolder("Team");
                     }}
                     className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] text-zinc-200 hover:bg-white/[0.07] hover:text-white cursor-pointer"
                   >
@@ -2255,7 +2639,7 @@ export default function App() {
                     onClick={() => {
                       setToolsMenuOpen(false);
                       if (activeWorkspace) openProject(activeWorkspace, "MCP");
-                      else void pickLocalFolder();
+                      else void pickLocalFolder("MCP");
                     }}
                     className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] text-zinc-200 hover:bg-white/[0.07] hover:text-white cursor-pointer"
                   >
@@ -2381,51 +2765,85 @@ export default function App() {
             {activeThread && activeThread.messages.length > 0 && (
               <>
                 {chatSearchOpen ? (
-                  <div className="flex items-center gap-1.5 rounded-full border border-white/[0.12] bg-black/80 px-2.5 py-1 backdrop-blur-md">
-                    <MagnifyingGlassIcon className="size-3.5 text-fg-muted" />
-                    <input
-                      type="text"
-                      autoFocus
-                      value={chatSearchQuery}
-                      onChange={(e) => setChatSearchQuery(e.target.value)}
-                      onPaste={(e) => {
-                        const files = e.clipboardData?.files;
-                        if (files && files.length > 0) {
-                          e.preventDefault();
-                          handleFileSelect({
-                            target: { files, value: "" },
-                          } as unknown as React.ChangeEvent<HTMLInputElement>);
-                        }
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Escape") {
-                          setChatSearchOpen(false);
-                          setChatSearchQuery("");
-                        }
-                      }}
-                      placeholder="Find in chat..."
-                      className="w-32 bg-transparent text-xs text-white outline-none placeholder:text-fg-muted"
-                    />
-                    {chatSearchQuery && (
-                      <span className="font-mono text-[10px] text-red-400">
-                        {
-                          activeThread.messages.filter((m) =>
-                            (m.content || "").toLowerCase().includes(chatSearchQuery.toLowerCase()),
-                          ).length
-                        }
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setChatSearchOpen(false);
-                        setChatSearchQuery("");
-                      }}
-                      className="text-fg-muted hover:text-white cursor-pointer"
-                    >
-                      <XIcon className="size-3" />
-                    </button>
-                  </div>
+                  (() => {
+                    const qSearch = chatSearchQuery.trim().toLowerCase();
+                    const matchIds = qSearch
+                      ? activeThread.messages
+                          .filter((m) => (m.content || "").toLowerCase().includes(qSearch))
+                          .map((m) => m.id)
+                      : [];
+                    const safeCur = matchIds.length ? chatSearchCursor % matchIds.length : 0;
+                    const jumpTo = (nextIdx: number) => {
+                      if (!matchIds.length) return;
+                      const wrapped = (nextIdx + matchIds.length) % matchIds.length;
+                      setChatSearchCursor(wrapped);
+                      const el = document.querySelector(`[data-msg-id="${matchIds[wrapped]}"]`);
+                      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+                    };
+                    return (
+                      <div className="flex items-center gap-1 rounded-full border border-white/[0.12] bg-black/80 px-2.5 py-1 backdrop-blur-md">
+                        <MagnifyingGlassIcon className="size-3.5 text-fg-muted" />
+                        <input
+                          type="text"
+                          autoFocus
+                          value={chatSearchQuery}
+                          onChange={(e) => {
+                            setChatSearchQuery(e.target.value);
+                            setChatSearchCursor(0);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              setChatSearchOpen(false);
+                              setChatSearchQuery("");
+                              setChatSearchCursor(0);
+                            } else if (e.key === "Enter") {
+                              e.preventDefault();
+                              jumpTo(e.shiftKey ? safeCur - 1 : safeCur + 1);
+                            }
+                          }}
+                          placeholder="Find in chat..."
+                          className="w-28 bg-transparent text-xs text-white outline-none placeholder:text-fg-muted"
+                        />
+                        {qSearch && (
+                          <span className="font-mono text-[10px] text-red-400">
+                            {matchIds.length ? `${safeCur + 1}/${matchIds.length}` : "0"}
+                          </span>
+                        )}
+                        {matchIds.length > 0 && (
+                          <>
+                            <button
+                              type="button"
+                              aria-label="Previous match"
+                              onClick={() => jumpTo(safeCur - 1)}
+                              className="px-1 text-[10px] text-zinc-400 hover:text-white cursor-pointer"
+                            >
+                              ↑
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Next match"
+                              onClick={() => jumpTo(safeCur + 1)}
+                              className="px-1 text-[10px] text-zinc-400 hover:text-white cursor-pointer"
+                            >
+                              ↓
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          aria-label="Close find in chat"
+                          onClick={() => {
+                            setChatSearchOpen(false);
+                            setChatSearchQuery("");
+                            setChatSearchCursor(0);
+                          }}
+                          className="text-fg-muted hover:text-white cursor-pointer"
+                        >
+                          <XIcon className="size-3" />
+                        </button>
+                      </div>
+                    );
+                  })()
                 ) : (
                   <button
                     type="button"
@@ -2854,6 +3272,11 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => {
+                            if (!compareMode && models.length < 2) {
+                              showToast("Install or connect at least 2 models to use Arena comparison");
+                              setPlusMenuOpen(false);
+                              return;
+                            }
                             setCompareMode((v) => !v);
                             setPlusMenuOpen(false);
                           }}
@@ -2952,31 +3375,32 @@ export default function App() {
                     onThinkingLevelChange={applyThinkingLevel}
                     approvalMode={approvalMode}
                     onApprovalModeChange={setApprovalMode}
-                    onOpenSettings={() => setSettingsOpen(true)}
+                    onOpenSettings={() => {
+                      setSettingsInitialPage("providers");
+                      setSettingsOpen(true);
+                    }}
+                    onOpenConnectProvider={() => setConnectModal({ open: true, step: 1 })}
+                    onRunInTerminal={runInTerminal}
+                    savedProfiles={savedProfiles}
+                    activeBaseUrl={settings.baseUrl}
+                    onSelectProfile={(prof) => {
+                      const next: Settings = {
+                        ...settings,
+                        provider: "openai",
+                        autoModel: false,
+                        baseUrl: prof.baseUrl,
+                        apiKey: prof.apiKey,
+                      };
+                      setSettings(next);
+                      void fetchModels(next);
+                      showToast(`Switched to ${prof.label}`);
+                    }}
                     openFrontierToken={openFrontierToken}
                     onSelect={(name) =>
                       setSettings((prev) => ({ ...prev, autoModel: false, selectedModel: name }))
                     }
                     onRefresh={() => void fetchModels()}
                   />
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = projectMode === "plan" ? "agent" : "plan";
-                      setProjectMode(next);
-                      showToast(next === "plan" ? "Plan mode (read-only)" : "Build mode (agent edits)");
-                    }}
-                    title="Toggle Build / Plan mode (Shift+Tab)"
-                    className={cn(
-                      "interactive flex h-7 shrink-0 items-center rounded-full border px-2.5 text-[11px] font-medium transition-colors cursor-pointer",
-                      projectMode === "plan"
-                        ? "border-amber-400/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
-                        : "border-white/[0.08] bg-transparent text-zinc-400 hover:border-white/[0.16] hover:text-zinc-200",
-                    )}
-                  >
-                    {projectMode === "plan" ? "Plan" : "Build"}
-                  </button>
 
                   {compareMode && (
                     <>
@@ -2995,8 +3419,8 @@ export default function App() {
 
                   <div className="min-w-2 flex-1" />
 
-                  {/* Compact Local Permissions circular icon button */}
-                  <div className="relative">
+                  {/* Compact Local Permissions icon button */}
+                  <div ref={approvalMenuRef} className="relative">
                     <button
                       type="button"
                       onClick={() => setApprovalMenuOpen((v) => !v)}
@@ -3125,11 +3549,7 @@ export default function App() {
                           limitTokens={settings.numCtx}
                           messageCount={activeThread?.messages.length || 0}
                           attachmentCount={attachments.length}
-                          onCompact={() =>
-                            void sendMessage(
-                              "Summarize our conversation so far into a concise technical brief with all key decisions, file paths, and next steps.",
-                            )
-                          }
+                          onCompact={() => void compactActiveThread()}
                         />
                       );
                     })()}
@@ -3187,7 +3607,7 @@ export default function App() {
 
                   if (msg.role === "user") {
                     return (
-                      <div key={msg.id} className="group/user flex flex-col items-end gap-1">
+                      <div key={msg.id} data-msg-id={msg.id} className="group/user flex flex-col items-end gap-1">
                         <Bubble align="end" variant="default">
                           <BubbleContent>
                             {msg.attachments && msg.attachments.length > 0 && (
@@ -3280,6 +3700,7 @@ export default function App() {
                                     sources={msg.sources}
                                     onPreviewHtml={setPreviewHtml}
                                     onPreviewMermaid={setMermaidCode}
+                                    onRunCommand={runInTerminal}
                                   />
                                 </div>
                               )}
@@ -3311,7 +3732,7 @@ export default function App() {
                   const paraChunks = splitParagraphBubbles(msg.content || "");
 
                   return (
-                    <BubbleGroup key={msg.id} className="gap-2">
+                    <BubbleGroup key={msg.id} data-msg-id={msg.id} className="gap-2">
                       {/* Borderless Kashy-style Trace lines above bubbles */}
                       <Trace className="max-w-[82%]">
                         {msg.reasoning && (
@@ -3370,6 +3791,22 @@ export default function App() {
                                       : "Auto-approving file edits for session",
                                   );
                                 }}
+                                onViewDiff={
+                                  activeWorkspace
+                                    ? () => {
+                                        setGitSubTab("changes");
+                                        openProject(activeWorkspace, "Git");
+                                      }
+                                    : undefined
+                                }
+                                onRunTests={
+                                  !isStreaming && activeWorkspace
+                                    ? () =>
+                                        void sendMessage(
+                                          "Run the relevant tests or build check for the files changed above and report the results.",
+                                        )
+                                    : undefined
+                                }
                               />
                             </TraceCollapsibleContent>
                           </TraceCollapsible>
@@ -3414,32 +3851,32 @@ export default function App() {
                           </TraceCollapsible>
                         )}
 
-                        <TraceCollapsible defaultOpen={false}>
-                          <TraceCollapsibleTrigger>
-                            <TraceLine>
-                              <TraceIcon>
-                                <GlobeIcon className="text-fg-muted" />
-                              </TraceIcon>
-                              <TraceTitle>
-                                {msg.model?.split("/").pop() || "Local model"}
-                                {msg.contextSize ? " · " + msg.contextSize / 1024 + "K context" : ""}
-                              </TraceTitle>
-                            </TraceLine>
-                          </TraceCollapsibleTrigger>
-                          <TraceCollapsibleContent>
-                            {msg.sources && msg.sources.length > 0
-                              ? `Grounded with ${msg.sources.length} live web source(s) via 127.0.0.1 proxy.`
-                              : settings.provider === "native"
-                                ? "Crypton Native · Local inference with llama.cpp"
-                                : settings.provider === "openai"
-                                  ? `OpenAI-compatible endpoint: ${settings.baseUrl}`
-                                  : "Local Ollama engine on 127.0.0.1:11434 · loopback only."}
-                          </TraceCollapsibleContent>
-                        </TraceCollapsible>
                       </Trace>
 
-                      {/* Assistant message bubbles — each paragraph in a #1e1e21 rounded bubble like Kashy */}
-                      {isGeneratingThis && !msg.content ? (
+                      {/* Assistant message bubbles */}
+                      {msg.generatedImage ? (
+                        <ImageGenLoader
+                          prompt={msg.generatedImage.prompt}
+                          imageUrl={msg.generatedImage.url}
+                          loading={msg.generatedImage.loading}
+                          error={msg.generatedImage.error}
+                        />
+                      ) : (
+                        <>
+                          {isGeneratingThis &&
+                            !(/\.(?:png|jpe?g|webp|gif)\b/i.test(msg.content)) &&
+                            (msg.agentSteps?.some((s) =>
+                              s.tool === "generate_image" || s.tool === "invoke_subagent",
+                            ) ||
+                              /\b(?:genera(?:me)?|crea(?:me)?|dibuja(?:me)?|haz(?:me)?|generate|draw|create)\b.*\b(?:imagen|foto|ilustraci|dibujo|image|picture|photo|logo)\b/i.test(
+                                activeThread.messages[idx - 1]?.content || "",
+                              )) && (
+                              <ImageGenLoader
+                                prompt={activeThread.messages[idx - 1]?.content || "Generating image…"}
+                                loading
+                              />
+                            )}
+                          {isGeneratingThis && !msg.content ? (
                         <div className="py-1">
                           <DotRingLoader
                             label={
@@ -3463,11 +3900,14 @@ export default function App() {
                                   sources={msg.sources}
                                   onPreviewHtml={setPreviewHtml}
                                   onPreviewMermaid={setMermaidCode}
+                                  onRunCommand={runInTerminal}
                                 />
                               </BubbleContent>
                             </Bubble>
                           ))}
                         </div>
+                      )}
+                        </>
                       )}
 
                       {isLastAssistant &&
@@ -3493,9 +3933,9 @@ export default function App() {
                           </button>
                         )}
 
-                      {/* Message actions */}
+                      {/* Clean T3-inspired message action bar */}
                       {!isGeneratingThis && msg.content && (
-                        <div className="flex flex-wrap items-center gap-1 pt-0.5 text-fg-muted">
+                        <div className="mt-1 flex flex-wrap items-center gap-0.5 border-t border-white/[0.045] pt-1.5 text-zinc-500">
                           <button
                             type="button"
                             onClick={async () => {
@@ -3556,12 +3996,15 @@ export default function App() {
                           </button>
                           <button
                             type="button"
+                            disabled={isStreaming}
                             onClick={() => {
                               const prevUser = activeThread.messages[idx - 1];
-                              if (prevUser?.role === "user") sendMessage(prevUser.content);
+                              if (prevUser?.role === "user") {
+                                void sendMessage({ overrideText: prevUser.content, replaceFromIndex: idx });
+                              }
                             }}
                             title="Regenerate"
-                            className="interactive rounded-md p-1.5 hover:bg-white/[0.06] hover:text-fg cursor-pointer"
+                            className="interactive rounded-md p-1.5 hover:bg-white/[0.06] hover:text-fg disabled:opacity-40 cursor-pointer"
                           >
                             <ArrowsClockwiseIcon className="size-3.5" />
                           </button>
@@ -3579,14 +4022,18 @@ export default function App() {
                                   selectedModel: nextModel,
                                 }));
                                 if (prevUser?.role === "user") {
-                                  setTimeout(() => sendMessage(prevUser.content), 50);
+                                  void sendMessage({
+                                    overrideText: prevUser.content,
+                                    overrideModel: nextModel,
+                                    replaceFromIndex: idx,
+                                  });
                                 }
                               }}
-                              title="Re-run this prompt with another installed model"
-                              className="rounded-md border border-white/[0.08] bg-white/[0.03] px-1.5 py-0.5 text-[11px] text-fg-secondary outline-none hover:border-white/[0.18] hover:text-white cursor-pointer"
+                              title="Re-run this prompt with another model"
+                              className="rounded-md bg-transparent px-1.5 py-1 text-[11px] text-zinc-500 outline-none transition-colors hover:bg-white/[0.05] hover:text-zinc-200 cursor-pointer"
                             >
                               <option value="" className="bg-[#141418] text-zinc-400">
-                                Try model...
+                                Switch model…
                               </option>
                               {models
                                 .filter((m) => m.name !== settings.selectedModel)
@@ -3604,7 +4051,7 @@ export default function App() {
                                 sendMessage("Continue exactly where you left off without repeating.")
                               }
                               title="Continue if the response was cut off"
-                              className="interactive ml-0.5 rounded-md border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 text-[11px] text-fg-secondary hover:border-white/[0.18] hover:bg-white/[0.07] hover:text-white cursor-pointer"
+                              className="interactive rounded-md px-2 py-1 text-[11px] text-zinc-500 hover:bg-white/[0.05] hover:text-zinc-200 cursor-pointer"
                             >
                               Continue
                             </button>
@@ -3620,14 +4067,18 @@ export default function App() {
                             </button>
                           )}
 
-                          {(msg.stats?.tokPerSec || msg.stats?.ttft) && (
-                            <span className="ml-2 inline-flex items-center gap-1.5 font-mono text-[11px] text-fg-muted/80">
-                              <span className="size-1.5 rounded-full bg-red-500/80" />
-                              {msg.stats.tokPerSec && <span>{msg.stats.tokPerSec} tok/s</span>}
-                              {msg.stats.ttft && <span>· {msg.stats.ttft} TTFT</span>}
-                              {msg.stats.tokens && <span>· {msg.stats.tokens} tok</span>}
-                            </span>
-                          )}
+                          <span className="ml-auto inline-flex items-center gap-1.5 font-mono text-[10.5px] text-zinc-500">
+                            {msg.model && (
+                              <span className="text-zinc-400">
+                                {msg.model.split("/").pop()}
+                              </span>
+                            )}
+                            {msg.contextSize ? (
+                              <span>· {msg.contextSize / 1024}K</span>
+                            ) : null}
+                            {msg.stats?.tokPerSec && <span>· {msg.stats.tokPerSec} tok/s</span>}
+                            {msg.stats?.ttft && <span>· {msg.stats.ttft}</span>}
+                          </span>
                         </div>
                       )}
                     </BubbleGroup>
@@ -3649,6 +4100,8 @@ export default function App() {
           <BottomTerminal
             root={activeWorkspace?.path}
             workspaceName={activeWorkspace?.name}
+            pendingCommand={pendingTermCmd}
+            onCommandSent={(id) => setPendingTermCmd((cur) => (cur?.id === id ? null : cur))}
             onPickFolder={() => void pickLocalFolder()}
             onClose={() => setBottomTerminalOpen(false)}
             onChanged={() => setProjectVersion((v) => v + 1)}
@@ -3670,6 +4123,12 @@ export default function App() {
             close={() => setPanelOpen(false)}
             activeTab={panelTab}
             onTabChange={setPanelTab}
+            initialGitSubTab={gitSubTab}
+            defaultDiffLayout={diffLayout}
+            onDockTerminal={() => {
+              setPanelOpen(false);
+              setBottomTerminalOpen(true);
+            }}
             onOpenWorkspace={(item) => {
               openProject(item, "Code");
               setWorkspaces((prev) => [item, ...prev.filter((w) => w.path !== item.path)].slice(0, 8));
@@ -3695,646 +4154,244 @@ export default function App() {
 
       {settingsOpen && (
         <Preferences
+          initialPage={settingsInitialPage}
           notice={toasts.at(-1)?.text}
           version={updateInfo?.currentVersion}
+          onResetDefaults={() => {
+            setFontSize("normal");
+            setAmbientMotion(true);
+            setSoundOnDone(false);
+            setDesktopNotifications(false);
+            setInAppToasts(true);
+            setConfirmDeleteThread(true);
+            setVoiceLang("");
+            setAutoSpeak(false);
+            setDiffLayout("unified");
+            setAutoVerify(false);
+            setAutoCompact(true);
+            setAutoCheckpoint(true);
+            setApprovalMode("ask");
+            setMaxAgentSteps(10);
+            setSettings((prev) => ({ ...prev, accent: "Ember", effort: "balanced", numCtx: 8192, temperature: 0.7 }));
+            showToast("Restored default preferences");
+          }}
           onClose={() => {
             setSettingsOpen(false);
             if (settings.provider === "openai") void fetchModels(settings);
           }}
         >
-          {{
-            engine: (
-              <>
-                <div className="provider-block">
-                  <span>Model provider</span>
-                  <div className="provider-choices">
-                    {BACKEND_PRESETS.map((preset) => {
-                      const active =
-                        settings.provider === preset.provider &&
-                        (settings.provider !== "openai" || settings.baseUrl === preset.baseUrl);
-                      return (
-                        <button
-                          key={preset.label}
-                          aria-pressed={active}
-                          onClick={() => {
-                            const savedKey =
-                              settings.baseUrl === preset.baseUrl
-                                ? settings.apiKey
-                                : getSavedApiKey(preset.baseUrl);
-                            const next = {
-                              ...settings,
-                              provider: preset.provider,
-                              baseUrl: preset.baseUrl,
-                              apiKey: savedKey,
-                            };
-                            setSettings(next);
-                            if (next.provider !== "openai" || savedKey || preset.baseUrl.includes("127.0.0.1")) {
-                              void fetchModels(next);
-                            }
-                          }}
-                        >
-                          {preset.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  {settings.provider === "openai" && (
-                    <div className="mt-2 space-y-2 rounded-xl border border-white/[0.07] bg-white/[0.02] p-3">
-                      <label className="block space-y-1">
-                        <span className="text-[11px] text-fg-muted">Base URL (/v1)</span>
-                        <input
-                          type="text"
-                          value={settings.baseUrl}
-                          onChange={(e) =>
-                            setSettings((prev) => ({ ...prev, baseUrl: e.target.value, apiKey: "" }))
-                          }
-                          placeholder="https://openrouter.ai/api/v1"
-                          className="w-full rounded-lg border border-white/[0.08] bg-black/40 px-2.5 py-1.5 font-mono text-xs text-fg outline-none focus:border-red-500/40"
-                        />
-                      </label>
-                      <label className="block space-y-1">
-                        <span className="text-[11px] text-fg-muted">
-                          API key · Saved locally per provider
-                        </span>
-                        <div className="flex gap-2">
-                          <input
-                            type="password"
-                            value={settings.apiKey}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              saveApiKeyForUrl(settings.baseUrl, val);
-                              setSettings((prev) => ({ ...prev, apiKey: val }));
-                            }}
-                            placeholder="sk-..."
-                            className="min-w-0 flex-1 rounded-lg border border-white/[0.08] bg-black/40 px-2.5 py-1.5 font-mono text-xs text-fg outline-none focus:border-red-500/40"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void fetchModels(settings);
-                              showToast("Fetching API models...");
-                            }}
-                            className="shrink-0 rounded-lg border border-white/[0.12] bg-white/[0.06] px-3 py-1.5 text-xs font-medium text-white hover:bg-white/[0.12] cursor-pointer"
-                          >
-                            Connect
-                          </button>
-                        </div>
-                      </label>
-                    </div>
-                  )}
-                </div>
-                {/* CLI Subscriptions (Claude Code / Codex / Gemini CLI) */}
-                <div className="space-y-2 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[12px] font-medium text-zinc-200">CLI Subscriptions</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void fetchCLIProviders().then((list) => {
-                          if (list) showToast("CLI subscriptions scanned");
-                        });
-                      }}
-                      className="text-[11px] text-zinc-400 hover:text-white cursor-pointer"
-                    >
-                      Re-scan
-                    </button>
-                  </div>
-                  <div className="divide-y divide-white/[0.06]">
-                    {cliProviders.map((cli) => (
-                      <div key={cli.id} className="flex items-center justify-between gap-2 py-2">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <span
-                            className={cn(
-                              "size-2 shrink-0 rounded-full",
-                              cli.installed ? "bg-emerald-400" : "bg-zinc-600",
-                            )}
-                          />
-                          <div className="min-w-0">
-                            <div className="text-[12px] text-zinc-200">{cli.name}</div>
-                            <div className="truncate font-mono text-[10.5px] text-zinc-500">
-                              {cli.installed ? cli.path || cli.cli : cli.installCmd}
-                            </div>
-                          </div>
-                        </div>
-                        {cli.installed ? (
-                          <button
-                            type="button"
-                            onClick={() => handleProviderChange(cli.id, cli.models[0]?.id)}
-                            className="shrink-0 rounded-md border border-white/[0.1] px-2 py-0.5 text-[11px] text-emerald-300 hover:bg-white/[0.06] cursor-pointer"
-                          >
-                            Use
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void navigator.clipboard.writeText(cli.installCmd);
-                              showToast(`Copied: ${cli.installCmd}`);
-                            }}
-                            className="shrink-0 rounded-md border border-white/[0.1] px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-white/[0.06] hover:text-white cursor-pointer"
-                          >
-                            Copy cmd
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-                {lanInfo?.lanUrl && (
-                  <div className="mt-3 space-y-1.5 rounded-xl border border-white/[0.07] bg-white/[0.02] p-3 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-medium text-zinc-200">Phone / Local Wi-Fi Access</span>
-                      <span
-                        className={cn(
-                          "rounded-full px-2 py-0.5 text-[10px]",
-                          lanInfo.lanEnabled
-                            ? "bg-emerald-500/15 text-emerald-300"
-                            : "bg-white/[0.05] text-fg-muted",
-                        )}
-                      >
-                        {lanInfo.lanEnabled ? "LAN Active" : "Loopback only"}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-fg-muted">
-                      <span className="truncate font-mono text-zinc-300">
-                        {lanInfo.lanEnabled ? lanInfo.lanUrl : "crypton.exe --lan"}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void navigator.clipboard.writeText(
-                            lanInfo.lanEnabled ? lanInfo.lanUrl! : "crypton.exe --lan",
-                          );
-                          showToast(lanInfo.lanEnabled ? "Wi-Fi URL copied" : "Launch command copied");
-                        }}
-                        className="shrink-0 rounded-md border border-white/[0.1] bg-white/[0.05] px-2 py-0.5 text-[10.5px] text-zinc-200 hover:bg-white/[0.1] hover:text-white cursor-pointer"
-                      >
-                        Copy
-                      </button>
-                    </div>
-                  </div>
-                )}
-                {settings.provider === "native" && (
-                  <>
-                    <div className="auto-option">
-                      <GlassSwitch
-                        label="Automatic model selection"
-                        checked={settings.autoModel}
-                        onChange={(autoModel) => setSettings((prev) => ({ ...prev, autoModel }))}
-                      />
-                      <p>
-                        Choose an installed model using available RAM and VRAM. Picking a model in chat
-                        switches to manual selection.
-                      </p>
-                    </div>
-                    <RuntimePanel />
-                  </>
-                )}
-              </>
-            ),
-            generation: (
-              <>
-                <div>
-                  <span>Agent effort</span>
-                  <div className="provider-choices effort-choices">
-                    {(["fast", "balanced", "deep"] as const).map((level) => (
-                      <button
-                        key={level}
-                        aria-pressed={settings.effort === level}
-                        onClick={() => applyEffort(level)}
-                      >
-                        {EFFORT_PROFILES[level].label}
-                      </button>
-                    ))}
-                  </div>
-                  <p>
-                    Up to {EFFORT_PROFILES[settings.effort].maxSteps} steps per task. Changing effort resets
-                    temperature and context.
-                  </p>
-                </div>{" "}
-                <div className="space-y-2 text-xs text-fg-secondary">
-                  <div className="flex justify-between">
-                    <span>Temperature</span>
-                    <span className="font-mono text-fg">{settings.temperature.toFixed(1)}</span>
-                  </div>
-                  <GlassSlider
-                    value={settings.temperature}
-                    min={0}
-                    max={1.5}
-                    step={0.1}
-                    onChange={(val) => setSettings((prev) => ({ ...prev, temperature: val }))}
-                  />
-                </div>
-                <div className="space-y-2 text-xs text-fg-secondary">
-                  <div className="flex justify-between">
-                    <span>Context window</span>
-                    <span className="font-mono text-fg">{(settings.numCtx / 1024).toFixed(0)}K tokens</span>
-                  </div>
-                  <GlassTabs
-                    value={settings.numCtx}
-                    options={[
-                      { value: 4096, label: "4K" },
-                      { value: 8192, label: "8K" },
-                      { value: 16384, label: "16K" },
-                      { value: 32768, label: "32K" },
-                    ]}
-                    onChange={(ctx) => setSettings((prev) => ({ ...prev, numCtx: ctx }))}
-                  />
-                  <p className="text-[11px] text-fg-muted">
-                    Larger windows remember more messages. The native engine can reduce this limit to fit
-                    available memory.
-                  </p>
-                </div>
-              </>
-            ),
-            appearance: (
-              <>
-                <div className="accent-picker">
-                  <span>Accent color</span>
-                  <div>
-                    {Object.entries(accents).map(([name, value]) => (
-                      <button
-                        key={name}
-                        title={name}
-                        aria-label={name}
-                        aria-pressed={settings.accent === name}
-                        style={{ background: value }}
-                        onClick={() => setSettings((prev) => ({ ...prev, accent: name }))}
-                      >
-                        {settings.accent === name && <CheckIcon weight="bold" />}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="space-y-2.5 rounded-xl border border-white/[0.07] bg-white/[0.02] p-3 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-zinc-200">Chat Text Size</span>
-                    <div className="flex items-center gap-1 rounded-lg bg-black/50 p-0.5">
-                      {(["compact", "normal", "large"] as const).map((sz) => (
-                        <button
-                          key={sz}
-                          type="button"
-                          aria-pressed={fontSize === sz}
-                          onClick={() => setFontSize(sz)}
-                          className={cn(
-                            "rounded-md px-2 py-0.5 text-[11px] capitalize cursor-pointer",
-                            fontSize === sz
-                              ? "bg-red-600/30 text-red-200 ring-1 ring-red-500/40"
-                              : "text-fg-muted hover:text-white",
-                          )}
-                        >
-                          {sz}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div className="flex items-center justify-between gap-2 border-t border-white/[0.06] pt-2.5">
-                    <span className="text-[11px] font-medium text-zinc-200">
-                      Chime when response finishes
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setSoundOnDone((v) => !v)}
-                      className={cn(
-                        "rounded-full px-2.5 py-0.5 text-[11px] font-medium cursor-pointer",
-                        soundOnDone
-                          ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40"
-                          : "bg-white/[0.06] text-fg-muted hover:text-white",
-                      )}
-                    >
-                      {soundOnDone ? "On" : "Off"}
-                    </button>
-                  </div>
-                </div>
-                {/* Custom Chat Wallpaper */}
-                <div className="space-y-2.5 rounded-xl border border-white/[0.07] bg-white/[0.02] p-3 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-zinc-200">Chat Wallpaper</span>
-                    <div className="flex items-center gap-1.5">
-                      <label className="rounded-lg border border-white/[0.1] bg-white/[0.05] px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-white/[0.1] hover:text-white cursor-pointer">
-                        {wallpaper ? "Change image" : "Choose image"}
-                        <input
-                          type="file"
-                          accept="image/*"
-                          className="hidden"
-                          onChange={(e) => {
-                            const file = e.target.files?.[0];
-                            e.target.value = "";
-                            if (!file) return;
-                            const reader = new FileReader();
-                            reader.onload = () => {
-                              if (typeof reader.result === "string") {
-                                setWallpaper(reader.result);
-                                showToast("Wallpaper updated");
-                              }
-                            };
-                            reader.readAsDataURL(file);
-                          }}
-                        />
-                      </label>
-                      {wallpaper && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setWallpaper("");
-                            showToast("Wallpaper removed");
-                          }}
-                          className="rounded-lg border border-red-500/30 bg-red-500/10 px-2 py-1 text-[11px] text-red-300 hover:bg-red-500/20 cursor-pointer"
-                        >
-                          Remove
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  {wallpaper && (
-                    <div className="space-y-2 border-t border-white/[0.06] pt-2">
-                      <div className="flex items-center justify-between gap-3">
-                        <span className="text-[11px] text-fg-muted">Visibility ({wallpaperOpacity}%)</span>
-                        <input
-                          type="range"
-                          aria-label="Wallpaper visibility"
-                          min={5}
-                          max={75}
-                          value={wallpaperOpacity}
-                          onChange={(e) => setWallpaperOpacity(Number(e.target.value))}
-                          className="w-36 accent-red-500 cursor-pointer"
-                        />
-                      </div>
-                      <div className="flex items-center justify-between gap-3">
-                        <span className="text-[11px] text-fg-muted">Blur ({wallpaperBlur}px)</span>
-                        <input
-                          type="range"
-                          aria-label="Wallpaper blur"
-                          min={0}
-                          max={14}
-                          value={wallpaperBlur}
-                          onChange={(e) => setWallpaperBlur(Number(e.target.value))}
-                          className="w-36 accent-red-500 cursor-pointer"
-                        />
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </>
-            ),
-            prompts: (
-              <>
-                {" "}
-                <label className="block space-y-2 text-xs text-fg-secondary">
-                  <span>Custom System Prompt</span>
-                  <textarea
-                    rows={5}
-                    value={settings.systemPrompt}
-                    onChange={(e) => setSettings((prev) => ({ ...prev, systemPrompt: e.target.value }))}
-                    placeholder="e.g. Always answer clearly and concisely."
-                    className="w-full rounded-xl border border-white/[0.08] bg-white/[0.03] p-3 text-sm text-fg outline-none focus:border-white/[0.2]"
-                  />
-                </label>
-                {/* Saved Custom Prompts (/) */}
-                <div className="space-y-2 rounded-xl border border-white/[0.07] bg-white/[0.02] p-3 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-medium text-zinc-200">
-                      Saved Prompts (type / in chat)
-                    </span>
-                    <span className="font-mono text-[10.5px] text-fg-muted">{savedPrompts.length}</span>
-                  </div>
-                  {savedPrompts.length > 0 && (
-                    <div className="space-y-1">
-                      {savedPrompts.map((p) => (
-                        <div
-                          key={p.cmd}
-                          className="flex items-center justify-between gap-2 rounded-lg bg-black/40 px-2.5 py-1.5"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <span className="font-mono text-[11px] text-red-400">{p.cmd}</span>
-                            <span className="ml-2 truncate text-[11px] text-fg-muted">{p.prompt}</span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => setSavedPrompts((prev) => prev.filter((x) => x.cmd !== p.cmd))}
-                            className="rounded p-0.5 text-fg-muted hover:text-red-300 cursor-pointer"
-                          >
-                            <TrashIcon className="size-3.5" />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  <div className="flex gap-1.5">
-                    <input
-                      type="text"
-                      value={newPromptCmd}
-                      onChange={(e) => setNewPromptCmd(e.target.value)}
-                      placeholder="/shortcut"
-                      className="w-24 rounded-lg border border-white/[0.08] bg-black/50 px-2 py-1 font-mono text-[11.5px] text-white outline-none placeholder:text-fg-muted focus:border-red-500/40"
-                    />
-                    <input
-                      type="text"
-                      value={newPromptText}
-                      onChange={(e) => setNewPromptText(e.target.value)}
-                      placeholder="Instruction text..."
-                      className="min-w-0 flex-1 rounded-lg border border-white/[0.08] bg-black/50 px-2 py-1 text-[11.5px] text-white outline-none placeholder:text-fg-muted focus:border-red-500/40"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const rawCmd = newPromptCmd.trim().toLowerCase().replace(/\s+/g, "");
-                        const text = newPromptText.trim();
-                        if (!rawCmd || !text) return;
-                        const cmd = rawCmd.startsWith("/") ? rawCmd : `/${rawCmd}`;
-                        setSavedPrompts((prev) => [
-                          ...prev.filter((x) => x.cmd !== cmd),
-                          { cmd, desc: text.slice(0, 48), prompt: `${text}\n` },
-                        ]);
-                        setNewPromptCmd("");
-                        setNewPromptText("");
-                      }}
-                      className="rounded-lg bg-white/[0.08] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-white/[0.14] cursor-pointer"
-                    >
-                      Save
-                    </button>
-                  </div>
-                </div>
-              </>
-            ),
-            storage: (
-              <>
-                {" "}
-                <div className="space-y-2 rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">
-                  <div className="flex items-center justify-between text-xs text-fg-secondary">
-                    <span>Local Conversations Backup</span>
-                    <span className="font-mono text-[10.5px] text-fg-muted">
-                      {threads.length} thread{threads.length === 1 ? "" : "s"}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={exportAllBackupJson}
-                      className="interactive flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-3 py-1.5 text-xs text-white hover:border-red-500/40 hover:bg-red-500/10 cursor-pointer"
-                    >
-                      <DownloadSimpleIcon className="size-3.5" />
-                      Export JSON
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => backupInputRef.current?.click()}
-                      className="interactive flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-3 py-1.5 text-xs text-white hover:border-white/[0.25] hover:bg-white/[0.08] cursor-pointer"
-                    >
-                      <UploadSimpleIcon className="size-3.5" />
-                      Import JSON
-                    </button>
-                    <input
-                      ref={backupInputRef}
-                      type="file"
-                      accept="application/json,.json"
-                      onChange={importBackupJson}
-                      className="hidden"
-                    />
-                  </div>
-                </div>
-                {/* Backup & Restore Chats */}
-                <div className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.07] bg-white/[0.02] px-3.5 py-2.5 text-xs">
-                  <span className="text-[11px] font-medium text-zinc-200">Chats & Prompts Backup</span>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const data = {
-                          exportedAt: new Date().toISOString(),
-                          threads,
-                          savedPrompts,
-                        };
-                        const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-                        const url = URL.createObjectURL(blob);
-                        const a = document.createElement("a");
-                        a.href = url;
-                        a.download = `crypton-backup-${new Date().toISOString().slice(0, 10)}.json`;
-                        a.click();
-                        setTimeout(() => URL.revokeObjectURL(url), 1000);
-                        showToast("Backup downloaded");
-                      }}
-                      className="rounded-lg border border-white/[0.1] bg-white/[0.05] px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-white/[0.1] hover:text-white cursor-pointer"
-                    >
-                      Export backup
-                    </button>
-                    <label className="rounded-lg border border-white/[0.1] bg-white/[0.05] px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-white/[0.1] hover:text-white cursor-pointer">
-                      Import backup
-                      <input
-                        type="file"
-                        accept=".json,application/json"
-                        className="hidden"
-                        onChange={async (e) => {
-                          const file = e.target.files?.[0];
-                          e.target.value = "";
-                          if (!file) return;
-                          try {
-                            const parsed = JSON.parse(await file.text());
-                            if (Array.isArray(parsed.threads)) {
-                              setThreads((prev) => mergeThreads(prev, parsed.threads));
-                            }
-                            if (Array.isArray(parsed.savedPrompts)) {
-                              setSavedPrompts(parsed.savedPrompts);
-                            }
-                            showToast("Backup restored");
-                          } catch {
-                            showToast("Invalid backup file");
-                          }
-                        }}
-                      />
-                    </label>
-                    {threads.some((t) => t.archived) && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const count = threads.filter((t) => t.archived).length;
-                          if (window.confirm(`Delete ${count} archived conversation(s) permanently?`)) {
-                            setThreads((prev) => prev.filter((t) => !t.archived));
-                            showToast(`Cleared ${count} archived chat(s)`);
-                          }
-                        }}
-                        className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1 text-[11px] text-red-300 hover:bg-red-500/20 hover:text-white cursor-pointer"
-                      >
-                        Clear archived
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </>
-            ),
-            about: (
-              <>
-                {" "}
-                {/* Version & Update Check */}
-                <div className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-white/[0.02] px-3.5 py-2.5 text-xs">
-                  <span className="text-fg-secondary">
-                    Crypton <span className="font-mono text-white">{updateInfo?.currentVersion || "—"}</span>
-                  </span>
-                  {updateInfo?.updateAvailable && updateInfo.releaseUrl ? (
-                    <a
-                      href={updateInfo.releaseUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="rounded-lg bg-red-600/25 px-2.5 py-1 text-[11px] font-medium text-red-200 ring-1 ring-red-500/40 hover:bg-red-600/35"
-                    >
-                      New version {updateInfo.latestVersion} →
-                    </a>
-                  ) : (
-                    <span className="text-[11px] text-zinc-400">
-                      {updateInfo?.latestVersion ? "Up to date" : "Update check unavailable"}
-                    </span>
-                  )}
-                </div>
-                <div className="space-y-1.5 rounded-xl border border-white/[0.07] bg-white/[0.02] p-3 text-xs">
-                  <div className="text-[11px] font-medium text-zinc-200">Keyboard Shortcuts</div>
-                  <div className="grid grid-cols-2 gap-x-4 gap-y-3 text-[11px] text-fg-muted">
-                    <div className="flex justify-between">
-                      <span>Settings</span>
-                      <kbd>Ctrl + ,</kbd>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Close settings</span>
-                      <kbd>Esc</kbd>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Command palette</span>
-                      <kbd className="font-mono text-zinc-300">Ctrl + K</kbd>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Toggle sidebar</span>
-                      <kbd className="font-mono text-zinc-300">Ctrl + B</kbd>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Slash prompts</span>
-                      <kbd className="font-mono text-zinc-300">/</kbd>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>New line</span>
-                      <kbd className="font-mono text-zinc-300">Shift + Enter</kbd>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Switch model</span>
-                      <kbd className="font-mono text-zinc-300">Ctrl + 1–8</kbd>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Bottom terminal</span>
-                      <kbd className="font-mono text-zinc-300">Ctrl + `</kbd>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Git &amp; Diffs</span>
-                      <kbd className="font-mono text-zinc-300">Ctrl + Shift + G</kbd>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Build / Plan mode</span>
-                      <kbd className="font-mono text-zinc-300">Shift + Tab</kbd>
-                    </div>
-                  </div>
-                </div>
-              </>
-            ),
-          }}
+          {buildSettingsPages({
+            desktopNotifications,
+            onToggleDesktopNotifications: (next) => {
+              if (next && typeof window !== "undefined" && "Notification" in window && Notification.permission === "default") {
+                void Notification.requestPermission().then((perm) => {
+                  setDesktopNotifications(perm === "granted");
+                  showToast(perm === "granted" ? "Desktop alerts enabled" : "Notification permission denied");
+                });
+              } else {
+                setDesktopNotifications(next);
+              }
+            },
+            inAppToasts,
+            onToggleInAppToasts: setInAppToasts,
+            soundOnDone,
+            onToggleSoundOnDone: setSoundOnDone,
+            sidebarGroupBy,
+            onChangeSidebarGroupBy: setSidebarGroupBy,
+            sidebarSortBy,
+            onChangeSidebarSortBy: setSidebarSortBy,
+            confirmDeleteThread,
+            onToggleConfirmDeleteThread: setConfirmDeleteThread,
+            accent: settings.accent,
+            onChangeAccent: (accent) => setSettings((prev) => ({ ...prev, accent })),
+            fontSize,
+            onChangeFontSize: setFontSize,
+            ambientMotion,
+            onToggleAmbientMotion: setAmbientMotion,
+            wallpaper,
+            onChangeWallpaper: setWallpaper,
+            wallpaperOpacity,
+            onChangeWallpaperOpacity: setWallpaperOpacity,
+            wallpaperBlur,
+            onChangeWallpaperBlur: setWallpaperBlur,
+            voiceLang,
+            onChangeVoiceLang: setVoiceLang,
+            autoSpeak,
+            onToggleAutoSpeak: setAutoSpeak,
+            provider: settings.provider,
+            baseUrl: settings.baseUrl,
+            apiKey: settings.apiKey,
+            onChangeBaseUrl: (url) =>
+              setSettings((prev) => ({
+                ...prev,
+                baseUrl: url,
+                apiKey: getSavedApiKey(url) || prev.apiKey,
+              })),
+            onChangeApiKey: (val) => {
+              saveApiKeyForUrl(settings.baseUrl, val);
+              setSettings((prev) => ({ ...prev, apiKey: val }));
+            },
+            onConnectManualApi: () => {
+              void fetchModels(settings);
+              showToast("Fetching API models...");
+            },
+            onSwitchProvider: handleProviderChange,
+            cliProviders,
+            cliPaths,
+            onSaveCLIPath: (id, path) => {
+              const next = { ...cliPaths };
+              if (path) next[id] = path;
+              else delete next[id];
+              setCliPaths(next);
+              void fetchCLIProviders(next);
+            },
+            onRefreshCLI: () => fetchCLIProviders(),
+            onRunInTerminal: (cmd) => {
+              setSettingsOpen(false);
+              runInTerminal(cmd);
+            },
+            savedProfiles,
+            onOpenConnectModal: (opts) => {
+              setSettingsOpen(false);
+              setConnectModal({
+                open: true,
+                providerId: opts?.providerId,
+                profile: opts?.profile ?? null,
+                step: opts?.step ?? 1,
+              });
+            },
+            onSelectProfile: (prof) => {
+              const next: Settings = {
+                ...settings,
+                provider: "openai",
+                autoModel: false,
+                baseUrl: prof.baseUrl,
+                apiKey: prof.apiKey,
+              };
+              setSettings(next);
+              void fetchModels(next);
+              showToast(`Switched to ${prof.label}`);
+            },
+            onDeleteProfile: (id) => {
+              setSavedProfiles((prev) => prev.filter((p) => p.id !== id));
+              showToast("Removed saved provider");
+            },
+            autoModel: settings.autoModel,
+            onToggleAutoModel: (autoModel) => setSettings((prev) => ({ ...prev, autoModel })),
+            effort: settings.effort,
+            onApplyEffort: applyEffort,
+            thinkingLevel: settings.thinkingLevel,
+            onApplyThinkingLevel: applyThinkingLevel,
+            temperature: settings.temperature,
+            onChangeTemperature: (temperature) => setSettings((prev) => ({ ...prev, temperature })),
+            numCtx: settings.numCtx,
+            onChangeNumCtx: (numCtx) => setSettings((prev) => ({ ...prev, numCtx })),
+            approvalMode,
+            onChangeApprovalMode: setApprovalMode,
+            maxAgentSteps,
+            onChangeMaxAgentSteps: setMaxAgentSteps,
+            autoVerify,
+            onToggleAutoVerify: setAutoVerify,
+            autoCompact,
+            onToggleAutoCompact: setAutoCompact,
+            onOpenProjectTab: (tab) => {
+              setSettingsOpen(false);
+              if (activeWorkspace) openProject(activeWorkspace, tab);
+              else void pickLocalFolder(tab);
+            },
+            systemPrompt: settings.systemPrompt,
+            onChangeSystemPrompt: (systemPrompt) => setSettings((prev) => ({ ...prev, systemPrompt })),
+            savedPrompts,
+            onAddSavedPrompt: (raw, text) => {
+              const cleanCmd = raw.trim().toLowerCase().replace(/\s+/g, "");
+              const cmd = cleanCmd.startsWith("/") ? cleanCmd : `/${cleanCmd}`;
+              setSavedPrompts((prev) => [
+                ...prev.filter((x) => x.cmd !== cmd),
+                { cmd, desc: text.trim().slice(0, 48), prompt: `${text.trim()}\n` },
+              ]);
+              showToast(`Saved ${cmd}`);
+            },
+            onDeleteSavedPrompt: (cmd) => setSavedPrompts((prev) => prev.filter((x) => x.cmd !== cmd)),
+            diffLayout,
+            onChangeDiffLayout: setDiffLayout,
+            autoCheckpoint,
+            onToggleAutoCheckpoint: setAutoCheckpoint,
+            workspaces,
+            onOpenWorkspace: (item) => {
+              setSettingsOpen(false);
+              openProject(item);
+            },
+            onRemoveWorkspace: (path) => {
+              setWorkspaces((prev) => prev.filter((w) => w.path !== path));
+              if (activeWorkspace?.path === path) setActiveWorkspace(null);
+            },
+            onPickFolder: () => {
+              setSettingsOpen(false);
+              void pickLocalFolder();
+            },
+            lanInfo,
+            threadCount: threads.length,
+            archivedCount: threads.filter((t) => t.archived).length,
+            onExportBackup: exportAllBackupJson,
+            onImportBackup: (file) => void importBackupFile(file),
+            onClearArchived: () => {
+              const count = threads.filter((t) => t.archived).length;
+              if (count && window.confirm(`Delete ${count} archived conversation(s) permanently?`)) {
+                setThreads((prev) => prev.filter((t) => !t.archived));
+                showToast(`Cleared ${count} archived chat(s)`);
+              }
+            },
+            updateInfo,
+            onCheckUpdates: () => {
+              refreshUpdateAndNet();
+              showToast("Checking for updates…");
+            },
+            onToast: showToast,
+          })}
         </Preferences>
       )}
+
+      <ConnectProviderModal
+        open={connectModal.open}
+        hostname={lanInfo?.hostname}
+        cliProviders={cliProviders}
+        cliPaths={cliPaths}
+        initialProviderId={connectModal.providerId}
+        initialProfile={connectModal.profile}
+        initialStep={connectModal.step}
+        onClose={() => setConnectModal({ open: false })}
+        onRefreshCLI={() => fetchCLIProviders()}
+        onSaveCLIPath={(id, path) => {
+          const next = { ...cliPaths };
+          if (path) next[id] = path;
+          else delete next[id];
+          setCliPaths(next);
+          void fetchCLIProviders(next);
+        }}
+        onRunInTerminal={runInTerminal}
+        onSaveProfile={(profile) => {
+          saveApiKeyForUrl(profile.baseUrl, profile.apiKey);
+          setSavedProfiles((prev) => [
+            profile,
+            ...prev.filter((p) => p.id !== profile.id && p.baseUrl !== profile.baseUrl),
+          ]);
+          showToast(`Saved ${profile.label}`);
+        }}
+        onActivateProvider={(opts) => {
+          const next: Settings = {
+            ...settings,
+            provider: opts.provider,
+            autoModel: false,
+            ...(opts.baseUrl !== undefined ? { baseUrl: opts.baseUrl } : {}),
+            ...(opts.apiKey !== undefined ? { apiKey: opts.apiKey } : {}),
+            ...(opts.model ? { selectedModel: opts.model } : {}),
+          };
+          setSettings(next);
+          void fetchModels(next);
+          showToast(`Activated ${opts.provider}`);
+        }}
+        onOpenCatalog={() => setOpenFrontierToken((v) => v + 1)}
+      />
 
       {/* Setup & Recommended Uncensored Models Modal */}
       {setupOpen && (
@@ -4395,6 +4452,26 @@ export default function App() {
                         </code>
                         <button
                           type="button"
+                          disabled={Boolean(setupPulling)}
+                          onClick={() => void installRecommendedModel(m.cmd)}
+                          className="shrink-0 rounded-md bg-red-600/80 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-red-500 disabled:opacity-40 cursor-pointer"
+                        >
+                          {setupPulling === m.cmd.replace(/^ollama pull\s+/i, "").trim()
+                            ? setupPullStatus || "Installing…"
+                            : "Install"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSetupOpen(false);
+                            runInTerminal(m.cmd);
+                          }}
+                          className="shrink-0 rounded-md border border-white/[0.1] bg-white/[0.05] px-2 py-0.5 text-[11px] text-fg-secondary hover:text-white cursor-pointer"
+                        >
+                          Terminal
+                        </button>
+                        <button
+                          type="button"
                           onClick={async () => {
                             await navigator.clipboard.writeText(m.cmd);
                             setCopiedCmd(m.cmd);
@@ -4411,7 +4488,17 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex justify-end border-t border-white/[0.07] px-5 py-3">
+            <div className="flex items-center justify-between border-t border-white/[0.07] px-5 py-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setSetupOpen(false);
+                  setOpenFrontierToken((v) => v + 1);
+                }}
+                className="text-xs font-medium text-red-300 hover:text-red-200 cursor-pointer"
+              >
+                Browse full catalog (274 models) →
+              </button>
               <button
                 type="button"
                 onClick={() => setSetupOpen(false)}
