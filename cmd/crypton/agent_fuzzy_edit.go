@@ -73,17 +73,34 @@ func locateAndApplyEdit(content, old, replacement string) (updated string, match
 		endByte += len(lastLine.sep)
 	}
 
-	// Detect base indentation of the first non-empty line in file vs old, and re-indent replacement.
+	// Detect base indentation AND inner indent unit (e.g. 4 spaces -> tab) from the matched block.
 	fileIndent := ""
 	oldIndent := ""
+	foundBase := false
+	fileInnerUnit := ""
+	oldInnerUnit := ""
 	for j := 0; j < len(oldLines); j++ {
-		if trimmedOld[j] != "" {
-			fileIndent = leadingWhitespace(fileLines[matchIdx+j].text)
-			oldIndent = leadingWhitespace(oldLines[j].text)
-			break
+		if trimmedOld[j] == "" {
+			continue
+		}
+		fLead := leadingWhitespace(fileLines[matchIdx+j].text)
+		oLead := leadingWhitespace(oldLines[j].text)
+		if !foundBase {
+			fileIndent = fLead
+			oldIndent = oLead
+			foundBase = true
+			continue
+		}
+		if fileInnerUnit == "" && strings.HasPrefix(fLead, fileIndent) && strings.HasPrefix(oLead, oldIndent) {
+			fExtra := fLead[len(fileIndent):]
+			oExtra := oLead[len(oldIndent):]
+			if fExtra != "" && oExtra != "" && fExtra != oExtra {
+				fileInnerUnit = fExtra
+				oldInnerUnit = oExtra
+			}
 		}
 	}
-	reindented := reindentBlock(replacement, oldIndent, fileIndent)
+	reindented := reindentBlockWithUnit(replacement, oldIndent, fileIndent, oldInnerUnit, fileInnerUnit)
 	return content[:startByte] + reindented + content[endByte:], true, false
 }
 
@@ -121,8 +138,8 @@ func leadingWhitespace(s string) string {
 	return s[:i]
 }
 
-func reindentBlock(block, fromIndent, toIndent string) string {
-	if fromIndent == toIndent {
+func reindentBlockWithUnit(block, fromIndent, toIndent, oldUnit, fileUnit string) string {
+	if fromIndent == toIndent && (oldUnit == "" || oldUnit == fileUnit) {
 		return block
 	}
 	lines := splitLinesKeepSep(block)
@@ -133,17 +150,38 @@ func reindentBlock(block, fromIndent, toIndent string) string {
 			sb.WriteString(l.sep)
 			continue
 		}
-		if fromIndent != "" && strings.HasPrefix(l.text, fromIndent) {
-			sb.WriteString(toIndent)
-			sb.WriteString(l.text[len(fromIndent):])
+		lead := leadingWhitespace(l.text)
+		rest := l.text[len(lead):]
+		var newLead string
+		if fromIndent != "" && strings.HasPrefix(lead, fromIndent) {
+			extra := lead[len(fromIndent):]
+			if oldUnit != "" && fileUnit != "" && strings.HasPrefix(extra, oldUnit) {
+				extra = replaceLeadingUnits(extra, oldUnit, fileUnit)
+			}
+			newLead = toIndent + extra
 		} else if fromIndent == "" {
-			sb.WriteString(toIndent)
-			sb.WriteString(l.text)
+			extra := lead
+			if oldUnit != "" && fileUnit != "" && strings.HasPrefix(extra, oldUnit) {
+				extra = replaceLeadingUnits(extra, oldUnit, fileUnit)
+			}
+			newLead = toIndent + extra
 		} else {
-			sb.WriteString(l.text)
+			newLead = lead
 		}
+		sb.WriteString(newLead)
+		sb.WriteString(rest)
 		sb.WriteString(l.sep)
 	}
+	return sb.String()
+}
+
+func replaceLeadingUnits(s, oldUnit, newUnit string) string {
+	var sb strings.Builder
+	for strings.HasPrefix(s, oldUnit) {
+		sb.WriteString(newUnit)
+		s = s[len(oldUnit):]
+	}
+	sb.WriteString(s)
 	return sb.String()
 }
 

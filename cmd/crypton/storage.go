@@ -66,13 +66,39 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Atomic write via temp file + rename so crashes never corrupt chats.
+		// Crash-safe atomic write via temp file + fsync + rename so crashes never corrupt chats.
 		stateMu.Lock()
-		tmpPath := statePath + ".tmp"
-		writeErr := os.WriteFile(tmpPath, raw, 0o600)
-		if writeErr == nil {
-			writeErr = os.Rename(tmpPath, statePath)
-		}
+		writeErr := func() error {
+			tmp, err := os.CreateTemp(filepath.Dir(statePath), "state-*.tmp")
+			if err != nil {
+				return err
+			}
+			tmpPath := tmp.Name()
+			if _, err := tmp.Write(raw); err != nil {
+				_ = tmp.Close()
+				_ = os.Remove(tmpPath)
+				return err
+			}
+			if err := tmp.Chmod(0o600); err != nil {
+				_ = tmp.Close()
+				_ = os.Remove(tmpPath)
+				return err
+			}
+			if err := tmp.Sync(); err != nil {
+				_ = tmp.Close()
+				_ = os.Remove(tmpPath)
+				return err
+			}
+			if err := tmp.Close(); err != nil {
+				_ = os.Remove(tmpPath)
+				return err
+			}
+			if err := os.Rename(tmpPath, statePath); err != nil {
+				_ = os.Remove(tmpPath)
+				return err
+			}
+			return nil
+		}()
 		stateMu.Unlock()
 
 		if writeErr != nil {

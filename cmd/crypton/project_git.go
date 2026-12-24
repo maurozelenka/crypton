@@ -141,26 +141,44 @@ func projectGit(parent context.Context, b projectRequest) (any, error) {
 	switch b.Action {
 	case "status":
 		var state gitState
-		branch, err := run("branch", "--show-current")
-		if err != nil {
-			return nil, err
+		var (
+			branch, names, raw, nsUnstaged, nsStaged, counts, stagedDiff string
+			errBranch, errNames, errRaw, errStaged                       error
+		)
+		var wg sync.WaitGroup
+		wg.Add(7)
+		go func() { defer wg.Done(); branch, errBranch = run("branch", "--show-current") }()
+		go func() { defer wg.Done(); names, errNames = run("for-each-ref", "--format=%(refname:short)", "refs/heads/") }()
+		go func() {
+			defer wg.Done()
+			raw, errRaw = run("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
+		}()
+		go func() { defer wg.Done(); nsUnstaged, _ = run("diff", "--numstat") }()
+		go func() { defer wg.Done(); nsStaged, _ = run("diff", "--cached", "--numstat") }()
+		go func() { defer wg.Done(); counts, _ = run("rev-list", "--left-right", "--count", "@{u}...HEAD") }()
+		go func() { defer wg.Done(); stagedDiff, errStaged = staged() }()
+		wg.Wait()
+
+		if errBranch != nil {
+			return nil, errBranch
+		}
+		if errNames != nil {
+			return nil, errNames
+		}
+		if errRaw != nil {
+			return nil, errRaw
+		}
+		if errStaged != nil {
+			return nil, errStaged
 		}
 		state.Branch = strings.TrimSpace(branch)
-		names, err := run("for-each-ref", "--format=%(refname:short)", "refs/heads/")
-		if err != nil {
-			return nil, err
-		}
 		state.Branches = strings.Fields(names)
-		raw, err := run("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
-		if err != nil {
-			return nil, err
-		}
 		numstats := map[string][2]int{}
-		if ns, e := run("diff", "--numstat"); e == nil {
-			parseNumstat(ns, numstats)
+		if nsUnstaged != "" {
+			parseNumstat(nsUnstaged, numstats)
 		}
-		if ns, e := run("diff", "--cached", "--numstat"); e == nil {
-			parseNumstat(ns, numstats)
+		if nsStaged != "" {
+			parseNumstat(nsStaged, numstats)
 		}
 		state.Changes = []gitEntry{}
 		for _, row := range strings.Split(raw, "\x00") {
@@ -175,17 +193,14 @@ func projectGit(parent context.Context, b projectRequest) (any, error) {
 				})
 			}
 		}
-		if counts, e := run("rev-list", "--left-right", "--count", "@{u}...HEAD"); e == nil {
+		if counts != "" {
 			fields := strings.Fields(counts)
 			if len(fields) == 2 {
 				state.Behind, _ = strconv.Atoi(fields[0])
 				state.Ahead, _ = strconv.Atoi(fields[1])
 			}
 		}
-		state.Staged, err = staged()
-		if err != nil {
-			return nil, err
-		}
+		state.Staged = stagedDiff
 		state.Revision = revision(state.Branch + "\n" + state.Staged)
 		return state, nil
 	case "stage_all":
