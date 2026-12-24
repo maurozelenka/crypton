@@ -137,6 +137,35 @@ var cryptonAgentTools = []map[string]any{
 			},
 		},
 	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "read_tool_output",
+			"description": "Inspect or search a large truncated tool output saved on disk by its out_<hex> ID without re-running the tool.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"id": map[string]any{
+						"type":        "string",
+						"description": "The out_<hex> reference ID shown in a truncated tool output notice",
+					},
+					"query": map[string]any{
+						"type":        "string",
+						"description": "Optional case-insensitive substring to filter matching lines",
+					},
+					"offset": map[string]any{
+						"type":        "integer",
+						"description": "1-based start line (when query is empty) or number of matches to skip (when query is set)",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"description": "Max lines or matches to return (default 120 for lines, 80 for query)",
+					},
+				},
+				"required": []string{"id"},
+			},
+		},
+	},
 }
 
 var workspaceAgentTools = []map[string]any{
@@ -694,6 +723,17 @@ func executeAgentTool(ctx context.Context, workspacePath, name string, args map[
 		now := time.Now()
 		txt := fmt.Sprintf("Local: %s | UTC: %s", now.Format(time.RFC3339), now.UTC().Format(time.RFC3339))
 		return txt, now.Format("2006-01-02 15:04"), nil
+
+	case "read_tool_output":
+		id, _ := args["id"].(string)
+		query, _ := args["query"].(string)
+		offset := anyToInt(args["offset"])
+		limit := anyToInt(args["limit"])
+		txt, sum, err := defaultToolOutputs.read(id, offset, limit, query)
+		if err != nil {
+			return "Error: " + err.Error(), sum, nil
+		}
+		return txt, sum, nil
 
 	default:
 		return "Unknown tool: " + name, "Unknown tool", nil
@@ -1513,13 +1553,19 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 					})
 					emitMu.Unlock()
 					if vFailed && r.Context().Err() == nil {
+						vNote := ""
+						if len(vOut) > 8000 {
+							if sid, tb, tl, serr := defaultToolOutputs.store("auto_verify", vOut); serr == nil {
+								vNote = fmt.Sprintf("\n[Full verify output (%d bytes, %d lines) saved as %s; use read_tool_output to inspect omitted lines.]", tb, tl, sid)
+							}
+						}
 						convo = append(convo,
 							agentMessage{Role: "assistant", Content: stepContent},
 							agentMessage{
 								Role: "user",
 								Content: fmt.Sprintf(
-									"[Auto-verify FAILED for `%s` (%s)]\n%s\nFix the errors above before giving your final answer.",
-									verifyCmd, vSummary, headTailTrim(vOut, 2500, 5000),
+									"[Auto-verify FAILED for `%s` (%s)]\n%s%s\nFix the errors above before giving your final answer.",
+									verifyCmd, vSummary, headTailTrim(vOut, 2500, 5000), vNote,
 								),
 							},
 						)

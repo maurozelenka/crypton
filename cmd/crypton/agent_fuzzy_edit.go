@@ -222,6 +222,11 @@ func normalizeToolCallArgs(toolName string, args map[string]any) map[string]any 
 		alias("query", "pattern", "q", "search", "symbol", "term")
 	case "list_files":
 		alias("subdir", "path", "dir", "directory")
+	case "read_tool_output":
+		alias("id", "output_id", "outputId", "ref", "file_id")
+		alias("query", "search", "filter", "pattern", "grep")
+		alias("offset", "start_line", "from", "start")
+		alias("limit", "lines", "max_lines", "count")
 	}
 
 	if toolName == "read_file" {

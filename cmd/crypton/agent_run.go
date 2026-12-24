@@ -101,18 +101,31 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 	target, _ := args["path"].(string)
 	if name == "run_command" {
 		target, _ = args["command"].(string)
+	} else if name == "read_tool_output" {
+		target, _ = args["id"].(string)
 	}
 	canUndo := false
 	finish := func(text, summary string, failed, rejected bool, sources []WebSource) agentMessage {
 		output := text
-		if len(output) > 12500 {
-			output = headTailTrim(output, 4000, 8500)
+		spillID := ""
+		spillNote := ""
+		if name != "read_tool_output" && len(text) > toolOutputSpillThresholdSSE {
+			if sid, totalBytes, totalLines, err := defaultToolOutputs.store(name, text); err == nil {
+				spillID = sid
+				spillNote = fmt.Sprintf(
+					"\n[Full output (%d bytes, %d lines) saved as %s. Call read_tool_output(id=%q, query=\"...\") or read_tool_output(id=%q, offset=1, limit=120) to inspect omitted sections without re-running.]",
+					totalBytes, totalLines, sid, sid, sid,
+				)
+			}
+		}
+		if len(output) > toolOutputSpillThresholdSSE {
+			output = headTailTrim(output, 4000, 8500) + spillNote
 		}
 		if !failed && !rejected && a.root != "" && a.indexCache != nil &&
 			(name == "write_file" || name == "edit_file" || name == "multi_edit" || name == "patch_files" || name == "run_command") {
 			a.indexCache.invalidate(a.root)
 		}
-		a.emit(map[string]any{
+		ev := map[string]any{
 			"agent_event": "tool_result",
 			"canUndo":     canUndo,
 			"id":          id,
@@ -124,10 +137,14 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 			"rejected":    rejected,
 			"sources":     sources,
 			"durationMs":  time.Since(stepStart).Milliseconds(),
-		})
+		}
+		if spillID != "" {
+			ev["outputId"] = spillID
+		}
+		a.emit(ev)
 		modelContent := text
-		if len(modelContent) > 24000 {
-			modelContent = headTailTrim(modelContent, 8000, 15500)
+		if len(modelContent) > toolOutputSpillThresholdModel {
+			modelContent = headTailTrim(modelContent, 8000, 15500) + spillNote
 		}
 		return agentMessage{Role: "tool", ToolCallID: tc.ID, Content: modelContent}
 	}
