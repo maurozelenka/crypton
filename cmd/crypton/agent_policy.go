@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,11 +59,7 @@ func saveWorkspacePolicy(root string, pol EngagementPolicy) error {
 	if err != nil {
 		return err
 	}
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, target)
+	return atomicWriteJSONDurable(target, raw)
 }
 
 func matchesAnyGlob(patterns []string, relPath string) bool {
@@ -79,6 +76,16 @@ func matchesAnyGlob(patterns []string, relPath string) bool {
 	return false
 }
 
+func isLoopbackWebURL(args map[string]any) bool {
+	raw, _ := args["url"].(string)
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
 func (p EngagementPolicy) evaluateTool(toolName string, args map[string]any) (allowed bool, reason string) {
 	if !p.Enabled {
 		return true, ""
@@ -86,7 +93,7 @@ func (p EngagementPolicy) evaluateTool(toolName string, args map[string]any) (al
 	if p.ReadOnly && needsApproval(toolName) {
 		return false, fmt.Sprintf("policy %q is read-only: %s is blocked", p.Name, toolName)
 	}
-	if !p.AllowNetwork && (toolName == "web_search" || toolName == "fetch_url") {
+	if !p.AllowNetwork && (toolName == "web_search" || toolName == "fetch_url" || toolName == "scan_cves" || ((toolName == "open_web" || toolName == "inspect_http_posture") && !isLoopbackWebURL(args))) {
 		return false, fmt.Sprintf("policy %q disables external network tools (%s)", p.Name, toolName)
 	}
 
@@ -180,6 +187,7 @@ func (p EngagementPolicy) promptNotice() string {
 }
 
 type auditLogEntry struct {
+	Seq       int    `json:"seq,omitempty"`
 	Timestamp int64  `json:"ts"`
 	TurnID    string `json:"turnId,omitempty"`
 	Workspace string `json:"workspace,omitempty"`
@@ -187,6 +195,8 @@ type auditLogEntry struct {
 	Target    string `json:"target,omitempty"`
 	Decision  string `json:"decision"` // allowed | blocked
 	Reason    string `json:"reason,omitempty"`
+	PrevHash  string `json:"prevHash,omitempty"`
+	Hash      string `json:"hash,omitempty"`
 }
 
 type policyAuditStore struct {
@@ -217,7 +227,7 @@ func (s *policyAuditStore) loadLocked() {
 		return
 	}
 	s.loaded = true
-	raw, err := os.ReadFile(s.path)
+	raw, _, err := readJSONWithBackupFallback(s.path)
 	if err != nil {
 		return
 	}
@@ -234,15 +244,11 @@ func (s *policyAuditStore) saveLocked() {
 	if len(s.entries) > s.maxSize {
 		s.entries = s.entries[len(s.entries)-s.maxSize:]
 	}
-	_ = os.MkdirAll(filepath.Dir(s.path), 0o700)
 	raw, err := json.MarshalIndent(s.entries, "", "  ")
 	if err != nil {
 		return
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err == nil {
-		_ = os.Rename(tmp, s.path)
-	}
+	_ = atomicWriteJSONDurable(s.path, raw)
 }
 
 func (s *policyAuditStore) record(entry auditLogEntry) {
@@ -258,6 +264,19 @@ func (s *policyAuditStore) record(entry auditLogEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.loadLocked()
+	if len(s.entries) > 0 {
+		last := s.entries[len(s.entries)-1]
+		entry.Seq = last.Seq + 1
+		if last.Hash != "" {
+			entry.PrevHash = last.Hash
+		} else {
+			entry.PrevHash = "genesis"
+		}
+	} else {
+		entry.Seq = 1
+		entry.PrevHash = "genesis"
+	}
+	entry.Hash = computeAuditEntryHash(entry)
 	s.entries = append(s.entries, entry)
 	s.saveLocked()
 }

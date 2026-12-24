@@ -53,6 +53,66 @@ var builtinAgentSkills = []agentSkill{
 3. Run the relevant unit/integration test suite via run_command (or verify syntax checks) and confirm zero regressions.
 4. Update any linked security finding status from open -> patched -> verified once tests pass.`,
 	},
+	{
+		Name:        "blue-hardening-audit",
+		Description: "Defensive hardening checklist for HTTP headers, auth/sessions, Docker containers, CI/CD, and least privilege.",
+		Source:      "builtin",
+		Body: `# Blue Team Hardening Playbook
+1. Inspect HTTP server setup, middleware, CORS, CSP, cookie flags (HttpOnly, Secure, SameSite), and rate limiting.
+2. Inspect containers and deployment manifests: non-root user, read-only rootfs, minimal base images, dropped capabilities, no exposed debug ports.
+3. Verify secrets management: no hardcoded credentials, strict file permissions, safe environment variable handling.
+4. Propose concrete minimal diffs and verify with tests.`,
+	},
+	{
+		Name:        "detection-rules-and-triage",
+		Description: "Write or review Sigma/YARA/WAF detection rules and triage local application, auth, or access logs.",
+		Source:      "builtin",
+		Body: `# Detection Engineering & Log Triage Playbook
+1. Identify the attacker behavior or anomaly pattern (MITRE ATT&CK technique, auth brute force, path traversal, SSRF, suspicious process spawn).
+2. Draft precise, low-false-positive detection logic (Sigma YAML, YARA rule, WAF/rate-limit rule, or structured log query) with clear metadata and test cases.
+3. When triaging logs, correlate timestamps, source IPs, user/session IDs, status codes, and root-cause code paths.`,
+	},
+	{
+		Name:        "dfir-incident-triage",
+		Description: "Forensic log analysis, UTC timeline reconstruction, defanged IOC extraction, and containment checklist.",
+		Source:      "builtin",
+		Body: `# DFIR & Incident Triage Playbook
+1. Preserve evidence: operate strictly read-only and never alter workspace files or logs during triage.
+2. Normalize all timestamps to UTC and build a chronological incident timeline (first seen, pivot events, blast radius, last seen).
+3. Extract, deduplicate, and defang all IOCs (e.g. hxxp[://], 198[.]51[.]100[.]10, hashes, user agents, anomalous accounts).
+4. Correlate suspicious log lines to exact source code paths using explore_codebase / find_references.
+5. Output prioritized Containment, Eradication, and Recovery checklists separated from verified facts vs hypotheses.`,
+	},
+	{
+		Name:        "stride-threat-model",
+		Description: "Architecture trust-boundary analysis, Mermaid data-flow diagram, STRIDE threat matrix, and engineering mitigations.",
+		Source:      "builtin",
+		Body: `# STRIDE Threat Modeling Playbook
+1. Map system components, actors, external dependencies, storage, and entrypoints using explore_codebase and file_outline.
+2. Draw a clean Mermaid data-flow diagram marking explicit trust boundaries (untrusted client, API edge, internal services, local OS/filesystem).
+3. Evaluate all six STRIDE categories (Spoofing, Tampering, Repudiation, Information Disclosure, Denial of Service, Elevation of Privilege) grounded in actual code paths.
+4. For each realistic threat, cite the affected component/file, existing mitigating controls, residual gap, and concrete engineering control.`,
+	},
+	{
+		Name:        "cti-attack-analysis",
+		Description: "MITRE ATT&CK tactic/technique mapping, Diamond Model analysis, CVE code reachability, and threat-hunting hypotheses.",
+		Source:      "builtin",
+		Body: `# CTI & MITRE ATT&CK Analysis Playbook
+1. Separate verified observations from analytical hypotheses and explicitly state confidence levels (High / Medium / Low).
+2. Map adversary behaviors to MITRE ATT&CK tactics and techniques only when confident of exact IDs; never invent technique IDs.
+3. For CVE or dependency advisories, inspect go.mod / package.json / lockfiles and trace actual call sites with find_references to determine real reachability.
+4. Deliver actionable threat-hunting hypotheses, telemetry requirements, and defensive detections (Sigma/YARA/logging).`,
+	},
+	{
+		Name:        "grc-compliance-audit",
+		Description: "Evidence-backed gap analysis mapped to ISO/IEC 27001:2022 Annex A, Spanish ENS, EU NIS2, and OWASP ASVS.",
+		Source:      "builtin",
+		Body: `# GRC Compliance & Audit Playbook
+1. Inspect actual technical controls in the workspace (access control, audit logging, encryption/TLS, input validation, secret hygiene, atomic backups, policy guards) and review open findings via list_findings.
+2. Map each control to the requested standard (ISO/IEC 27001:2022 Annex A, Spanish ENS, EU NIS2 technical obligations, or OWASP ASVS L1/L2/L3).
+3. Classify every control transparently as Pass (with exact file/line or test evidence), Partial, Fail, or Not Applicable.
+4. Translate technical gaps into a prioritized Risk Register (Likelihood x Impact, Treatment: Mitigate/Accept/Transfer/Avoid, Owner) and remediation roadmap.`,
+	},
 }
 
 func parseSkillMarkdown(fallbackName, source, raw string) agentSkill {

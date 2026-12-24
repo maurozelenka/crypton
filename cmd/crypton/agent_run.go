@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -85,6 +87,7 @@ func (a agentRun) upgradeApprovalMode(level string) {
 func (a agentRun) emit(event map[string]any) {
 	if a.turnID != "" {
 		defaultRunRegistry.recordEvent(a.turnID, event)
+		defaultTurnEventLog.append(a.turnID, event)
 	}
 	if a.emitMu != nil {
 		a.emitMu.Lock()
@@ -114,6 +117,133 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 	} else if name == "load_skill" {
 		skillName, _ := args["name"].(string)
 		target = strings.TrimSpace(skillName)
+	} else if name == "open_web" {
+		rawURL, _ := args["url"].(string)
+		target = strings.TrimSpace(rawURL)
+	} else if name == "list_findings" {
+		st, _ := args["status"].(string)
+		st = strings.TrimSpace(st)
+		if st == "" {
+			st = "all"
+		}
+		target = st
+	} else if name == "security_scan" {
+		sc, _ := args["scope"].(string)
+		sc = strings.TrimSpace(sc)
+		if sc == "" {
+			sc = "all"
+		}
+		target = sc
+	} else if name == "inspect_dependencies" {
+		pkg, _ := args["check_package"].(string)
+		pkg = strings.TrimSpace(pkg)
+		if pkg == "" {
+			pkg = "sbom"
+		}
+		target = pkg
+	} else if name == "inspect_http_posture" {
+		rawURL, _ := args["url"].(string)
+		target = strings.TrimSpace(rawURL)
+	} else if name == "triage_logs" {
+		p, _ := args["path"].(string)
+		if strings.TrimSpace(p) != "" {
+			target = strings.TrimSpace(p)
+		} else {
+			target = "pasted-logs"
+		}
+	} else if name == "validate_detection_rule" {
+		f, _ := args["format"].(string)
+		target = strings.TrimSpace(f)
+	} else if name == "map_attack_surface" {
+		sub, _ := args["subdir"].(string)
+		if strings.TrimSpace(sub) != "" {
+			target = strings.TrimSpace(sub)
+		} else {
+			target = "workspace"
+		}
+	} else if name == "compliance_assess" {
+		target = "ISO27001/ENS/NIS2/ASVS"
+	} else if name == "scan_cves" {
+		target = "OSV.dev batch"
+	} else if name == "crypto_inspect" {
+		m, _ := args["mode"].(string)
+		if strings.TrimSpace(m) != "" {
+			target = strings.TrimSpace(m)
+		} else {
+			target = "auto"
+		}
+	} else if name == "read_subtree" {
+		sub, _ := args["subdir"].(string)
+		if strings.TrimSpace(sub) != "" {
+			target = strings.TrimSpace(sub)
+		} else {
+			target = "."
+		}
+	} else if name == "remember_fact" {
+		k, _ := args["key"].(string)
+		target = strings.TrimSpace(k)
+	} else if name == "recall_memory" {
+		q, _ := args["query"].(string)
+		if strings.TrimSpace(q) != "" {
+			target = strings.TrimSpace(q)
+		} else {
+			target = "all"
+		}
+	} else if name == "check_staged_secrets" {
+		target = "git staged"
+	} else if name == "audit_git_diff" {
+		br, _ := args["base_ref"].(string)
+		if strings.TrimSpace(br) != "" {
+			target = strings.TrimSpace(br) + "...HEAD"
+		} else {
+			target = "working tree diff"
+		}
+	} else if name == "run_cyber_pipeline" {
+		m, _ := args["mode"].(string)
+		if strings.TrimSpace(m) != "" {
+			target = strings.TrimSpace(m)
+		} else {
+			target = "full_audit"
+		}
+	} else if name == "analyze_impact" {
+		if p, _ := args["path"].(string); strings.TrimSpace(p) != "" {
+			target = strings.TrimSpace(p)
+		} else {
+			target = "multi-file"
+		}
+	} else if name == "manage_worktree" {
+		act, _ := args["action"].(string)
+		wtName, _ := args["name"].(string)
+		target = strings.TrimSpace(act + " " + wtName)
+	} else if name == "generate_ci_gate" {
+		target = ".github/workflows/crypton-security-gate.yml"
+	} else if name == "triage_findings" {
+		sc, _ := args["scope"].(string)
+		if strings.TrimSpace(sc) != "" {
+			target = strings.TrimSpace(sc)
+		} else {
+			target = "all"
+		}
+	} else if name == "compare_audit_history" {
+		b, _ := args["baseline_id"].(string)
+		if strings.TrimSpace(b) != "" {
+			target = strings.TrimSpace(b)
+		} else {
+			target = "latest vs previous"
+		}
+	} else if name == "verify_finding_fix" {
+		fid, _ := args["finding_id"].(string)
+		target = strings.TrimSpace(fid)
+	} else if name == "import_security_report" {
+		p, _ := args["path"].(string)
+		target = strings.TrimSpace(p)
+	} else if name == "audit_supply_chain" {
+		target = "typosquat/scripts/lockfiles/licenses"
+	} else if name == "scan_git_history" {
+		target = "recent git commits"
+	} else if name == "omni_search" {
+		q, _ := args["query"].(string)
+		target = strings.TrimSpace(q)
 	}
 	canUndo := false
 	finish := func(text, summary string, failed, rejected bool, sources []WebSource) agentMessage {
@@ -248,6 +378,517 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		}
 		a.emit(map[string]any{"agent_event": "finding_updated", "finding": updated})
 		return finish(fmt.Sprintf("Updated finding %s status to %s.", updated.ID, updated.Status), updated.ID+" "+updated.Status, false, false, nil)
+	}
+	if name == "list_findings" {
+		statusFilter := strings.ToLower(strings.TrimSpace(fmt.Sprint(args["status"])))
+		if args["status"] == nil || statusFilter == "" || statusFilter == "all" {
+			statusFilter = ""
+		}
+		sevFilter := strings.ToLower(strings.TrimSpace(fmt.Sprint(args["severity"])))
+		if args["severity"] == nil || sevFilter == "" || sevFilter == "all" {
+			sevFilter = ""
+		}
+		start(target)
+		all := defaultFindings.list(a.root)
+		filtered := make([]securityFinding, 0, len(all))
+		for _, f := range all {
+			if statusFilter != "" && !strings.EqualFold(f.Status, statusFilter) {
+				continue
+			}
+			if sevFilter != "" && !strings.EqualFold(f.Severity, sevFilter) {
+				continue
+			}
+			filtered = append(filtered, f)
+		}
+		if len(filtered) == 0 {
+			return finish("No recorded findings match the current filter.", "0 findings", false, false, nil)
+		}
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "Recorded findings (%d):\n", len(filtered))
+		for _, f := range filtered {
+			loc := f.File
+			if f.Lines != "" {
+				loc += ":" + f.Lines
+			}
+			fmt.Fprintf(&sb, "- %s [%s | %s] %s", f.ID, strings.ToUpper(f.Severity), f.Status, f.Title)
+			if f.CWE != "" || f.OWASP != "" {
+				fmt.Fprintf(&sb, " (%s %s)", f.CWE, f.OWASP)
+			}
+			if loc != "" {
+				fmt.Fprintf(&sb, " @ %s", loc)
+			}
+			sb.WriteByte('\n')
+			if f.Evidence != "" {
+				fmt.Fprintf(&sb, "  Evidence: %s\n", f.Evidence)
+			}
+			if f.Remediation != "" {
+				fmt.Fprintf(&sb, "  Remediation: %s\n", f.Remediation)
+			}
+			if f.Note != "" {
+				fmt.Fprintf(&sb, "  Note: %s\n", f.Note)
+			}
+		}
+		return finish(strings.TrimRight(sb.String(), "\n"), fmt.Sprintf("%d finding(s)", len(filtered)), false, false, nil)
+	}
+	if name == "open_code" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		rel, _ := args["path"].(string)
+		rel = filepath.ToSlash(strings.TrimSpace(rel))
+		abs, err := safeWorkspacePath(a.root, rel)
+		if err != nil {
+			return fail(err)
+		}
+		info, err := os.Stat(abs)
+		if err != nil {
+			return fail(fmt.Errorf("file not found: %s", rel))
+		}
+		if info.IsDir() {
+			return fail(fmt.Errorf("%s is a directory, not a file", rel))
+		}
+		line := anyToInt(args["line"])
+		endLine := anyToInt(args["end_line"])
+		if line < 0 {
+			line = 0
+		}
+		if endLine < line {
+			endLine = line
+		}
+		label := rel
+		if line > 0 {
+			label = fmt.Sprintf("%s:%d", rel, line)
+		}
+		start(label)
+		a.emit(map[string]any{
+			"agent_event": "ui_open",
+			"kind":        "code",
+			"path":        rel,
+			"line":        line,
+			"endLine":     endLine,
+		})
+		return finish(fmt.Sprintf("Opened %s in Crypton's side Code editor.", label), "Opened "+label, false, false, nil)
+	}
+	if name == "open_web" {
+		rawURL, _ := args["url"].(string)
+		rawURL = strings.TrimSpace(rawURL)
+		title, _ := args["title"].(string)
+		title = strings.TrimSpace(title)
+		if !isValidHTTPURL(rawURL) {
+			return fail(fmt.Errorf("open_web requires a valid http:// or https:// URL"))
+		}
+		start(rawURL)
+		a.emit(map[string]any{
+			"agent_event": "ui_open",
+			"kind":        "web",
+			"url":         rawURL,
+			"title":       title,
+		})
+		return finish(fmt.Sprintf("Opened %s in Crypton's side Browser preview.", rawURL), "Opened preview", false, false, nil)
+	}
+	if name == "security_scan" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		scope, _ := args["scope"].(string)
+		subdir, _ := args["subdir"].(string)
+		autoRecord, _ := args["auto_record"].(bool)
+		start(target)
+		rep, err := runSecurityScan(ctx, a.root, scope, subdir, 100)
+		if err != nil {
+			return fail(err)
+		}
+		recorded := 0
+		if autoRecord {
+			recorded = importScanHitsAsFindings(a.root, rep.Hits, 25)
+		}
+		summary := fmt.Sprintf("%d hits (%d crit, %d high)", len(rep.Hits), rep.Counts["critical"], rep.Counts["high"])
+		return finish(formatSecurityScanReportText(rep, recorded), summary, false, false, nil)
+	}
+	if name == "inspect_dependencies" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		checkPkg, _ := args["check_package"].(string)
+		start(target)
+		rep, err := buildWorkspaceSBOM(ctx, a.root)
+		if err != nil {
+			return fail(err)
+		}
+		summary := fmt.Sprintf("%d deps (%d flagged)", rep.Total, rep.RiskyCount)
+		return finish(formatDependencyAuditText(ctx, rep, checkPkg), summary, false, false, nil)
+	}
+	if name == "triage_logs" {
+		relPath, _ := args["path"].(string)
+		rawText, _ := args["text"].(string)
+		maxLines := anyToInt(args["max_lines"])
+		start(target)
+		var rep dfirTriageReport
+		if strings.TrimSpace(relPath) != "" {
+			if strings.TrimSpace(a.root) == "" {
+				return fail(fmt.Errorf("no local project folder selected to read %s", relPath))
+			}
+			abs, err := safeWorkspacePath(a.root, relPath)
+			if err != nil {
+				return fail(err)
+			}
+			f, err := os.Open(abs)
+			if err != nil {
+				return fail(err)
+			}
+			rep = analyzeLogsReader(relPath, f, maxLines)
+			f.Close()
+		} else if strings.TrimSpace(rawText) != "" {
+			rep = analyzeLogsReader("pasted-logs", strings.NewReader(rawText), maxLines)
+		} else {
+			return fail(fmt.Errorf("triage_logs requires either path or text"))
+		}
+		summary := fmt.Sprintf("%d lines · %d alert(s)", rep.LinesAnalyzed, len(rep.Alerts))
+		return finish(formatDFIRTriageText(rep), summary, false, false, nil)
+	}
+	if name == "validate_detection_rule" {
+		format, _ := args["format"].(string)
+		ruleText, _ := args["rule_text"].(string)
+		sampleLogs, _ := args["sample_logs"].(string)
+		start(target)
+		res := validateAndTestDetectionRule(format, ruleText, sampleLogs)
+		sum := strings.ToUpper(res.Format) + " valid"
+		if !res.Valid {
+			sum = strings.ToUpper(res.Format) + " invalid"
+		} else if res.SampleTested {
+			sum = fmt.Sprintf("%s valid (%d matches)", strings.ToUpper(res.Format), len(res.MatchedLines))
+		}
+		return finish(formatRuleValidationText(res), sum, !res.Valid, false, nil)
+	}
+	if name == "inspect_http_posture" {
+		rawURL, _ := args["url"].(string)
+		start(target)
+		rep, err := inspectHTTPPosture(ctx, rawURL)
+		if err != nil {
+			return fail(err)
+		}
+		summary := fmt.Sprintf("Grade %s (%d/100)", rep.Grade, rep.Score)
+		return finish(formatHTTPPostureText(rep), summary, false, false, nil)
+	}
+	if name == "map_attack_surface" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		subdir, _ := args["subdir"].(string)
+		start(target)
+		rep, err := mapWorkspaceAttackSurface(ctx, a.root, subdir)
+		if err != nil {
+			return fail(err)
+		}
+		summary := fmt.Sprintf("%d routes (%d flagged)", rep.TotalRoutes, rep.FlaggedCount)
+		return finish(formatAttackSurfaceText(rep), summary, false, false, nil)
+	}
+	if name == "compliance_assess" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		start(target)
+		rep, err := runComplianceAssessment(ctx, a.root)
+		if err != nil {
+			return fail(err)
+		}
+		summary := fmt.Sprintf("Score %d%% (%d/%d pass)", rep.ScorePercent, rep.PassCount, len(rep.Controls))
+		return finish(formatComplianceText(rep), summary, false, false, nil)
+	}
+	if name == "scan_cves" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		start(target)
+		rep, err := scanWorkspaceCVEs(ctx, a.root, osvBatchEndpoint)
+		if err != nil {
+			return fail(err)
+		}
+		summary := fmt.Sprintf("%d CVE(s) in %d pkg(s)", rep.TotalMatches, rep.VulnPackages)
+		return finish(formatCVEScanText(rep), summary, false, false, nil)
+	}
+	if name == "crypto_inspect" {
+		mode, _ := args["mode"].(string)
+		input, _ := args["input"].(string)
+		start(target)
+		out, sum, err := runCryptoInspect(mode, input)
+		if err != nil {
+			return fail(err)
+		}
+		return finish(out, sum, false, false, nil)
+	}
+	if name == "read_subtree" {
+		subdir, _ := args["subdir"].(string)
+		depth := anyToInt(args["max_depth"])
+		start(target)
+		out, sum, err := readSubtreeWithSymbols(ctx, a.root, subdir, depth, 10000)
+		if err != nil {
+			return fail(err)
+		}
+		return finish(out, sum, false, false, nil)
+	}
+	if name == "remember_fact" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		cat, _ := args["category"].(string)
+		key, _ := args["key"].(string)
+		val, _ := args["value"].(string)
+		ev, _ := args["evidence"].(string)
+		start(key)
+		saved, err := upsertWorkspaceMemoryFact(a.root, memoryFact{
+			Category: cat,
+			Key:      key,
+			Value:    val,
+			Evidence: ev,
+		})
+		if err != nil {
+			return fail(err)
+		}
+		return finish(fmt.Sprintf("Saved persistent workspace memory %s [%s] %s = %s", saved.ID, saved.Category, saved.Key, saved.Value), saved.ID, false, false, nil)
+	}
+	if name == "recall_memory" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		q, _ := args["query"].(string)
+		cat, _ := args["category"].(string)
+		start(target)
+		out, sum := recallWorkspaceMemoryText(a.root, q, cat)
+		return finish(out, sum, false, false, nil)
+	}
+	if name == "check_staged_secrets" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		start(target)
+		rep, err := runStagedPreCommitGuard(ctx, a.root)
+		if err != nil {
+			return fail(err)
+		}
+		sum := "Safe to commit"
+		if !rep.SafeToCommit {
+			sum = fmt.Sprintf("Blocked: %d issue(s)", len(rep.Hits))
+		}
+		return finish(formatPreCommitGuardText(rep), sum, !rep.SafeToCommit, false, nil)
+	}
+	if name == "audit_git_diff" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		baseRef, _ := args["base_ref"].(string)
+		stagedOnly, _ := args["staged_only"].(bool)
+		start(target)
+		rep, err := runGitDiffSecurityAudit(ctx, a.root, baseRef, stagedOnly)
+		if err != nil {
+			return fail(err)
+		}
+		sum := fmt.Sprintf("%s (%d hit(s), +%dL)", rep.Verdict, len(rep.Hits), rep.AddedLines)
+		return finish(rep.PRReviewMarkdown, sum, rep.Verdict == "BLOCK", false, nil)
+	}
+	if name == "run_cyber_pipeline" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		mode, _ := args["mode"].(string)
+		autoRec, _ := args["auto_record"].(bool)
+		incCVE, _ := args["include_cves"].(bool)
+		start(target)
+		rep, err := runCyberAuditPipeline(ctx, a.root, mode, autoRec, incCVE)
+		if err != nil {
+			return fail(err)
+		}
+		sum := fmt.Sprintf("Grade %s (%d/100 · %dms)", rep.Grade, rep.RiskScore, rep.TotalMs)
+		return finish(rep.ExecutiveBrief, sum, false, false, nil)
+	}
+	if name == "analyze_impact" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		var paths []string
+		if p, _ := args["path"].(string); strings.TrimSpace(p) != "" {
+			paths = append(paths, p)
+		}
+		if rawList, ok := args["paths"].([]any); ok {
+			for _, item := range rawList {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					paths = append(paths, s)
+				}
+			}
+		}
+		depth := anyToInt(args["max_depth"])
+		start(target)
+		rep, err := analyzeWorkspaceImpact(ctx, a.root, paths, depth)
+		if err != nil {
+			return fail(err)
+		}
+		sum := fmt.Sprintf("%s (%d impacted, %d tests)", rep.BlastRadiusScore, len(rep.Impacted), len(rep.RecommendedTests))
+		return finish(formatImpactAnalysisText(rep)+"\n\n```mermaid\n"+rep.MermaidGraph+"\n```", sum, false, false, nil)
+	}
+	if name == "manage_worktree" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		act := strings.ToLower(strings.TrimSpace(fmt.Sprint(args["action"])))
+		wtName, _ := args["name"].(string)
+		baseRef, _ := args["base_ref"].(string)
+		force, _ := args["force"].(bool)
+		if (act == "create" || act == "remove") && (!a.allowed["write_file"] || (a.policy.Enabled && a.policy.ReadOnly)) {
+			return fail(fmt.Errorf("worktree %s is disabled in read-only mode", act))
+		}
+		start(target)
+		switch act {
+		case "list":
+			entries, err := listGitWorktrees(ctx, a.root)
+			if err != nil {
+				return fail(err)
+			}
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "Git Worktrees (%d):\n", len(entries))
+			for _, e := range entries {
+				tag := "user"
+				if e.IsPrimary {
+					tag = "primary"
+				} else if e.IsCrypton {
+					tag = "crypton:" + e.Name
+				}
+				fmt.Fprintf(&sb, "- [%s] branch=%s head=%s path=%s\n", tag, e.Branch, e.Head, e.Path)
+			}
+			return finish(strings.TrimSpace(sb.String()), fmt.Sprintf("%d worktree(s)", len(entries)), false, false, nil)
+		case "create":
+			entry, err := createIsolatedWorktree(ctx, a.root, wtName, baseRef)
+			if err != nil {
+				return fail(err)
+			}
+			return finish(fmt.Sprintf("Created isolated Git worktree %q on branch %s at %s (HEAD %s)", entry.Name, entry.Branch, entry.Path, entry.Head), "Created "+entry.Name, false, false, nil)
+		case "diff":
+			st, patch, err := diffIsolatedWorktree(ctx, a.root, wtName)
+			if err != nil {
+				return fail(err)
+			}
+			if patch == "" {
+				patch = "(clean worktree, no diff against HEAD)"
+			}
+			return finish("Status:\n"+st+"\n\nDiff:\n"+patch, "Diff "+wtName, false, false, nil)
+		case "remove":
+			if err := removeIsolatedWorktree(ctx, a.root, wtName, force); err != nil {
+				return fail(err)
+			}
+			return finish(fmt.Sprintf("Removed isolated Git worktree %q cleanly.", wtName), "Removed "+wtName, false, false, nil)
+		default:
+			return fail(fmt.Errorf("unknown worktree action %q", act))
+		}
+	}
+	if name == "generate_ci_gate" {
+		start(target)
+		yamlText, stacks := generateHardenedCISecurityGate(a.root)
+		out := fmt.Sprintf("Generated least-privilege GitHub Actions security gate for stack [%s] (.github/workflows/crypton-security-gate.yml):\n\n```yaml\n%s```", strings.Join(stacks, ", "), yamlText)
+		return finish(out, "CI gate ("+strings.Join(stacks, "/")+")", false, false, nil)
+	}
+	if name == "triage_findings" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		sc, _ := args["scope"].(string)
+		start(target)
+		scanRep, err := runSecurityScan(ctx, a.root, sc, "", 100)
+		if err != nil {
+			return fail(err)
+		}
+		tRep := triageSecurityHits(a.root, scanRep.Hits)
+		sum := fmt.Sprintf("%d high / %d med / %d sup", tRep.HighConfidence, tRep.MediumConfidence, tRep.SuppressedCount)
+		return finish(formatTriageReportText(tRep), sum, false, false, nil)
+	}
+	if name == "compare_audit_history" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		baseID, _ := args["baseline_id"].(string)
+		start(target)
+		hist := loadAuditHistory(a.root)
+		delta := computeAuditHistoryDelta(hist, baseID)
+		sum := fmt.Sprintf("%s (%+d pts, +%d/-%d)", strings.ToUpper(delta.Trend), delta.ScoreDelta, len(delta.NewFindings), len(delta.FixedFindings))
+		return finish(formatAuditHistoryText(hist, delta), sum, false, false, nil)
+	}
+	if name == "verify_finding_fix" {
+		fid, _ := args["finding_id"].(string)
+		runTests, _ := args["run_tests"].(bool)
+		if runTests && !a.allowed["run_command"] {
+			runTests = false
+		}
+		start(target)
+		res, err := verifyFindingFix(ctx, a.root, fid, runTests)
+		if err != nil {
+			return fail(err)
+		}
+		sum := "Still open"
+		if res.Verified {
+			sum = "Verified clear"
+		}
+		return finish(formatFindingVerificationText(res), sum, !res.Verified, false, nil)
+	}
+	if name == "import_security_report" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		rel, _ := args["path"].(string)
+		fmtArg, _ := args["format"].(string)
+		abs, err := safeWorkspacePath(a.root, rel)
+		if err != nil {
+			return fail(err)
+		}
+		info, serr := os.Stat(abs)
+		if serr != nil {
+			return fail(serr)
+		}
+		if info.Size() > maxIngestReportBytes {
+			return fail(fmt.Errorf("report file exceeds 4 MiB safety limit"))
+		}
+		raw, rerr := os.ReadFile(abs)
+		if rerr != nil {
+			return fail(rerr)
+		}
+		start(target)
+		rep, ierr := ingestExternalSecurityReport(a.root, fmtArg, raw)
+		if ierr != nil {
+			return fail(ierr)
+		}
+		out := fmt.Sprintf("Imported %d new finding(s) from %s (%s format; %d total parsed, %d duplicates skipped, %dms).",
+			rep.Imported, rel, rep.Format, rep.TotalFound, rep.SkippedDup, rep.DurationMs)
+		return finish(out, fmt.Sprintf("%d imported (%s)", rep.Imported, rep.Format), false, false, nil)
+	}
+	if name == "audit_supply_chain" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		start(target)
+		rep, err := auditWorkspaceSupplyChain(ctx, a.root)
+		if err != nil {
+			return fail(err)
+		}
+		sum := fmt.Sprintf("%d pkg(s), %d alert(s)", rep.TotalPackages, rep.AlertCount)
+		return finish(formatSupplyChainAuditText(rep), sum, false, false, nil)
+	}
+	if name == "scan_git_history" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		commits := anyToInt(args["commits"])
+		start(target)
+		rep, err := scanGitHistorySecrets(ctx, a.root, commits)
+		if err != nil {
+			return fail(err)
+		}
+		sum := fmt.Sprintf("%d hit(s) in %d commits", rep.TotalHits, rep.CommitsScanned)
+		return finish(formatGitHistorySecretsText(rep), sum, rep.TotalHits > 0, false, nil)
+	}
+	if name == "omni_search" {
+		q, _ := args["query"].(string)
+		limit := anyToInt(args["limit"])
+		start(target)
+		rep := omniSearchWithCache(ctx, a.indexCache, a.root, q, limit)
+		sum := fmt.Sprintf("%d hit(s) (%dms)", rep.TotalHits, rep.DurationMs)
+		return finish(formatOmniSearchText(rep), sum, false, false, nil)
 	}
 	if name == "spawn_subagent" {
 		role, _ := args["role"].(string)
@@ -402,7 +1043,9 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 			return finish("Error: "+err.Error(), "Patch not applied", true, false, nil)
 		}
 		var syntaxErrors []string
+		editedPaths := make([]string, 0, len(bundle.proposals))
 		for _, p := range bundle.proposals {
+			editedPaths = append(editedPaths, p.path)
 			if a.fileTracker != nil {
 				a.fileTracker.recordAbs(p.absolute)
 			}
@@ -417,6 +1060,10 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 			}
 		}
 		msg := fmt.Sprintf("Applied patch_files to %d file(s): %s.", len(bundle.proposals), bundle.pathsSummary())
+		if secNote, secHits := scanEditedFilesSecurityHook(a.root, editedPaths); secNote != "" {
+			msg += secNote
+			a.emit(map[string]any{"agent_event": "security_hook_alert", "hits": secHits})
+		}
 		if len(syntaxErrors) > 0 {
 			msg += "\n[Post-edit check FAILED: " + strings.Join(syntaxErrors, "; ") + ". Fix these syntax errors immediately.]"
 			return finish(msg, "Patched (syntax error)", true, false, nil)
@@ -438,6 +1085,10 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 			canUndo = true
 		}
 		msg := fmt.Sprintf("Applied %s to %s (%d bytes).", name, target, len(proposal.after))
+		if secNote, secHits := scanEditedFilesSecurityHook(a.root, []string{target}); secNote != "" {
+			msg += secNote
+			a.emit(map[string]any{"agent_event": "security_hook_alert", "hits": secHits})
+		}
 		if syntaxErr := quickVerifyEditedContent(target, []byte(proposal.after)); syntaxErr != "" {
 			msg += fmt.Sprintf("\n[Post-edit check FAILED: %s. Fix this syntax error immediately.]", syntaxErr)
 			return finish(msg, "Applied (syntax error)", true, false, nil)

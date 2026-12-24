@@ -215,6 +215,17 @@ func pruneAndCompactAgentConvoWithPlan(convo []agentMessage, numCtx int, activeP
 	}
 
 	// Pass 2: Head+tail trim older tool results if over softBudget, preserving symbol outlines for reads.
+	savedOutlines := make(map[string]string)
+	for i := 1; i < len(out); i++ {
+		if out[i].Role != "tool" || out[i].ToolCallID == "" {
+			continue
+		}
+		if info, ok := meta[out[i].ToolCallID]; ok && info.name == "read_file" && info.target != "" {
+			if outline := extractOutlineStub(out[i].Content, 10); outline != "" {
+				savedOutlines[out[i].ToolCallID] = outline
+			}
+		}
+	}
 	totalChars := convoCharLen(out)
 	if totalChars > softBudget {
 		for i := 1; i < recentStart && totalChars > softBudget; i++ {
@@ -224,7 +235,11 @@ func pruneAndCompactAgentConvoWithPlan(convo []agentMessage, numCtx int, activeP
 			origLen := len(out[i].Content)
 			trimmed := headTailTrim(out[i].Content, 340, 260)
 			if info, ok := meta[out[i].ToolCallID]; ok && (info.name == "read_file" || info.name == "read_files") {
-				if outline := extractOutlineStub(out[i].Content, 12); outline != "" {
+				outline := savedOutlines[out[i].ToolCallID]
+				if outline == "" {
+					outline = extractOutlineStub(out[i].Content, 12)
+				}
+				if outline != "" {
 					trimmed = fmt.Sprintf("[pruned %s (%d chars) -- %s]\n%s", info.target, origLen, outline, headTailTrim(out[i].Content, 200, 140))
 				}
 			}
@@ -256,10 +271,23 @@ func pruneAndCompactAgentConvoWithPlan(convo []agentMessage, numCtx int, activeP
 			}
 			modifiedFiles := make(map[string]bool)
 			inspectedFiles := make(map[string]bool)
+			workingOutlines := make(map[string]string)
 			toolCounts := make(map[string]int)
 			var userNotes []string
 			lastError := ""
-			for _, m := range middle {
+			// Freebuff compaction-working-set invariant: any read before a subagent delegation
+			// or before a file mutation may be stale, so track last delegating index.
+			lastDelegateIdx := -1
+			for idx, m := range middle {
+				if m.Role == "assistant" {
+					for _, tc := range m.ToolCalls {
+						if tc.Function.Name == "spawn_subagent" {
+							lastDelegateIdx = idx
+						}
+					}
+				}
+			}
+			for idx, m := range middle {
 				switch m.Role {
 				case "user":
 					note := strings.TrimSpace(m.Content)
@@ -276,6 +304,16 @@ func pruneAndCompactAgentConvoWithPlan(convo []agentMessage, numCtx int, activeP
 							errLine = errLine[:240] + "..."
 						}
 						lastError = errLine
+					} else if idx > lastDelegateIdx && m.ToolCallID != "" {
+						if info, ok := meta[m.ToolCallID]; ok && info.name == "read_file" && info.target != "" {
+							outline := savedOutlines[m.ToolCallID]
+							if outline == "" {
+								outline = extractOutlineStub(m.Content, 8)
+							}
+							if outline != "" {
+								workingOutlines[info.target] = outline
+							}
+						}
 					}
 				case "assistant":
 					for _, tc := range m.ToolCalls {
@@ -286,6 +324,7 @@ func pruneAndCompactAgentConvoWithPlan(convo []agentMessage, numCtx int, activeP
 									if cm, ok := item.(map[string]any); ok {
 										if p, ok := cm["path"].(string); ok && strings.TrimSpace(p) != "" {
 											modifiedFiles[strings.TrimSpace(p)] = true
+											delete(workingOutlines, strings.TrimSpace(p))
 										}
 									}
 								}
@@ -296,6 +335,7 @@ func pruneAndCompactAgentConvoWithPlan(convo []agentMessage, numCtx int, activeP
 							switch tc.Function.Name {
 							case "edit_file", "write_file", "multi_edit":
 								modifiedFiles[clean] = true
+								delete(workingOutlines, clean)
 							default:
 								inspectedFiles[clean] = true
 							}
@@ -345,6 +385,25 @@ func pruneAndCompactAgentConvoWithPlan(convo []agentMessage, numCtx int, activeP
 				}
 				if len(files) > 0 {
 					summaryLines = append(summaryLines, "Files inspected: "+strings.Join(files, ", "))
+				}
+			}
+			if len(workingOutlines) > 0 {
+				keys := make([]string, 0, len(workingOutlines))
+				for k := range workingOutlines {
+					if !modifiedFiles[k] {
+						keys = append(keys, k)
+					}
+				}
+				sort.Strings(keys)
+				if len(keys) > 6 {
+					keys = keys[:6]
+				}
+				var stubLines []string
+				for _, k := range keys {
+					stubLines = append(stubLines, fmt.Sprintf("  %s -> %s", k, workingOutlines[k]))
+				}
+				if len(stubLines) > 0 {
+					summaryLines = append(summaryLines, "Working-set outlines (use read_file with start_line/end_line):\n"+strings.Join(stubLines, "\n"))
 				}
 			}
 			if lastError != "" {
