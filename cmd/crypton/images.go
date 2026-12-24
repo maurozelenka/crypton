@@ -70,9 +70,8 @@ func (s *Server) handleGenerateImage(w http.ResponseWriter, r *http.Request) {
 	}
 	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
 	if baseURL == "" {
-		sendJSON(w, http.StatusBadRequest, map[string]string{
-			"error": "Connect an OpenAI-compatible Cloud API (OpenAI, xAI, OpenRouter, or a local /v1 image server) in Connect Provider to generate images.",
-		})
+		// Fall back to 100% local ComfyUI (Wan 2.2 single-frame image) when no Cloud API is configured.
+		s.handleGenerateLocalImage(w, r, prompt)
 		return
 	}
 	model := strings.TrimSpace(req.Model)

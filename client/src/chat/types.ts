@@ -56,6 +56,18 @@ export type Message = {
     loading?: boolean;
     error?: string;
   };
+  generatedVideo?: {
+    prompt: string;
+    url?: string;
+    filename?: string;
+    promptId?: string;
+    status?: "queued" | "running" | "done" | "error";
+    progress?: number;
+    step?: number;
+    maxSteps?: number;
+    stage?: string;
+    error?: string;
+  };
   attachments?: { name: string; kind: "image" | "text"; previewUrl?: string }[];
   sources?: WebSource[];
   agentSteps?: AgentStep[];
