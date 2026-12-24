@@ -208,13 +208,16 @@ func normalizeToolCallArgs(toolName string, args map[string]any) map[string]any 
 	}
 
 	switch toolName {
-	case "read_file", "write_file", "edit_file", "multi_edit", "file_outline":
+	case "read_file", "write_file", "edit_file", "multi_edit", "file_outline", "git_diff", "git_log":
 		alias("path", "file_path", "filepath", "file", "filename", "target")
 		if p, ok := out["path"].(string); ok {
 			p = strings.TrimSpace(strings.Trim(p, `"'`))
 			p = strings.TrimPrefix(p, "./")
 			p = strings.TrimPrefix(p, `.\`)
 			out["path"] = p
+		}
+		if toolName == "git_log" {
+			alias("limit", "max_count", "count", "n")
 		}
 	case "run_command":
 		alias("command", "cmd", "shell_command", "script")

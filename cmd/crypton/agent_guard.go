@@ -130,6 +130,16 @@ func (l *turnLedger) setPlan(steps []planStep) {
 	l.plan = append([]planStep(nil), steps...)
 }
 
+func (l *turnLedger) planDigest() string {
+	if l == nil {
+		return ""
+	}
+	l.mu.Lock()
+	steps := append([]planStep(nil), l.plan...)
+	l.mu.Unlock()
+	return formatPlanDigest(steps)
+}
+
 func (l *turnLedger) recordModifiedPath(p string) {
 	if l == nil {
 		return
@@ -187,7 +197,7 @@ func (l *turnLedger) summaryEvent() map[string]any {
 	}
 	files := make([]string, len(l.filesModified))
 	copy(files, l.filesModified)
-	return map[string]any{
+	ev := map[string]any{
 		"agent_event":    "turn_summary",
 		"filesModified":  files,
 		"toolsRun":       l.toolsRun,
@@ -196,4 +206,10 @@ func (l *turnLedger) summaryEvent() map[string]any {
 		"compactedChars": l.compactedChars,
 		"durationMs":     time.Since(l.startedAt).Milliseconds(),
 	}
+	if len(l.plan) > 0 {
+		planCopy := make([]planStep, len(l.plan))
+		copy(planCopy, l.plan)
+		ev["plan"] = planCopy
+	}
+	return ev
 }

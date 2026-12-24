@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -99,9 +100,15 @@ func sanitizeStepToolCalls(calls []ollamaToolReq, maxPerStep int) []ollamaToolRe
 	return out
 }
 
-// buildToolCallMeta maps each tool_call_id to (toolName, targetPath).
-func buildToolCallMeta(convo []agentMessage) map[string][2]string {
-	meta := make(map[string][2]string)
+type toolCallMeta struct {
+	name   string
+	target string
+	paths  []string
+}
+
+// buildToolCallMeta maps each tool_call_id to its tool name, primary target, and touched file paths.
+func buildToolCallMeta(convo []agentMessage) map[string]toolCallMeta {
+	meta := make(map[string]toolCallMeta)
 	for _, m := range convo {
 		if m.Role != "assistant" {
 			continue
@@ -110,15 +117,29 @@ func buildToolCallMeta(convo []agentMessage) map[string][2]string {
 			if tc.ID == "" {
 				continue
 			}
-			target := ""
+			entry := toolCallMeta{name: tc.Function.Name}
 			if p, ok := tc.Function.Arguments["path"].(string); ok {
-				target = strings.TrimSpace(p)
+				entry.target = strings.TrimSpace(p)
+				if entry.target != "" {
+					entry.paths = append(entry.paths, entry.target)
+				}
 			} else if cmd, ok := tc.Function.Arguments["command"].(string); ok {
-				target = strings.TrimSpace(cmd)
+				entry.target = strings.TrimSpace(cmd)
 			} else if q, ok := tc.Function.Arguments["query"].(string); ok {
-				target = strings.TrimSpace(q)
+				entry.target = strings.TrimSpace(q)
 			}
-			meta[tc.ID] = [2]string{tc.Function.Name, target}
+			if tc.Function.Name == "patch_files" {
+				if rawChanges, ok := tc.Function.Arguments["changes"].([]any); ok {
+					for _, item := range rawChanges {
+						if cm, ok := item.(map[string]any); ok {
+							if p, ok := cm["path"].(string); ok && strings.TrimSpace(p) != "" {
+								entry.paths = append(entry.paths, strings.TrimSpace(p))
+							}
+						}
+					}
+				}
+			}
+			meta[tc.ID] = entry
 		}
 	}
 	return meta
@@ -127,8 +148,12 @@ func buildToolCallMeta(convo []agentMessage) map[string][2]string {
 // pruneAndCompactAgentConvo applies Freebuff-inspired multi-pass context management:
 //   - Pass 1: Deduplicate stale read_file / list_dir outputs superseded by later reads or edits to the same path.
 //   - Pass 2: Head+tail trim old tool outputs when over soft budget (65% of numCtx), preserving trailing errors.
-//   - Pass 3: Fold oldest middle turns into a structured digest if still over hard budget (78% of numCtx).
+//   - Pass 3: Fold oldest middle turns into a deterministic structured digest if still over hard budget (78% of numCtx).
 func pruneAndCompactAgentConvo(convo []agentMessage, numCtx int) ([]agentMessage, compactStats) {
+	return pruneAndCompactAgentConvoWithPlan(convo, numCtx, "")
+}
+
+func pruneAndCompactAgentConvoWithPlan(convo []agentMessage, numCtx int, activePlan string) ([]agentMessage, compactStats) {
 	var stats compactStats
 	if len(convo) <= 2 {
 		return convo, stats
@@ -162,12 +187,14 @@ func pruneAndCompactAgentConvo(convo []agentMessage, numCtx int) ([]agentMessage
 			continue
 		}
 		info, ok := meta[m.ToolCallID]
-		if !ok || info[1] == "" {
+		if !ok || len(info.paths) == 0 {
 			continue
 		}
-		switch info[0] {
-		case "read_file", "list_dir", "edit_file", "write_file", "multi_edit":
-			latestTouch[info[1]] = i
+		switch info.name {
+		case "read_file", "list_dir", "edit_file", "write_file", "multi_edit", "patch_files":
+			for _, p := range info.paths {
+				latestTouch[p] = i
+			}
 		}
 	}
 	for i := 1; i < recentStart; i++ {
@@ -175,12 +202,12 @@ func pruneAndCompactAgentConvo(convo []agentMessage, numCtx int) ([]agentMessage
 			continue
 		}
 		info, ok := meta[out[i].ToolCallID]
-		if !ok || info[1] == "" {
+		if !ok || info.target == "" {
 			continue
 		}
-		if (info[0] == "read_file" || info[0] == "list_dir") && latestTouch[info[1]] > i {
+		if (info.name == "read_file" || info.name == "list_dir") && latestTouch[info.target] > i {
 			origLen := len(out[i].Content)
-			stub := fmt.Sprintf("[pruned %d chars: %s on %s was superseded by a later step]", origLen, info[0], info[1])
+			stub := fmt.Sprintf("[pruned %d chars: %s on %s was superseded by a later step]", origLen, info.name, info.target)
 			out[i].Content = stub
 			stats.DeduplicatedReads++
 			stats.SavedChars += origLen - len(stub)
@@ -196,9 +223,9 @@ func pruneAndCompactAgentConvo(convo []agentMessage, numCtx int) ([]agentMessage
 			}
 			origLen := len(out[i].Content)
 			trimmed := headTailTrim(out[i].Content, 340, 260)
-			if info, ok := meta[out[i].ToolCallID]; ok && (info[0] == "read_file" || info[0] == "read_files") {
+			if info, ok := meta[out[i].ToolCallID]; ok && (info.name == "read_file" || info.name == "read_files") {
 				if outline := extractOutlineStub(out[i].Content, 12); outline != "" {
-					trimmed = fmt.Sprintf("[pruned %s (%d chars) — %s]\n%s", info[1], origLen, outline, headTailTrim(out[i].Content, 200, 140))
+					trimmed = fmt.Sprintf("[pruned %s (%d chars) -- %s]\n%s", info.target, origLen, outline, headTailTrim(out[i].Content, 200, 140))
 				}
 			}
 			if len(trimmed) < origLen {
@@ -210,7 +237,7 @@ func pruneAndCompactAgentConvo(convo []agentMessage, numCtx int) ([]agentMessage
 		}
 	}
 
-	// Pass 3: If still over hardBudget, fold oldest middle turns into a concise digest.
+	// Pass 3: If still over hardBudget, fold oldest middle turns into a deterministic concise digest.
 	if totalChars > hardBudget && len(out) > 8 {
 		keepHead := 2 // system + initial user goal
 		if out[0].Role != "system" {
@@ -224,6 +251,9 @@ func pruneAndCompactAgentConvo(convo []agentMessage, numCtx int) ([]agentMessage
 		if keepTailStart-keepHead >= 2 {
 			middle := out[keepHead:keepTailStart]
 			var summaryLines []string
+			if strings.TrimSpace(activePlan) != "" {
+				summaryLines = append(summaryLines, strings.TrimSpace(activePlan))
+			}
 			modifiedFiles := make(map[string]bool)
 			inspectedFiles := make(map[string]bool)
 			toolCounts := make(map[string]int)
@@ -250,6 +280,17 @@ func pruneAndCompactAgentConvo(convo []agentMessage, numCtx int) ([]agentMessage
 				case "assistant":
 					for _, tc := range m.ToolCalls {
 						toolCounts[tc.Function.Name]++
+						if tc.Function.Name == "patch_files" {
+							if rawChanges, ok := tc.Function.Arguments["changes"].([]any); ok {
+								for _, item := range rawChanges {
+									if cm, ok := item.(map[string]any); ok {
+										if p, ok := cm["path"].(string); ok && strings.TrimSpace(p) != "" {
+											modifiedFiles[strings.TrimSpace(p)] = true
+										}
+									}
+								}
+							}
+						}
 						if p, ok := tc.Function.Arguments["path"].(string); ok && strings.TrimSpace(p) != "" {
 							clean := strings.TrimSpace(p)
 							switch tc.Function.Name {
@@ -269,9 +310,14 @@ func pruneAndCompactAgentConvo(convo []agentMessage, numCtx int) ([]agentMessage
 				summaryLines = append(summaryLines, "Earlier user instructions: "+strings.Join(userNotes, " | "))
 			}
 			if len(toolCounts) > 0 {
-				parts := make([]string, 0, len(toolCounts))
-				for name, count := range toolCounts {
-					parts = append(parts, fmt.Sprintf("%s x%d", name, count))
+				names := make([]string, 0, len(toolCounts))
+				for name := range toolCounts {
+					names = append(names, name)
+				}
+				sort.Strings(names)
+				parts := make([]string, 0, len(names))
+				for _, name := range names {
+					parts = append(parts, fmt.Sprintf("%s x%d", name, toolCounts[name]))
 				}
 				summaryLines = append(summaryLines, "Tools run: "+strings.Join(parts, ", "))
 			}
@@ -280,6 +326,7 @@ func pruneAndCompactAgentConvo(convo []agentMessage, numCtx int) ([]agentMessage
 				for f := range modifiedFiles {
 					files = append(files, f)
 				}
+				sort.Strings(files)
 				if len(files) > 12 {
 					files = append(files[:12], fmt.Sprintf("... (+%d more)", len(files)-12))
 				}
@@ -292,6 +339,7 @@ func pruneAndCompactAgentConvo(convo []agentMessage, numCtx int) ([]agentMessage
 						files = append(files, f)
 					}
 				}
+				sort.Strings(files)
 				if len(files) > 10 {
 					files = append(files[:10], fmt.Sprintf("... (+%d more)", len(files)-10))
 				}

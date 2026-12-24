@@ -451,6 +451,28 @@ var workspaceAgentTools = []map[string]any{
 	{
 		"type": "function",
 		"function": map[string]any{
+			"name":        "git_log",
+			"description": "Inspect recent Git commit history for the project or a single relative file path (read-only).",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path": map[string]any{
+						"type":        "string",
+						"description": "Optional relative file path to filter commit history",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     40,
+						"description": "Maximum number of commits to show (default 15)",
+					},
+				},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
 			"name":        "run_command",
 			"description": "Run a shell/terminal command inside the user's selected local project folder. Requires explicit user approval before execution.",
 			"parameters": map[string]any{
@@ -681,6 +703,11 @@ func executeAgentTool(ctx context.Context, workspacePath, name string, args map[
 		}
 		rel, _ := args["path"].(string)
 		rel = strings.TrimSpace(rel)
+		if rel != "" {
+			if _, err := safeWorkspacePath(workspacePath, rel); err != nil {
+				return "Error: " + err.Error(), "Invalid path", nil
+			}
+		}
 		c, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		diffArgs := []string{"diff", "--no-ext-diff", "--no-textconv"}
@@ -698,6 +725,40 @@ func executeAgentTool(ctx context.Context, workspacePath, name string, args map[
 			out = out[:12000] + "\n... [truncated]"
 		}
 		return out, "Git diff", nil
+
+	case "git_log":
+		if strings.TrimSpace(workspacePath) == "" {
+			return "No local project folder is currently selected.", "No folder", nil
+		}
+		rel, _ := args["path"].(string)
+		rel = strings.TrimSpace(rel)
+		if rel != "" {
+			if _, err := safeWorkspacePath(workspacePath, rel); err != nil {
+				return "Error: " + err.Error(), "Invalid path", nil
+			}
+		}
+		limit := anyToInt(args["limit"])
+		if limit <= 0 {
+			limit = 15
+		}
+		if limit > 40 {
+			limit = 40
+		}
+		c, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		logArgs := []string{"log", "-n", strconv.Itoa(limit), "--date=short", "--pretty=format:%h %ad %an: %s"}
+		if rel != "" {
+			logArgs = append(logArgs, "--", rel)
+		}
+		out, err := gitOutput(c, workspacePath, logArgs...)
+		if err != nil {
+			return "Error: " + err.Error(), "Git error", nil
+		}
+		trimmed := strings.TrimSpace(out)
+		if trimmed == "" {
+			return "(no commits found)", "0 commits", nil
+		}
+		return trimmed, fmt.Sprintf("%d commit(s)", strings.Count(trimmed, "\n")+1), nil
 
 	case "web_search":
 		q, _ := args["query"].(string)
@@ -919,7 +980,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			for _, tool := range activeTools {
 				name := tool["function"].(map[string]any)["name"].(string)
 				switch name {
-				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "read_tool_output":
+				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "read_tool_output", "git_status", "git_diff", "git_log":
 					filtered = append(filtered, tool)
 					allowed[name] = true
 				}
@@ -1112,7 +1173,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		}
 		if step > 1 && autoCompact {
 			var cStats compactStats
-			convo, cStats = pruneAndCompactAgentConvo(convo, effectiveCtx)
+			convo, cStats = pruneAndCompactAgentConvoWithPlan(convo, effectiveCtx, ledger.planDigest())
 			if cStats.SavedChars > 0 {
 				ledger.recordCompaction(cStats.SavedChars)
 			}
@@ -1522,7 +1583,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			// thinking without emitting content or tool calls, nudge once or twice instead of aborting.
 			if strings.TrimSpace(stepContent) == "" && strings.TrimSpace(stepThinking) != "" && streamRecoveries < 2 && step < maxSteps && r.Context().Err() == nil {
 				streamRecoveries++
-				convo, _ = pruneAndCompactAgentConvo(convo, effectiveCtx)
+				convo, _ = pruneAndCompactAgentConvoWithPlan(convo, effectiveCtx, ledger.planDigest())
 				convo = append(convo, agentMessage{
 					Role:    "user",
 					Content: "[System recovery: your previous step ended after reasoning with no answer or tool call. Output your concise answer or next real tool call directly now.]",

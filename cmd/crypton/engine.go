@@ -23,15 +23,34 @@ import (
 const nativeLlamaPort = 11435
 
 type NativeEngine struct {
-	mu         sync.Mutex
-	cmd        *exec.Cmd
-	done       chan struct{}
-	plan       inferencePlan
-	loadedPath string
-	loadedCtx  int
-	idle       *time.Timer
-	users      int
-	available  chan struct{}
+	mu          sync.Mutex
+	cmd         *exec.Cmd
+	done        chan struct{}
+	plan        inferencePlan
+	loadedPath  string
+	loadedCtx   int
+	idle        *time.Timer
+	users       int
+	available   chan struct{}
+	pullMu      sync.Mutex
+	activePulls map[string]struct{}
+}
+
+func (e *NativeEngine) acquirePullLock(key string) (func(), bool) {
+	e.pullMu.Lock()
+	defer e.pullMu.Unlock()
+	if e.activePulls == nil {
+		e.activePulls = make(map[string]struct{})
+	}
+	if _, busy := e.activePulls[key]; busy {
+		return nil, false
+	}
+	e.activePulls[key] = struct{}{}
+	return func() {
+		e.pullMu.Lock()
+		delete(e.activePulls, key)
+		e.pullMu.Unlock()
+	}, true
 }
 
 type nativeModelMeta struct {
@@ -586,6 +605,13 @@ func downloadFileWithProgress(ctx context.Context, rawURL, dstPath string, fallb
 
 // PullModel downloads llama-server (if needed) and the requested GGUF model from Hugging Face.
 func (e *NativeEngine) PullModel(ctx context.Context, modelName string, emit func(status string, completed, total int64)) error {
+	dstFile := safeModelFilename(modelName)
+	releasePull, ok := e.acquirePullLock(dstFile)
+	if !ok {
+		return fmt.Errorf("download already in progress for %s", modelName)
+	}
+	defer releasePull()
+
 	if err := e.EnsureEngine(ctx, emit); err != nil {
 		return err
 	}
@@ -600,7 +626,6 @@ func (e *NativeEngine) PullModel(ctx context.Context, modelName string, emit fun
 	if err != nil {
 		return err
 	}
-	dstFile := safeModelFilename(modelName)
 	dstPath := filepath.Join(modelsDir, dstFile)
 	partPath := dstPath + ".part"
 
