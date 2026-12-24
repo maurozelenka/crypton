@@ -69,6 +69,7 @@ func exploreCodebase(ctx context.Context, root, query string, maxFiles int) (str
 		relPath string
 		size    int64
 	}
+	gi := loadWorkspaceGitignore(root)
 	var candidates []candidate
 	const maxWalkFiles = 4000
 
@@ -77,10 +78,15 @@ func exploreCodebase(ctx context.Context, root, query string, maxFiles int) (str
 			return nil
 		}
 		name := d.Name()
+		rel, rerr := filepath.Rel(root, p)
+		relSlash := filepath.ToSlash(rel)
 		if d.IsDir() {
-			if p != root && (explorerIgnoredDirs[name] || strings.HasPrefix(name, ".")) {
+			if p != root && (explorerIgnoredDirs[name] || strings.HasPrefix(name, ".") || (rerr == nil && gi.Match(relSlash, true))) {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if rerr != nil || gi.Match(relSlash, false) {
 			return nil
 		}
 		if len(candidates) >= maxWalkFiles {
@@ -94,13 +100,9 @@ func exploreCodebase(ctx context.Context, root, query string, maxFiles int) (str
 		if ierr != nil || info.Size() == 0 || info.Size() > 512*1024 {
 			return nil
 		}
-		rel, rerr := filepath.Rel(root, p)
-		if rerr != nil {
-			return nil
-		}
 		candidates = append(candidates, candidate{
 			absPath: p,
-			relPath: filepath.ToSlash(rel),
+			relPath: relSlash,
 			size:    info.Size(),
 		})
 		return nil

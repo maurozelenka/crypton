@@ -115,16 +115,22 @@ func findSymbolReferences(ctx context.Context, root, symbol string, maxHits int)
 		abs string
 		rel string
 	}
+	gi := loadWorkspaceGitignore(root)
 	var jobsList []fileJob
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || ctx.Err() != nil {
 			return nil
 		}
 		name := d.Name()
+		rel, rerr := filepath.Rel(root, p)
+		relSlash := filepath.ToSlash(rel)
 		if d.IsDir() {
-			if p != root && (explorerIgnoredDirs[name] || strings.HasPrefix(name, ".")) {
+			if p != root && (explorerIgnoredDirs[name] || strings.HasPrefix(name, ".") || (rerr == nil && gi.Match(relSlash, true))) {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if rerr != nil || gi.Match(relSlash, false) {
 			return nil
 		}
 		if len(jobsList) >= 4000 {
@@ -137,9 +143,7 @@ func findSymbolReferences(ctx context.Context, root, symbol string, maxHits int)
 		if ierr != nil || info.Size() == 0 || info.Size() > 512*1024 {
 			return nil
 		}
-		if rel, rerr := filepath.Rel(root, p); rerr == nil {
-			jobsList = append(jobsList, fileJob{abs: p, rel: filepath.ToSlash(rel)})
-		}
+		jobsList = append(jobsList, fileJob{abs: p, rel: relSlash})
 		return nil
 	})
 

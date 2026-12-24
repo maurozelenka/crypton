@@ -80,6 +80,7 @@ func workspaceListFiles(root, subdir string) (string, string) {
 		return "Error: " + err.Error(), "Invalid path"
 	}
 	absRoot, _ := filepath.Abs(root)
+	gi := loadWorkspaceGitignore(absRoot)
 	var entries []string
 	const maxEntries = 120
 
@@ -87,18 +88,22 @@ func workspaceListFiles(root, subdir string) (string, string) {
 		if walkErr != nil || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
+		rel, relErr := filepath.Rel(absRoot, path)
+		relSlash := filepath.ToSlash(rel)
 		if d.IsDir() {
-			if skipDirs[d.Name()] && path != base {
+			if path != base && (skipDirs[d.Name()] || (relErr == nil && gi.Match(relSlash, true))) {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if relErr == nil && gi.Match(relSlash, false) {
 			return nil
 		}
 		if len(entries) >= maxEntries {
 			return filepath.SkipAll
 		}
-		rel, err := filepath.Rel(absRoot, path)
-		if err == nil {
-			entries = append(entries, filepath.ToSlash(rel))
+		if relErr == nil {
+			entries = append(entries, relSlash)
 		}
 		return nil
 	})
@@ -174,6 +179,7 @@ func workspaceSearchFilesFiltered(root, query, include string, isRegex bool) (st
 	inc := strings.TrimSpace(strings.ReplaceAll(include, "\\", "/"))
 	incLower := strings.ToLower(inc)
 
+	gi := loadWorkspaceGitignore(absRoot)
 	var matches []string
 	const maxMatches = 40
 
@@ -181,17 +187,20 @@ func workspaceSearchFilesFiltered(root, query, include string, isRegex bool) (st
 		if walkErr != nil || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
+		rel, _ := filepath.Rel(absRoot, path)
+		relSlash := filepath.ToSlash(rel)
 		if d.IsDir() {
-			if skipDirs[d.Name()] && path != absRoot {
+			if path != absRoot && (skipDirs[d.Name()] || gi.Match(relSlash, true)) {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if gi.Match(relSlash, false) {
 			return nil
 		}
 		if len(matches) >= maxMatches {
 			return filepath.SkipAll
 		}
-		rel, _ := filepath.Rel(absRoot, path)
-		relSlash := filepath.ToSlash(rel)
 		if inc != "" {
 			base := filepath.Base(relSlash)
 			matchedGlob, _ := filepath.Match(incLower, strings.ToLower(base))
@@ -280,23 +289,29 @@ func (s *Server) handleWorkspaceTree(w http.ResponseWriter, r *http.Request) {
 		sendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	gi := loadWorkspaceGitignore(absRoot)
 	files := make([]string, 0, 64)
 	const maxFiles = 200
 	_ = filepath.WalkDir(absRoot, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
+		rel, relErr := filepath.Rel(absRoot, path)
+		relSlash := filepath.ToSlash(rel)
 		if d.IsDir() {
-			if skipDirs[d.Name()] && path != absRoot {
+			if path != absRoot && (skipDirs[d.Name()] || (relErr == nil && gi.Match(relSlash, true))) {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if relErr == nil && gi.Match(relSlash, false) {
 			return nil
 		}
 		if len(files) >= maxFiles {
 			return filepath.SkipAll
 		}
-		if rel, err := filepath.Rel(absRoot, path); err == nil {
-			files = append(files, filepath.ToSlash(rel))
+		if relErr == nil {
+			files = append(files, relSlash)
 		}
 		return nil
 	})

@@ -47,6 +47,7 @@ func (cache *indexCache) scan(ctx context.Context, root string, refresh bool) (p
 	if !refresh && cache.root == base && time.Since(cache.at) < 20*time.Second {
 		return cache.data, nil
 	}
+	gi := loadWorkspaceGitignore(base)
 	idx := projectIndex{Files: []string{}, Symbols: []symbol{}}
 	var scanned int64
 	err = filepath.WalkDir(base, func(path string, d os.DirEntry, err error) error {
@@ -63,10 +64,15 @@ func (cache *indexCache) scan(ctx context.Context, root string, refresh bool) (p
 		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
+		rel, _ := filepath.Rel(base, path)
+		rel = filepath.ToSlash(rel)
 		if d.IsDir() {
-			if path != base && (skipDirs[d.Name()] || d.Name() == "vendor" || d.Name() == ".cache" || d.Name() == "coverage") {
+			if path != base && (skipDirs[d.Name()] || d.Name() == "vendor" || d.Name() == ".cache" || d.Name() == "coverage" || gi.Match(rel, true)) {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if gi.Match(rel, false) {
 			return nil
 		}
 		if len(idx.Files) >= 10000 {
@@ -76,8 +82,6 @@ func (cache *indexCache) scan(ctx context.Context, root string, refresh bool) (p
 		if !d.Type().IsRegular() {
 			return nil
 		}
-		rel, _ := filepath.Rel(base, path)
-		rel = filepath.ToSlash(rel)
 		idx.Files = append(idx.Files, rel)
 		if !codeExt.MatchString(rel) {
 			return nil
