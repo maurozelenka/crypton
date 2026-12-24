@@ -1,0 +1,290 @@
+.pb-spark {
+  --pb-spark: #905bff;
+  --pb-fade: 340ms cubic-bezier(0.32, 0, 0.18, 1);
+
+  position: absolute;
+  z-index: -1;
+  width: 100%;
+  height: 100px;
+  left: 0;
+  bottom: 0;
+  border-radius: inherit;
+  color: var(--pb-spark);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--pb-fade);
+  background: linear-gradient(transparent 60%, color-mix(in srgb, var(--pb-spark) 18%, transparent));
+}
+
+.pb-spark[data-on] {
+  opacity: 1;
+}
+
+.pb-effort-wrap {
+  --pb-ink: #fafafa;
+  --pb-menu: #19191b;
+  --pb-spark: #905bff;
+  --pb-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --pb-fade: 340ms cubic-bezier(0.32, 0, 0.18, 1);
+  --pb-hover: color-mix(in srgb, var(--pb-ink) 8%, transparent);
+  --pb-fill: linear-gradient(
+    110deg,
+    color-mix(in srgb, var(--pb-spark) 72%, #221153),
+    var(--pb-spark) 40%,
+    color-mix(in srgb, var(--pb-spark) 75%, white) 60%,
+    var(--pb-spark) 75%,
+    color-mix(in srgb, var(--pb-spark) 68%, #221153)
+  );
+
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.pb-effort-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 54px;
+  height: 32px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: color-mix(in srgb, var(--pb-ink) 78%, transparent);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  cursor: pointer;
+  outline: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color var(--pb-fade),
+    color var(--pb-fade);
+}
+
+.pb-effort-btn[data-on] {
+  background: var(--pb-hover);
+  color: var(--pb-ink);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .pb-effort-btn:hover {
+    background: var(--pb-hover);
+    color: var(--pb-ink);
+  }
+}
+
+.pb-effort-btn[data-max] {
+  color: color-mix(in srgb, var(--pb-spark) 28%, var(--pb-ink));
+  text-shadow: 0 1px 4px #19191b;
+}
+
+.pb-effort-menu {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  right: 0;
+  z-index: 60;
+  box-sizing: border-box;
+  width: min(260px, 85vw);
+  padding: 12px 12px 4px;
+  border-radius: 18px;
+  background: var(--pb-menu);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 12px 32px -8px rgba(0, 0, 0, 0.85);
+  transform-origin: bottom right;
+  animation: pb-pop 180ms var(--pb-ease-out) both;
+}
+
+@keyframes pb-pop {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+}
+
+.pb-effort-level {
+  color: var(--pb-accent, var(--pb-ink));
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 550;
+  line-height: 20px;
+  letter-spacing: -0.02em;
+  transition: color var(--pb-fade);
+}
+
+.pb-effort-level > span {
+  display: block;
+  animation: pb-pop 150ms var(--pb-ease-out) both;
+}
+
+.pb-effort-track {
+  position: relative;
+  height: 44px;
+  margin-top: 4px;
+  cursor: pointer;
+  outline: none;
+  touch-action: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.pb-effort-rail {
+  position: absolute;
+  inset: 8px 14px;
+  pointer-events: none;
+}
+
+.pb-effort-rail::before,
+.pb-effort-fill {
+  position: absolute;
+  inset: 0 -14px;
+  border-radius: 14px;
+}
+
+.pb-effort-rail::before {
+  content: '';
+  background: color-mix(in srgb, var(--pb-ink) 9%, transparent);
+}
+
+.pb-effort-fill {
+  background: color-mix(in srgb, var(--pb-ink) 20%, transparent);
+  clip-path: inset(0 calc((1 - var(--pb-position)) * (100% - 28px)) 0 0 round 14px);
+  transition: clip-path 200ms var(--pb-ease-out);
+}
+
+.pb-effort-tint {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--pb-fill);
+  background-size: 160% 100%;
+  opacity: 0;
+  transition: opacity var(--pb-fade);
+  animation: pb-tide 3.4s ease-in-out infinite alternate paused;
+}
+
+.pb-effort-tint[data-max] {
+  opacity: 1;
+  animation-play-state: running;
+}
+
+@keyframes pb-tide {
+  to {
+    background-position: 100% 50%;
+  }
+}
+
+.pb-effort-tick {
+  position: absolute;
+  top: 50%;
+  width: 4px;
+  height: 4px;
+  margin: -2px 0 0 -2px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--pb-ink) 30%, transparent);
+}
+
+.pb-effort-tick[data-on] {
+  background: rgb(255 255 255 / 62%);
+}
+
+.pb-effort-thumb {
+  position: absolute;
+  top: 50%;
+  left: calc(100% * var(--pb-position));
+  width: 22px;
+  height: 22px;
+  margin: -11px 0 0 -11px;
+  border-radius: 50%;
+  background: white;
+  box-shadow:
+    0 1px 3px rgb(0 0 0 / 14%),
+    0 3px 8px rgb(0 0 0 / 12%);
+  transition: left 200ms var(--pb-ease-out);
+}
+
+.pb-effort-track:active .pb-effort-thumb,
+.pb-effort-track:active .pb-effort-fill {
+  transition: none;
+}
+
+.pb-send-tile {
+  --pb-press: 0.96;
+  --pb-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.42);
+  cursor: pointer;
+  outline: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 200ms ease,
+    color 200ms ease,
+    transform 160ms var(--pb-ease-out);
+}
+
+.pb-send-tile:disabled {
+  cursor: not-allowed;
+}
+
+.pb-send-tile[data-armed] {
+  background: #fafafa;
+  color: #19191b;
+}
+
+.pb-send-tile[data-busy] {
+  background: rgba(255, 255, 255, 0.16);
+  color: #fafafa;
+}
+
+.pb-send-tile[data-pressed] {
+  transform: scale(var(--pb-press));
+}
+
+.pb-send-glyph {
+  display: block;
+  width: 20px;
+  height: 20px;
+  transform-origin: 50% 50%;
+}
+
+.pb-plus-rot {
+  transition: transform 200ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.pb-plus-rot[data-on] {
+  transform: rotate(45deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pb-spark,
+  .pb-effort-btn,
+  .pb-effort-menu,
+  .pb-effort-level,
+  .pb-effort-level > span,
+  .pb-effort-fill,
+  .pb-effort-tint,
+  .pb-effort-thumb,
+  .pb-send-tile,
+  .pb-plus-rot {
+    animation: none;
+    transition: none;
+  }
+}

@@ -34,7 +34,6 @@ import { createCheckpoint } from "@/chat/checkpoint";
 import {
   ArchiveIcon,
   ArrowsClockwiseIcon,
-  CheckCircleIcon,
   CheckIcon,
   ColumnsIcon,
   CopyIcon,
@@ -48,15 +47,12 @@ import {
   GitForkIcon,
   GlobeIcon,
   MagnifyingGlassIcon,
-  MicrophoneIcon,
-  NavigationArrowIcon,
   PencilSimpleIcon,
   PlusIcon,
   PushPinSimpleIcon,
   SidebarSimpleIcon,
   SlidersHorizontalIcon,
   SpeakerHighIcon,
-  StopIcon,
   ThumbsDownIcon,
   ThumbsUpIcon,
   TrashIcon,
@@ -65,12 +61,16 @@ import {
 import { Bubble, BubbleContent, BubbleGroup } from "@/components/kashy/bubble";
 import { DotRingLoader } from "@/components/kashy/dot-ring-loader";
 import { ImageGenLoader } from "@/components/uimaxxing/image-gen-loader";
+import { VideoGenCard } from "@/components/VideoGenCard";
+import SnowCap from "@/components/SnowCap";
+import ThoughtLine from "@/components/ThoughtLine";
+import VoicePill from "@/components/VoicePill";
+import { PromptBarEffort, PromptBarSpark, SendGlyph } from "@/components/PromptBarEnhancements";
 import {
   Trace,
   TraceCollapsible,
   TraceCollapsibleContent,
   TraceCollapsibleTrigger,
-  TraceDescription,
   TraceIcon,
   TraceLine,
   TraceTitle,
@@ -700,6 +700,8 @@ export default function App() {
   const [mermaidCode, setMermaidCode] = useState<string | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const sparkChargeRef = useRef(0);
+  const [sendPressed, setSendPressed] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const recognitionRef = useRef<any>(null);
@@ -1547,6 +1549,103 @@ export default function App() {
       targetThread = createNewThread(displayContent.slice(0, 42));
     }
     const threadId = targetThread.id;
+
+    // Built-in /video <prompt> command (local unlimited Wan 2.2 5B via ComfyUI)
+    const vidMatch = trimmed.match(/^\/(?:video|vid)\s+([\s\S]+)$/i);
+    if (vidMatch && !opts.replaceFromIndex) {
+      const vidPrompt = vidMatch[1].trim();
+      const nowVid = Date.now();
+      const nowIso = new Date(nowVid).toISOString();
+      const userId = `u-${nowVid}`;
+      const assistantId = `a-${nowVid + 1}`;
+      const uMsg: Message = { id: userId, role: "user", content: trimmed, timestamp: nowIso };
+      const aMsg: Message = {
+        id: assistantId,
+        role: "assistant",
+        content: "",
+        model: "Wan 2.2 5B (ComfyUI)",
+        generatedVideo: { prompt: vidPrompt, status: "queued" },
+        timestamp: nowIso,
+      };
+      setInput("");
+      setThreads((prev) =>
+        prev.map((t) =>
+          t.id === threadId
+            ? {
+                ...t,
+                title: t.messages.length === 0 ? vidPrompt.slice(0, 42) : t.title,
+                messages: [...t.messages, uMsg, aMsg],
+                updatedAt: nowVid,
+              }
+            : t,
+        ),
+      );
+      const patchVideo = (patch: Partial<NonNullable<Message["generatedVideo"]>>, nextContent?: string) => {
+        setThreads((prev) =>
+          prev.map((t) =>
+            t.id === threadId
+              ? {
+                  ...t,
+                  messages: t.messages.map((m) =>
+                    m.id === assistantId
+                      ? {
+                          ...m,
+                          ...(nextContent !== undefined ? { content: nextContent } : {}),
+                          generatedVideo: { prompt: vidPrompt, ...(m.generatedVideo || {}), ...patch },
+                        }
+                      : m,
+                  ),
+                }
+              : t,
+          ),
+        );
+      };
+      try {
+        const res = await fetch("/api/generate-video", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt: vidPrompt }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.promptId) {
+          patchVideo({ status: "error", error: String(data.error || "Could not queue video in ComfyUI.") });
+          return;
+        }
+        const promptId = String(data.promptId);
+        patchVideo({ promptId, status: "queued" });
+        const maxPolls = 360; // up to 15 min
+        for (let i = 0; i < maxPolls; i++) {
+          await new Promise((r) => window.setTimeout(r, 2500));
+          const jr = await fetch(`/api/video/job?id=${encodeURIComponent(promptId)}`);
+          const jd = await jr.json().catch(() => ({}));
+          if (jd.status === "done" && jd.videoUrl) {
+            patchVideo(
+              { status: "done", url: String(jd.videoUrl), filename: String(jd.filename || "") },
+              `Generated video for: ${vidPrompt}`,
+            );
+            notifyDesktop("Crypton · Video ready", vidPrompt.slice(0, 60));
+            return;
+          }
+          if (jd.status === "error") {
+            patchVideo({ status: "error", error: String(jd.error || "Video rendering failed.") });
+            return;
+          }
+          if (jd.status === "running") {
+            patchVideo({
+              status: "running",
+              progress: typeof jd.progress === "number" ? jd.progress : undefined,
+              step: typeof jd.step === "number" ? jd.step : undefined,
+              maxSteps: typeof jd.maxSteps === "number" ? jd.maxSteps : undefined,
+              stage: typeof jd.stage === "string" && jd.stage ? jd.stage : undefined,
+            });
+          }
+        }
+        patchVideo({ status: "error", error: "Timed out waiting for ComfyUI to finish rendering." });
+      } catch {
+        patchVideo({ status: "error", error: "Could not reach ComfyUI video endpoint." });
+      }
+      return;
+    }
 
     // Built-in /image <prompt> command with Dot Field ImageGenLoader
     const imgMatch = trimmed.match(/^\/(?:image|img)\s+([\s\S]+)$/i);
@@ -2941,14 +3040,23 @@ export default function App() {
                 <div className="absolute -inset-[2px] rounded-[25px] bg-[linear-gradient(115deg,rgba(239,68,68,0.75),rgba(255,46,76,0.5)_38%,rgba(220,38,38,0.7)_72%,rgba(185,28,28,0.45)_98%)] blur-[9px]" />
               </div>
 
-              <div
-                className={cn(
-                  "relative rounded-[22px] border bg-[linear-gradient(180deg,var(--color-frame)_0%,var(--color-stage-2)_45%,var(--color-well)_100%)] px-4 pb-3 pt-3.5 transition-[border-color,box-shadow] duration-250",
-                  promptFocused || input.trim() || attachments.length > 0
-                    ? "border-red-500/70 shadow-[0_0_32px_-6px_rgba(239,68,68,0.6),0_24px_60px_-24px_rgba(0,0,0,0.95)]"
-                    : "border-white/[0.1] shadow-[0_24px_60px_-24px_rgba(0,0,0,0.95)]",
-                )}
-              >
+              <SnowCap block theme="dark" radius={22} className="w-full">
+                <div
+                  className={cn(
+                    "relative isolate w-full rounded-[22px] border bg-[linear-gradient(180deg,var(--color-frame)_0%,var(--color-stage-2)_45%,var(--color-well)_100%)] px-4 pb-3 pt-3.5 transition-[border-color,box-shadow] duration-250",
+                    promptFocused || input.trim() || attachments.length > 0
+                      ? "border-red-500/70 shadow-[0_0_32px_-6px_rgba(239,68,68,0.6),0_24px_60px_-24px_rgba(0,0,0,0.95)]"
+                      : "border-white/[0.1] shadow-[0_24px_60px_-24px_rgba(0,0,0,0.95)]",
+                  )}
+                >
+                <div className="pointer-events-none absolute inset-0 -z-10 overflow-hidden rounded-[22px]" aria-hidden="true">
+                  <PromptBarSpark
+                    active={settings.effort === "deep"}
+                    chargeRef={sparkChargeRef}
+                    sparkColor="#905bff"
+                    sparkBoost={1}
+                  />
+                </div>
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -3123,6 +3231,9 @@ export default function App() {
                   onBlur={() => setPromptFocused(false)}
                   onChange={(e) => {
                     setInput(e.target.value);
+                    if (settings.effort === "deep") {
+                      sparkChargeRef.current = Math.min(1, sparkChargeRef.current + 0.38);
+                    }
                     setMentionIdx(0);
                     e.target.style.height = "auto";
                     e.target.style.height = `${Math.min(e.target.scrollHeight, 160)}px`;
@@ -3199,7 +3310,7 @@ export default function App() {
                           : "text-fg-muted hover:bg-white/[0.06] hover:text-white",
                       )}
                     >
-                      <PlusIcon className="size-4" />
+                      <PlusIcon className="pb-plus-rot size-4" data-on={plusMenuOpen ? "" : undefined} />
                     </button>
 
                     {plusMenuOpen && (
@@ -3417,6 +3528,17 @@ export default function App() {
                     </>
                   )}
 
+                  <PromptBarEffort
+                    options={[
+                      { key: "fast", label: "Fast" },
+                      { key: "balanced", label: "Balanced" },
+                      { key: "deep", label: "Deep" },
+                    ]}
+                    value={settings.effort || "balanced"}
+                    onChange={(k) => applyEffort(k as EffortLevel)}
+                    sparkColor="#905bff"
+                  />
+
                   <div className="min-w-2 flex-1" />
 
                   {/* Compact Local Permissions icon button */}
@@ -3519,20 +3641,28 @@ export default function App() {
                     )}
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={toggleVoice}
-                    aria-label={isListening ? "Stop dictation" : "Voice input"}
-                    title={isListening ? "Listening... (click to stop)" : "Voice input"}
-                    className={cn(
-                      "interactive flex size-9 items-center justify-center rounded-full border cursor-pointer",
-                      isListening
-                        ? "animate-pulse border-red-500/70 bg-red-600/25 text-red-300 shadow-[0_0_16px_-2px_rgba(239,68,68,0.8)]"
-                        : "border-transparent bg-transparent text-fg-muted hover:bg-white/[0.07] hover:text-fg",
-                    )}
-                  >
-                    <MicrophoneIcon className="size-4" weight={isListening ? "fill" : "regular"} />
-                  </button>
+                  <VoicePill
+                    accentColor="var(--accent, #ff4d42)"
+                    iconColor="#a1a1aa"
+                    background="#1c1c1e"
+                    size={32}
+                    shape="pill"
+                    mode="auto"
+                    reactive="mic"
+                    showTime
+                    waveform
+                    slideToCancel
+                    ariaLabel={isListening ? "Stop dictation" : "Voice input"}
+                    onStart={() => {
+                      if (!isListening) toggleVoice();
+                    }}
+                    onStop={() => {
+                      if (recognitionRef.current) {
+                        recognitionRef.current.stop();
+                      }
+                      setIsListening(false);
+                    }}
+                  />
 
                   {((activeThread && activeThread.messages.length > 0) || attachments.length > 0 || input.length > 0) &&
                     (() => {
@@ -3553,35 +3683,37 @@ export default function App() {
                         />
                       );
                     })()}
-                  {isStreaming ? (
-                    <button
-                      type="button"
-                      onClick={() => abortRef.current?.abort()}
-                      aria-label="Stop"
-                      className="interactive flex size-9 items-center justify-center rounded-full border border-white/[0.15] bg-white/[0.1] text-white hover:bg-white/[0.2] cursor-pointer"
-                    >
-                      <StopIcon className="size-4" weight="fill" />
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      aria-label="Send"
-                      disabled={(!input.trim() && attachments.length === 0) || !ollamaOnline}
-                      onClick={() => sendMessage()}
-                      className={cn(
-                        "interactive flex size-9 items-center justify-center rounded-full transition-transform duration-150 cursor-pointer",
-                        (input.trim() || attachments.length > 0) && ollamaOnline
-                          ? "bg-red-600 text-white shadow-[0_0_20px_-3px_rgba(239,68,68,0.85)] hover:scale-105 hover:bg-red-500"
-                          : promptFocused
-                            ? "bg-red-600/40 text-red-200 disabled:cursor-not-allowed"
-                            : "bg-white/[0.14] text-black/70 disabled:cursor-not-allowed",
-                      )}
-                    >
-                      <NavigationArrowIcon className="size-4 rotate-[18deg] fill-current" weight="bold" />
-                    </button>
-                  )}
+                  {(() => {
+                    const canSend = (input.trim().length > 0 || attachments.length > 0) && ollamaOnline;
+                    const armed = isStreaming || canSend;
+                    return (
+                      <button
+                        type="button"
+                        disabled={!armed}
+                        aria-label={isStreaming ? "Stop" : "Send"}
+                        data-armed={armed ? "" : undefined}
+                        data-busy={isStreaming ? "" : undefined}
+                        data-pressed={sendPressed ? "" : undefined}
+                        className="pb-send-tile"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onPointerDown={(e) => {
+                          if (e.button === 0 && armed) setSendPressed(true);
+                        }}
+                        onPointerUp={() => setSendPressed(false)}
+                        onPointerCancel={() => setSendPressed(false)}
+                        onPointerLeave={() => setSendPressed(false)}
+                        onClick={() => {
+                          if (isStreaming) abortRef.current?.abort();
+                          else sendMessage();
+                        }}
+                      >
+                        <SendGlyph busy={isStreaming} morphDuration={240} squash={0.12} tilt={8} />
+                      </button>
+                    );
+                  })()}
                 </div>
               </div>
+              </SnowCap>
             </div>
           );
 
@@ -3736,20 +3868,27 @@ export default function App() {
                       {/* Borderless Kashy-style Trace lines above bubbles */}
                       <Trace className="max-w-[82%]">
                         {msg.reasoning && (
-                          <TraceCollapsible defaultOpen={false}>
-                            <TraceCollapsibleTrigger>
-                              <TraceLine status={isGeneratingThis ? "running" : undefined}>
-                                <TraceIcon>
-                                  <CheckCircleIcon className="text-fg-muted" />
-                                </TraceIcon>
-                                <TraceTitle>{isGeneratingThis ? "Thinking…" : "Thought"}</TraceTitle>
-                                {msg.thoughtTime && <TraceDescription>{msg.thoughtTime}</TraceDescription>}
-                              </TraceLine>
-                            </TraceCollapsibleTrigger>
-                            {msg.reasoning && (
-                              <TraceCollapsibleContent>{msg.reasoning}</TraceCollapsibleContent>
-                            )}
-                          </TraceCollapsible>
+                          <ThoughtLine
+                            working={isGeneratingThis && !msg.content}
+                            steps={msg.reasoning
+                              .split(/\n{2,}|\n(?=[-*•]|\d+\.)/)
+                              .map((s) => s.trim())
+                              .filter(Boolean)}
+                            label="Thinking…"
+                            doneLabel="Thought for"
+                            glyph="sparkle"
+                            color="rgba(228, 228, 231, 0.88)"
+                            glyphColor="var(--accent, #ff4d42)"
+                            fontSize={13}
+                            elapsed={
+                              !isGeneratingThis && msg.thoughtTime
+                                ? parseFloat(msg.thoughtTime)
+                                : undefined
+                            }
+                            collapsible
+                            collapseOnSettle
+                            showTimer
+                          />
                         )}
 
                         {msg.agentSteps && msg.agentSteps.length > 0 && (
@@ -3854,7 +3993,19 @@ export default function App() {
                       </Trace>
 
                       {/* Assistant message bubbles */}
-                      {msg.generatedImage ? (
+                      {msg.generatedVideo ? (
+                        <VideoGenCard
+                          prompt={msg.generatedVideo.prompt}
+                          url={msg.generatedVideo.url}
+                          filename={msg.generatedVideo.filename}
+                          status={msg.generatedVideo.status}
+                          progress={msg.generatedVideo.progress}
+                          step={msg.generatedVideo.step}
+                          maxSteps={msg.generatedVideo.maxSteps}
+                          stage={msg.generatedVideo.stage}
+                          error={msg.generatedVideo.error}
+                        />
+                      ) : msg.generatedImage ? (
                         <ImageGenLoader
                           prompt={msg.generatedImage.prompt}
                           imageUrl={msg.generatedImage.url}
