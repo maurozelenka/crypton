@@ -966,7 +966,17 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 	loopGuard := newAgentLoopGuard()
 	ledger := newTurnLedger()
 	autoVerifyRan := false
+	if !body.internal {
+		defaultTurnJournal.begin(turnID, body.ThreadID, workspacePath, body.Model, body.Provider, task)
+	}
 	defer func() {
+		if !body.internal {
+			status := "completed"
+			if r.Context().Err() != nil {
+				status = "interrupted"
+			}
+			defaultTurnJournal.finish(turnID, status, ledger)
+		}
 		defaultAgentStats.record(body.Model, body.Provider, ledger)
 		if ev := ledger.summaryEvent(); ev != nil {
 			ev["turnId"] = turnID
@@ -1544,6 +1554,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			return
 		}
 		convo = append(convo, batchResults...)
+		if !body.internal {
+			defaultTurnJournal.updateStep(turnID, step, ledger)
+		}
 	}
 
 	// If maxSteps hit, stream a final synthesis without tools
