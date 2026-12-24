@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -54,6 +56,29 @@ func BenchmarkRepairAndUnmarshalJSON(b *testing.B) {
 		var dst map[string]any
 		if err := repairAndUnmarshalJSON(raw, &dst); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkWorkspaceFileOutlineGoAST(b *testing.B) {
+	dir := b.TempDir()
+	src := "package bench\n\ntype Service struct { Host string; Port int }\n" +
+		strings.Repeat("func Helper(a int) int { return a + 1 }\n", 60)
+	if err := os.WriteFile(filepath.Join(dir, "bench.go"), []byte(src), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = workspaceFileOutline(dir, "bench.go")
+	}
+}
+
+func BenchmarkCheckBalancedDelimitersTSX(b *testing.B) {
+	tsx := strings.Repeat("export function Card({ title }: { title: string }) { const re = /[\\(\\{]/g; return <p>Don't break {title}</p>; }\n", 40)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if msg := checkBalancedDelimiters(tsx, false); msg != "" {
+			b.Fatal(msg)
 		}
 	}
 }

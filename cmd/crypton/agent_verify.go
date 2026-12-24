@@ -36,8 +36,22 @@ func quickVerifyEditedContent(relPath string, content []byte) string {
 	return ""
 }
 
-// checkBalancedDelimiters scans JS/TS/CSS ignoring strings and comments to catch
-// unmatched braces, brackets, or parentheses in <0.5ms without spawning a subprocess.
+func isASCIILetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func canStartJSRegex(prevSig byte) bool {
+	switch prevSig {
+	case 0, '=', '(', '[', ',', ':', ';', '!', '&', '|', '?', '{', '}', '~', '^', '+', '-', '*', '\n':
+		return true
+	default:
+		return false
+	}
+}
+
+// checkBalancedDelimiters scans JS/TS/CSS ignoring strings, regex literals, JSX
+// contractions, and comments to catch unmatched braces, brackets, or parentheses
+// in <0.5ms without spawning a subprocess.
 func checkBalancedDelimiters(src string, cssOnly bool) string {
 	type openTok struct {
 		ch   byte
@@ -48,15 +62,26 @@ func checkBalancedDelimiters(src string, cssOnly bool) string {
 	n := len(src)
 	inLineComment := false
 	inBlockComment := false
+	inRegex := false
+	inRegexClass := false
 	var quote byte
 	escaped := false
+	var prevSig byte
 
 	for i := 0; i < n; i++ {
 		c := src[i]
 		if c == '\n' {
 			line++
 			inLineComment = false
+			inRegex = false
+			inRegexClass = false
+			if (quote == '\'' || quote == '"') && !escaped {
+				quote = 0
+			}
 			escaped = false
+			if prevSig != ')' && prevSig != ']' && prevSig != '}' {
+				prevSig = '\n'
+			}
 			continue
 		}
 		if inLineComment {
@@ -66,6 +91,29 @@ func checkBalancedDelimiters(src string, cssOnly bool) string {
 			if c == '*' && i+1 < n && src[i+1] == '/' {
 				inBlockComment = false
 				i++
+			}
+			continue
+		}
+		if inRegex {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '[' {
+				inRegexClass = true
+				continue
+			}
+			if c == ']' && inRegexClass {
+				inRegexClass = false
+				continue
+			}
+			if c == '/' && !inRegexClass {
+				inRegex = false
+				prevSig = '/'
 			}
 			continue
 		}
@@ -80,6 +128,7 @@ func checkBalancedDelimiters(src string, cssOnly bool) string {
 			}
 			if c == quote {
 				quote = 0
+				prevSig = c
 			}
 			continue
 		}
@@ -94,8 +143,22 @@ func checkBalancedDelimiters(src string, cssOnly bool) string {
 				i++
 				continue
 			}
+			if !cssOnly && canStartJSRegex(prevSig) {
+				inRegex = true
+				inRegexClass = false
+				escaped = false
+				continue
+			}
 		}
-		if c == '"' || c == '\'' || (!cssOnly && c == '`') {
+		if c == '"' || (!cssOnly && c == '`') {
+			quote = c
+			continue
+		}
+		if c == '\'' {
+			// Skip English/JSX text contractions like "Don't" or "user's".
+			if !cssOnly && i > 0 && isASCIILetter(src[i-1]) {
+				continue
+			}
 			quote = c
 			continue
 		}
@@ -117,6 +180,9 @@ func checkBalancedDelimiters(src string, cssOnly bool) string {
 				return fmt.Sprintf("mismatched '%c' at line %d (expected '%c' for '%c' opened at line %d)", c, line, expected, top.ch, top.line)
 			}
 			stack = stack[:len(stack)-1]
+		}
+		if c != ' ' && c != '\t' && c != '\r' {
+			prevSig = c
 		}
 	}
 	if len(stack) > 0 {

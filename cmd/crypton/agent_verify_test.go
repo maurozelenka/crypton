@@ -30,4 +30,17 @@ func TestQuickVerifyEditedContentGoAndJSON(t *testing.T) {
 	if errMsg := quickVerifyEditedContent("bad.css", []byte(".card { color: red; ]] }\n")); !strings.Contains(errMsg, "mismatched ']'") {
 		t.Fatalf("expected mismatched bracket error in CSS, got %q", errMsg)
 	}
+	// JSX contractions and JS regex literals with unbalanced delimiters must not trigger false positives.
+	jsxWithApostrophe := `export function Notice({ name }: { name: string }) {
+  const re = /[\(\{']/g;
+  return (
+    <div>
+      <p>Don't touch user's {re.test(name) ? "matched" : "ok"} state</p>
+    </div>
+  );
+}
+`
+	if errMsg := quickVerifyEditedContent("Notice.tsx", []byte(jsxWithApostrophe)); errMsg != "" {
+		t.Fatalf("expected valid TSX with apostrophes and regex literal to pass, got %q", errMsg)
+	}
 }
