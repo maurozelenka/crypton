@@ -1077,6 +1077,47 @@ var workspaceAgentTools = []map[string]any{
 	{
 		"type": "function",
 		"function": map[string]any{
+			"name":        "scan_git_history",
+			"description": "Scan the most recent N Git commits (default 20, max 100) using both secret pattern rules and Shannon entropy analysis to uncover leaked credentials deleted in later commits (always redacted, read-only).",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"commits": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     100,
+						"description": "Number of recent commits to scan (default 20)",
+					},
+				},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "omni_search",
+			"description": "Fast parallel cross-workspace search (<30ms) across files, symbols, security findings, persistent memory facts, recent turns, active SAST rules, and available playbooks/skills in a single call (read-only).",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{
+						"type":        "string",
+						"description": "Search terms (e.g. 'auth jwt', 'CWE-89', 'Dockerfile', 'stripe')",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     80,
+						"description": "Maximum ranked hits to return (default 30)",
+					},
+				},
+				"required": []string{"query"},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
 			"name":        "run_command",
 			"description": "Run a shell/terminal command inside the user's selected local project folder. Requires explicit user approval before execution.",
 			"parameters": map[string]any{
@@ -1625,7 +1666,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			for _, tool := range activeTools {
 				name := tool["function"].(map[string]any)["name"].(string)
 				switch name {
-				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "read_subtree", "glob_files", "read_tool_output", "git_status", "git_diff", "git_log", "list_findings", "security_scan", "inspect_dependencies", "map_attack_surface", "compliance_assess", "triage_logs", "validate_detection_rule", "crypto_inspect", "scan_cves", "recall_memory", "check_staged_secrets", "audit_git_diff", "run_cyber_pipeline", "analyze_impact", "generate_ci_gate", "triage_findings", "compare_audit_history", "audit_supply_chain":
+				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "read_subtree", "glob_files", "read_tool_output", "git_status", "git_diff", "git_log", "list_findings", "security_scan", "inspect_dependencies", "map_attack_surface", "compliance_assess", "triage_logs", "validate_detection_rule", "crypto_inspect", "scan_cves", "recall_memory", "check_staged_secrets", "audit_git_diff", "run_cyber_pipeline", "analyze_impact", "generate_ci_gate", "triage_findings", "compare_audit_history", "audit_supply_chain", "scan_git_history", "omni_search":
 					filtered = append(filtered, tool)
 					allowed[name] = true
 				}

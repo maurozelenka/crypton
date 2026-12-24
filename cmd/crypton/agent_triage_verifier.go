@@ -76,7 +76,7 @@ func isSuppressionExpired(s findingSuppression, now time.Time) bool {
 	return false
 }
 
-func loadWorkspaceSuppressions(workspaceRoot string) []findingSuppression {
+func loadWorkspaceSuppressionsLocked(workspaceRoot string) []findingSuppression {
 	if strings.TrimSpace(workspaceRoot) == "" {
 		return nil
 	}
@@ -84,8 +84,6 @@ func loadWorkspaceSuppressions(workspaceRoot string) []findingSuppression {
 	if err != nil {
 		return nil
 	}
-	suppressionsMu.Lock()
-	defer suppressionsMu.Unlock()
 	raw, _, err := readJSONWithBackupFallback(p)
 	if err != nil {
 		return nil
@@ -97,7 +95,13 @@ func loadWorkspaceSuppressions(workspaceRoot string) []findingSuppression {
 	return list
 }
 
-func saveWorkspaceSuppressions(workspaceRoot string, list []findingSuppression) error {
+func loadWorkspaceSuppressions(workspaceRoot string) []findingSuppression {
+	suppressionsMu.Lock()
+	defer suppressionsMu.Unlock()
+	return loadWorkspaceSuppressionsLocked(workspaceRoot)
+}
+
+func saveWorkspaceSuppressionsLocked(workspaceRoot string, list []findingSuppression) error {
 	p, err := suppressionsFilePath(workspaceRoot)
 	if err != nil {
 		return err
@@ -106,8 +110,6 @@ func saveWorkspaceSuppressions(workspaceRoot string, list []findingSuppression) 
 	if err != nil {
 		return err
 	}
-	suppressionsMu.Lock()
-	defer suppressionsMu.Unlock()
 	return atomicWriteJSONDurable(p, raw)
 }
 
@@ -135,12 +137,14 @@ func addWorkspaceSuppression(workspaceRoot string, s findingSuppression) (findin
 	s.ID = "SUP-" + strings.ToUpper(hex.EncodeToString(nonce[:]))
 	s.CreatedAt = time.Now().UTC().Format(time.RFC3339)
 
-	list := loadWorkspaceSuppressions(workspaceRoot)
+	suppressionsMu.Lock()
+	defer suppressionsMu.Unlock()
+	list := loadWorkspaceSuppressionsLocked(workspaceRoot)
 	list = append(list, s)
 	if len(list) > 300 {
 		list = list[len(list)-300:]
 	}
-	if err := saveWorkspaceSuppressions(workspaceRoot, list); err != nil {
+	if err := saveWorkspaceSuppressionsLocked(workspaceRoot, list); err != nil {
 		return findingSuppression{}, err
 	}
 	return s, nil
@@ -151,7 +155,9 @@ func deleteWorkspaceSuppression(workspaceRoot, id string) bool {
 	if id == "" {
 		return false
 	}
-	list := loadWorkspaceSuppressions(workspaceRoot)
+	suppressionsMu.Lock()
+	defer suppressionsMu.Unlock()
+	list := loadWorkspaceSuppressionsLocked(workspaceRoot)
 	out := make([]findingSuppression, 0, len(list))
 	removed := false
 	for _, item := range list {
@@ -164,7 +170,7 @@ func deleteWorkspaceSuppression(workspaceRoot, id string) bool {
 	if !removed {
 		return false
 	}
-	_ = saveWorkspaceSuppressions(workspaceRoot, out)
+	_ = saveWorkspaceSuppressionsLocked(workspaceRoot, out)
 	return true
 }
 

@@ -206,10 +206,10 @@ func TestSignedEngagementBundleTamperCheckCIGateAnd12SuiteBenchmark(t *testing.T
 		t.Fatalf("expected tampered memoryFacts detection, got %+v", vBad)
 	}
 
-	// 3. Full 12-suite self-benchmark passes 12/12 (100%).
+	// 3. Full self-benchmark passes 100% (>=12 suites).
 	bench := runCyberEngineBenchmark(context.Background())
-	if bench.TotalCases != 12 || bench.PassedCases != 12 || bench.PassRatePct != 100 {
-		t.Fatalf("expected 12/12 (100%%) self-benchmark, got %d/%d (%d%%): %+v",
+	if bench.TotalCases < 12 || bench.PassedCases != bench.TotalCases || bench.PassRatePct != 100 {
+		t.Fatalf("expected >=12 suites 100%% self-benchmark, got %d/%d (%d%%): %+v",
 			bench.PassedCases, bench.TotalCases, bench.PassRatePct, bench.Cases)
 	}
 }

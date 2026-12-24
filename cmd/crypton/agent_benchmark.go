@@ -198,6 +198,49 @@ func runCyberEngineBenchmark(ctx context.Context) cyberBenchmarkReport {
 		return ok, "Verified 6-section SHA-256 engagement bundle and detected post-export policy tampering"
 	})
 
+	runCase("BENCH-13", "Contextual Triage & Audited Suppressions", func() (bool, string) {
+		_ = os.WriteFile(filepath.Join(tmpDir, "safe_dom.js"), []byte("// crypton-ignore: INJ-DOM-XSS DOMPurify\nel.innerHTML = DOMPurify.sanitize(v);\n"), 0o600)
+		sr, err := runSecurityScan(ctx, tmpDir, "all", "", 40)
+		if err != nil {
+			return false, err.Error()
+		}
+		tr := triageSecurityHits(tmpDir, sr.Hits)
+		ok := tr.SuppressedCount >= 1 && tr.HighConfidence >= 1
+		return ok, "Suppressed inline crypton-ignore DOMPurify line while retaining high-confidence real hits"
+	})
+
+	runCase("BENCH-14", "Audit Drift History & Closed-Loop Verification", func() (bool, string) {
+		_, _ = recordAuditHistorySnapshot(ctx, tmpDir, auditHistorySnapshot{Source: "bench", Grade: "C", RiskScore: 68, Fingerprints: []string{"A|f.go|1|high", "B|f.go|2|high"}})
+		_, _ = recordAuditHistorySnapshot(ctx, tmpDir, auditHistorySnapshot{Source: "bench", Grade: "A", RiskScore: 90, Fingerprints: []string{"B|f.go|2|high"}})
+		hist := loadAuditHistory(tmpDir)
+		delta := computeAuditHistoryDelta(hist, "")
+		ok := len(hist) == 2 && delta.Trend == "improved" && len(delta.FixedFindings) == 1 && delta.PersistentCount == 1
+		return ok, "Persisted audit history snapshots and computed +22pt improved drift delta (1 fixed, 1 persistent)"
+	})
+
+	runCase("BENCH-15", "Universal Report Ingest & Supply-Chain Audit", func() (bool, string) {
+		_ = os.WriteFile(filepath.Join(tmpDir, "requirements.txt"), []byte("reqeusts==2.31.0\n"), 0o600)
+		scRep, err := auditWorkspaceSupplyChain(ctx, tmpDir)
+		hasTypo := false
+		for _, a := range scRep.Alerts {
+			if a.Type == "typosquat" {
+				hasTypo = true
+				break
+			}
+		}
+		_, xxeErr := ingestExternalSecurityReport(tmpDir, "auto", []byte(`<!DOCTYPE x><r/>`))
+		ok := err == nil && hasTypo && xxeErr != nil
+		return ok, "Detected PyPI typosquatting (reqeusts -> requests) and blocked XXE DOCTYPE ingest"
+	})
+
+	runCase("BENCH-16", "Shannon Entropy Secret Detector & Parallel Omni-Search", func() (bool, string) {
+		hit, detected := detectEntropySecretsInLine("cfg.go", 4, `const apiSecret = "x9K2mP7qR4vT8wZ1bN6cF3hJ5dL0yS"`)
+		_, fpUUID := detectEntropySecretsInLine("cfg.go", 5, `const apiSecret = "550e8400-e29b-41d4-a716-446655440000"`)
+		omni := omniSearchWithCache(ctx, nil, tmpDir, "owasp", 15)
+		ok := detected && !fpUUID && strings.Contains(hit.Snippet, "****") && omni.TotalHits >= 1
+		return ok, "Flagged redacted high-entropy credential while ignoring UUID FP + parallel omni-search hit"
+	})
+
 	passed := 0
 	for _, c := range cases {
 		if c.Passed {

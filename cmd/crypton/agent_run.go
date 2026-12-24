@@ -239,6 +239,11 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		target = strings.TrimSpace(p)
 	} else if name == "audit_supply_chain" {
 		target = "typosquat/scripts/lockfiles/licenses"
+	} else if name == "scan_git_history" {
+		target = "recent git commits"
+	} else if name == "omni_search" {
+		q, _ := args["query"].(string)
+		target = strings.TrimSpace(q)
 	}
 	canUndo := false
 	finish := func(text, summary string, failed, rejected bool, sources []WebSource) agentMessage {
@@ -863,6 +868,27 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		}
 		sum := fmt.Sprintf("%d pkg(s), %d alert(s)", rep.TotalPackages, rep.AlertCount)
 		return finish(formatSupplyChainAuditText(rep), sum, false, false, nil)
+	}
+	if name == "scan_git_history" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		commits := anyToInt(args["commits"])
+		start(target)
+		rep, err := scanGitHistorySecrets(ctx, a.root, commits)
+		if err != nil {
+			return fail(err)
+		}
+		sum := fmt.Sprintf("%d hit(s) in %d commits", rep.TotalHits, rep.CommitsScanned)
+		return finish(formatGitHistorySecretsText(rep), sum, rep.TotalHits > 0, false, nil)
+	}
+	if name == "omni_search" {
+		q, _ := args["query"].(string)
+		limit := anyToInt(args["limit"])
+		start(target)
+		rep := omniSearchWithCache(ctx, a.indexCache, a.root, q, limit)
+		sum := fmt.Sprintf("%d hit(s) (%dms)", rep.TotalHits, rep.DurationMs)
+		return finish(formatOmniSearchText(rep), sum, false, false, nil)
 	}
 	if name == "spawn_subagent" {
 		role, _ := args["role"].(string)
