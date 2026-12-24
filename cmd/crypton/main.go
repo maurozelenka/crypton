@@ -31,12 +31,13 @@ const (
 )
 
 type Server struct {
-	index      indexCache
-	edits      editHistory
-	distDir    string
-	embeddedFS fs.FS
-	httpClient *http.Client
-	engine     *NativeEngine
+	index         indexCache
+	edits         editHistory
+	turnRollbacks turnRollbackStore
+	distDir       string
+	embeddedFS    fs.FS
+	httpClient    *http.Client
+	engine        *NativeEngine
 }
 
 func sendJSON(w http.ResponseWriter, status int, payload any) {
@@ -749,6 +750,7 @@ func main() {
 	mux.HandleFunc("/api/workspace/clone", srv.handleWorkspaceClone)
 	mux.HandleFunc("/api/agent/approve", srv.handleAgentApprove)
 	mux.HandleFunc("/api/agent/undo", srv.handleAgentUndo)
+	mux.HandleFunc("/api/agent/undo-turn", srv.handleAgentUndoTurn)
 	mux.HandleFunc("/api/agent/stats", srv.handleAgentStats)
 	mux.HandleFunc("/api/agent", srv.handleAgent)
 	mux.HandleFunc("/api/chat", srv.handleChat)

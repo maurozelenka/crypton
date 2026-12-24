@@ -968,6 +968,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 	defer func() {
 		defaultAgentStats.record(body.Model, body.Provider, ledger)
 		if ev := ledger.summaryEvent(); ev != nil {
+			ev["turnId"] = turnID
 			emitMu.Lock()
 			emitSSE(w, flusher, ev)
 			emitMu.Unlock()
@@ -1424,6 +1425,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			mcp:            body.MCP,
 			external:       enabledMCP,
 			edits:          &s.edits,
+			turnRollbacks:  &s.turnRollbacks,
 			root:           workspacePath,
 			allowed:        allowed,
 			approvalMode:   &liveApprovalMode,

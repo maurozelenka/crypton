@@ -38,6 +38,7 @@ type agentRun struct {
 	mcp            string
 	external       map[string]string
 	edits          *editHistory
+	turnRollbacks  *turnRollbackStore
 	root           string
 	allowed        map[string]bool
 	approvalMode   *string
@@ -246,6 +247,9 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 	if proposal != nil {
 		if err := proposal.commit(ctx); err != nil {
 			return finish("Error: "+err.Error(), "Not applied", true, false, nil)
+		}
+		if a.turnRollbacks != nil && a.turnID != "" {
+			a.turnRollbacks.record(a.turnID, *proposal)
 		}
 		if proposal.exists && a.edits != nil {
 			a.edits.remember(id, *proposal)
