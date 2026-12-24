@@ -453,39 +453,111 @@ func safeModelFilename(name string) string {
 	return s
 }
 
+func verifyGGUFMagic(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var magic [4]byte
+	if _, err := io.ReadFull(f, magic[:]); err != nil {
+		return fmt.Errorf("downloaded file is truncated or empty")
+	}
+	if string(magic[:]) != "GGUF" {
+		return fmt.Errorf("downloaded file is not a valid GGUF model (header %q)", string(magic[:]))
+	}
+	return nil
+}
+
+// downloadFileWithProgress supports HTTP Range resume if dstPath already contains partial bytes,
+// enforces a per-read stall timeout so dead connections fail cleanly instead of hanging forever,
+// and preserves partial bytes on transient disconnects so retries resume where they left off.
 func downloadFileWithProgress(ctx context.Context, rawURL, dstPath string, fallbackTotal int64, onProgress func(done, total int64)) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	var existingSize int64
+	if info, err := os.Stat(dstPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+		existingSize = info.Size()
+		if fallbackTotal > 0 && existingSize == fallbackTotal {
+			onProgress(existingSize, fallbackTotal)
+			return nil
+		}
+		if fallbackTotal > 0 && existingSize > fallbackTotal {
+			_ = os.Remove(dstPath)
+			existingSize = 0
+		}
+	}
+
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("User-Agent", "Crypton-Desktop/1.2")
-	client := &http.Client{Timeout: 0}
+	if existingSize > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", existingSize))
+	}
+
+	transport := &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 20 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 0}
+
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+
+	// Server says range is already satisfied (file already complete).
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && existingSize > 0 {
+		onProgress(existingSize, existingSize)
+		return nil
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("HTTP %d downloading %s", resp.StatusCode, rawURL)
 	}
 
+	resuming := resp.StatusCode == http.StatusPartialContent && existingSize > 0
+	var startOffset int64
+	openFlags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	if resuming {
+		startOffset = existingSize
+		openFlags = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	}
+
 	total := resp.ContentLength
+	if total > 0 && resuming {
+		total += startOffset
+	}
 	if total <= 0 {
 		total = fallbackTotal
 	}
 
-	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	out, err := os.OpenFile(dstPath, openFlags, 0o644)
 	if err != nil {
 		return err
 	}
 	defer out.Close()
 
+	// Stall watchdog: cancel request if no bytes arrive for 45 seconds.
+	const stallTimeout = 45 * time.Second
+	stallTimer := time.AfterFunc(stallTimeout, cancel)
+	defer stallTimer.Stop()
+
 	buf := make([]byte, 256*1024)
-	var written int64
+	written := startOffset
 	lastEmit := time.Now()
+	if startOffset > 0 {
+		onProgress(written, total)
+	}
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
+			stallTimer.Reset(stallTimeout)
 			if _, werr := out.Write(buf[:n]); werr != nil {
 				return werr
 			}
@@ -499,8 +571,14 @@ func downloadFileWithProgress(ctx context.Context, rawURL, dstPath string, fallb
 			break
 		}
 		if rerr != nil {
+			if ctx.Err() == nil && reqCtx.Err() != nil {
+				return fmt.Errorf("download stalled for %s (partial file preserved for resume)", stallTimeout)
+			}
 			return rerr
 		}
+	}
+	if err := out.Sync(); err != nil {
+		return err
 	}
 	onProgress(written, total)
 	return nil
@@ -525,7 +603,6 @@ func (e *NativeEngine) PullModel(ctx context.Context, modelName string, emit fun
 	dstFile := safeModelFilename(modelName)
 	dstPath := filepath.Join(modelsDir, dstFile)
 	partPath := dstPath + ".part"
-	defer os.Remove(partPath)
 
 	downloadURL := fmt.Sprintf("https://huggingface.co/%s/resolve/main/%s", repo, file.Path)
 	emit("Downloading "+filepath.Base(file.Path), 0, file.Size)
@@ -533,6 +610,16 @@ func (e *NativeEngine) PullModel(ctx context.Context, modelName string, emit fun
 	if err := downloadFileWithProgress(ctx, downloadURL, partPath, file.Size, func(done, total int64) {
 		emit("Downloading "+filepath.Base(file.Path), done, total)
 	}); err != nil {
+		// Preserve partPath on transient network disconnect so retrying resumes from existing bytes!
+		return err
+	}
+
+	if err := verifyGGUFMagic(partPath); err != nil {
+		_ = os.Remove(partPath)
+		return err
+	}
+	if err := scanGGUFChatTemplate(partPath); err != nil {
+		_ = os.Remove(partPath)
 		return err
 	}
 
