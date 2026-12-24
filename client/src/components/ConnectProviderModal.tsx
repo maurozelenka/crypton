@@ -24,6 +24,7 @@ import OpenAIMono from "@lobehub/icons/es/OpenAI/components/Mono";
 import OpenRouterMono from "@lobehub/icons/es/OpenRouter/components/Mono";
 import type { CLIProviderInfo, ProviderKind, ProviderProfile } from "@/chat/types";
 import { cn } from "@/lib/utils";
+import KeyReveal from "@/components/KeyReveal";
 
 type OptionKind = "cli" | "api" | "local";
 
@@ -717,6 +718,26 @@ export function ConnectProviderModal({
                     {showKey ? <EyeOff size={15} /> : <Eye size={15} />}
                   </button>
                 </div>
+                {apiKey.trim().length > 0 && (
+                  <div className="pt-1.5">
+                    <KeyReveal
+                      value={apiKey}
+                      label="API key"
+                      mode="hold"
+                      hideAfter={5000}
+                      prefix={3}
+                      suffix={4}
+                      showIcon={true}
+                      copyable={false}
+                      width={352}
+                      radius={18}
+                      background="#19191b"
+                      color="#fafafa"
+                      accent="#91dfbf"
+                      stagger={16}
+                    />
+                  </div>
+                )}
               </label>
 
               {testError && (

@@ -25,6 +25,7 @@ import { ProviderBrandLogo } from "@/components/ConnectProviderModal";
 import { GlassSlider } from "@/components/ui/glass-controls";
 import { accents } from "@/components/Welcome";
 import { cn } from "@/lib/utils";
+import KeyReveal from "@/components/KeyReveal";
 
 function Switch({
   checked,
@@ -754,6 +755,26 @@ function ProvidersPage(p: SettingsPagesProps) {
                   Connect
                 </button>
               </div>
+              {p.apiKey.trim().length > 0 && (
+                <div className="pt-1.5">
+                  <KeyReveal
+                    value={p.apiKey}
+                    label="API key"
+                    mode="hold"
+                    hideAfter={5000}
+                    prefix={3}
+                    suffix={4}
+                    showIcon={true}
+                    copyable={false}
+                    width={352}
+                    radius={18}
+                    background="#19191b"
+                    color="#fafafa"
+                    accent="#91dfbf"
+                    stagger={16}
+                  />
+                </div>
+              )}
             </label>
           </div>
         </>

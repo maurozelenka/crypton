@@ -20,6 +20,7 @@ import {
   Download,
   FolderOpen,
   Lock,
+  LogOut,
   Plus,
   RefreshCw,
   Search,
@@ -46,6 +47,7 @@ import type { CLIProviderInfo, ProviderKind, ProviderProfile, ThinkingLevel } fr
 import { ProviderBrandLogo } from "@/components/ConnectProviderModal";
 import { cn } from "@/lib/utils";
 import { FrontierChart } from "@/components/FrontierChart";
+import KeyReveal from "@/components/KeyReveal";
 import { AntigravityLogo } from "@/components/ConnectProviderModal";
 import { Loading, Skeleton } from "@/components/ui/Skeleton";
 
@@ -280,7 +282,7 @@ export function ModelPicker({
     toggleFavorite,
   } = useModelCatalog({
     models: canDownload ? models : [],
-    browsing: open && (hubOpen || railTab === "local" || railTab === "favorites"),
+    browsing: open,
     query,
     catalogFilter,
     sortBy,
@@ -739,8 +741,59 @@ export function ModelPicker({
           : railCLI.id === "gemini-cli" || railCLI.id === "antigravity-cli"
             ? "gemini"
             : "openai";
+      const cleanedAuth = railCLI.authDetail
+        ? railCLI.authDetail
+            .replace(/^Signed in as\s+/i, "")
+            .replace(/\s*\(Google OAuth\)\.?$/i, "")
+            .replace(/\.$/, "")
+            .trim()
+        : "";
+      const showKeyReveal = railCLI.installed && railCLI.authenticated && cleanedAuth.includes("@");
+      const canSignOut =
+        railCLI.installed &&
+        railCLI.authenticated &&
+        (railCLI.id === "antigravity-cli" || railCLI.id === "codex-cli" || railCLI.id === "claude-cli");
       return (
         <div className="mp-col-section">
+          {showKeyReveal ? (
+            <div className="mb-1.5 px-2.5">
+              <KeyReveal
+                value={cleanedAuth}
+                label="Account"
+                mode="toggle"
+                hideAfter={5000}
+                prefix={2}
+                suffix={10}
+                showIcon={true}
+                copyable={false}
+                width="100%"
+                radius={10}
+                background="#19191b"
+                color="#fafafa"
+                accent="#91dfbf"
+                stagger={16}
+                extraActions={
+                  canSignOut ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void fetch("/api/cli-providers/logout", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({ provider: railCLI.id }),
+                        }).then(() => onRefreshCLI?.());
+                      }}
+                      className="key-reveal__button"
+                      title={`Sign out of ${railCLI.name}`}
+                      aria-label={`Sign out of ${railCLI.name}`}
+                    >
+                      <LogOut size={12} strokeWidth={1.85} />
+                    </button>
+                  ) : undefined
+                }
+              />
+            </div>
+          ) : (
           <div className={cn("mp-cli-status", railCLI.installed ? "is-ready" : "is-missing")}>
             <span
               className={cn(
@@ -755,12 +808,7 @@ export function ModelPicker({
             <span className="truncate" title={railCLI.authDetail || railCLI.cli}>
               {railCLI.installed
                 ? railCLI.authenticated
-                  ? (railCLI.authDetail
-                      ? railCLI.authDetail
-                          .replace(/^Signed in as\s+/i, "")
-                          .replace(/\s*\(Google OAuth\)\.?$/i, "")
-                          .replace(/\.$/, "")
-                      : `Ready · ${railCLI.cli}`)
+                  ? cleanedAuth || `Ready · ${railCLI.cli}`
                   : `Installed · sign in to ${railCLI.cli}`
                 : `Install ${railCLI.cli} CLI`}
             </span>
@@ -809,11 +857,7 @@ export function ModelPicker({
                   Sign in
                 </button>
               )}
-              {railCLI.installed &&
-                railCLI.authenticated &&
-                (railCLI.id === "antigravity-cli" ||
-                  railCLI.id === "codex-cli" ||
-                  railCLI.id === "claude-cli") && (
+              {canSignOut && (
                   <button
                     type="button"
                     onClick={() => {
@@ -828,7 +872,7 @@ export function ModelPicker({
                   >
                     Sign out
                   </button>
-                )}
+              )}
               {!railCLI.installed && (
                 <button
                   type="button"
@@ -857,6 +901,7 @@ export function ModelPicker({
               )}
             </div>
           </div>
+          )}
 
           {cliModels.map((m, idx) => {
             const isStaged = stagedModel?.provider === railCLI.id && stagedModel?.model === m.id;
