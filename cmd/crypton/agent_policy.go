@@ -191,6 +191,7 @@ func (p EngagementPolicy) promptNotice() string {
 }
 
 type auditLogEntry struct {
+	Seq       int    `json:"seq,omitempty"`
 	Timestamp int64  `json:"ts"`
 	TurnID    string `json:"turnId,omitempty"`
 	Workspace string `json:"workspace,omitempty"`
@@ -198,6 +199,8 @@ type auditLogEntry struct {
 	Target    string `json:"target,omitempty"`
 	Decision  string `json:"decision"` // allowed | blocked
 	Reason    string `json:"reason,omitempty"`
+	PrevHash  string `json:"prevHash,omitempty"`
+	Hash      string `json:"hash,omitempty"`
 }
 
 type policyAuditStore struct {
@@ -269,6 +272,19 @@ func (s *policyAuditStore) record(entry auditLogEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.loadLocked()
+	if len(s.entries) > 0 {
+		last := s.entries[len(s.entries)-1]
+		entry.Seq = last.Seq + 1
+		if last.Hash != "" {
+			entry.PrevHash = last.Hash
+		} else {
+			entry.PrevHash = "genesis"
+		}
+	} else {
+		entry.Seq = 1
+		entry.PrevHash = "genesis"
+	}
+	entry.Hash = computeAuditEntryHash(entry)
 	s.entries = append(s.entries, entry)
 	s.saveLocked()
 }

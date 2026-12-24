@@ -624,6 +624,47 @@ var workspaceAgentTools = []map[string]any{
 	{
 		"type": "function",
 		"function": map[string]any{
+			"name":        "security_scan",
+			"description": "Run Crypton's fast built-in pure-Go static security & secret scanner (CWE/OWASP/ATT&CK rules, automatic secret redaction) across the workspace in parallel (read-only).",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"scope": map[string]any{
+						"type":        "string",
+						"enum":        []string{"all", "secrets", "injection", "crypto", "network", "infra"},
+						"description": "Rule category scope to scan (default 'all')",
+					},
+					"subdir": map[string]any{
+						"type":        "string",
+						"description": "Optional relative subdirectory to restrict the scan",
+					},
+					"auto_record": map[string]any{
+						"type":        "boolean",
+						"description": "If true, automatically import deduplicated hits into the workspace findings ledger",
+					},
+				},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "inspect_dependencies",
+			"description": "Build a workspace SBOM inventory (go.mod, package.json, requirements.txt, Cargo.toml, Dockerfiles) with PURLs and supply-chain risk flags, or trace code reachability for a specific package/CVE (read-only).",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"check_package": map[string]any{
+						"type":        "string",
+						"description": "Optional package or module name to verify version and trace codebase import/call reachability",
+					},
+				},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
 			"name":        "run_command",
 			"description": "Run a shell/terminal command inside the user's selected local project folder. Requires explicit user approval before execution.",
 			"parameters": map[string]any{
@@ -1171,7 +1212,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			for _, tool := range activeTools {
 				name := tool["function"].(map[string]any)["name"].(string)
 				switch name {
-				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "glob_files", "read_tool_output", "git_status", "git_diff", "git_log", "list_findings":
+				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "glob_files", "read_tool_output", "git_status", "git_diff", "git_log", "list_findings", "security_scan", "inspect_dependencies":
 					filtered = append(filtered, tool)
 					allowed[name] = true
 				}

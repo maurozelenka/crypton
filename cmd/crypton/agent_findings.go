@@ -281,14 +281,31 @@ func (s *Server) handleAgentFindings(w http.ResponseWriter, r *http.Request) {
 		sendJSON(w, http.StatusForbidden, map[string]string{"error": "Local requests only"})
 		return
 	}
-	if r.Method != http.MethodGet {
+	switch r.Method {
+	case http.MethodGet:
+		ws := strings.TrimSpace(r.URL.Query().Get("workspace"))
+		sendJSON(w, http.StatusOK, map[string]any{
+			"findings": defaultFindings.list(ws),
+		})
+	case http.MethodPost:
+		var body struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+			Note   string `json:"note"`
+		}
+		if err := readJSONBody(r, &body); err != nil || strings.TrimSpace(body.ID) == "" {
+			sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing finding id"})
+			return
+		}
+		updated, err := defaultFindings.updateStatus(body.ID, body.Status, body.Note)
+		if err != nil {
+			sendJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		sendJSON(w, http.StatusOK, map[string]any{"ok": true, "finding": updated})
+	default:
 		sendJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
-		return
 	}
-	ws := strings.TrimSpace(r.URL.Query().Get("workspace"))
-	sendJSON(w, http.StatusOK, map[string]any{
-		"findings": defaultFindings.list(ws),
-	})
 }
 
 func (s *Server) handleAgentReport(w http.ResponseWriter, r *http.Request) {
@@ -306,6 +323,11 @@ func (s *Server) handleAgentReport(w http.ResponseWriter, r *http.Request) {
 	runs := defaultAgentStats.snapshot()
 	audit := defaultPolicyAudit.list(ws, 200)
 
+	if format == "sarif" {
+		w.Header().Set("Content-Disposition", `attachment; filename="crypton-report.sarif.json"`)
+		sendJSON(w, http.StatusOK, renderSARIF210(ws, findings))
+		return
+	}
 	if format == "json" {
 		sendJSON(w, http.StatusOK, map[string]any{
 			"workspace": ws,

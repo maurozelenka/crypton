@@ -126,6 +126,20 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 			st = "all"
 		}
 		target = st
+	} else if name == "security_scan" {
+		sc, _ := args["scope"].(string)
+		sc = strings.TrimSpace(sc)
+		if sc == "" {
+			sc = "all"
+		}
+		target = sc
+	} else if name == "inspect_dependencies" {
+		pkg, _ := args["check_package"].(string)
+		pkg = strings.TrimSpace(pkg)
+		if pkg == "" {
+			pkg = "sbom"
+		}
+		target = pkg
 	}
 	canUndo := false
 	finish := func(text, summary string, failed, rejected bool, sources []WebSource) agentMessage {
@@ -367,6 +381,38 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 			"title":       title,
 		})
 		return finish(fmt.Sprintf("Opened %s in Crypton's side Browser preview.", rawURL), "Opened preview", false, false, nil)
+	}
+	if name == "security_scan" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		scope, _ := args["scope"].(string)
+		subdir, _ := args["subdir"].(string)
+		autoRecord, _ := args["auto_record"].(bool)
+		start(target)
+		rep, err := runSecurityScan(ctx, a.root, scope, subdir, 100)
+		if err != nil {
+			return fail(err)
+		}
+		recorded := 0
+		if autoRecord {
+			recorded = importScanHitsAsFindings(a.root, rep.Hits, 25)
+		}
+		summary := fmt.Sprintf("%d hits (%d crit, %d high)", len(rep.Hits), rep.Counts["critical"], rep.Counts["high"])
+		return finish(formatSecurityScanReportText(rep, recorded), summary, false, false, nil)
+	}
+	if name == "inspect_dependencies" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		checkPkg, _ := args["check_package"].(string)
+		start(target)
+		rep, err := buildWorkspaceSBOM(ctx, a.root)
+		if err != nil {
+			return fail(err)
+		}
+		summary := fmt.Sprintf("%d deps (%d flagged)", rep.Total, rep.RiskyCount)
+		return finish(formatDependencyAuditText(ctx, rep, checkPkg), summary, false, false, nil)
 	}
 	if name == "spawn_subagent" {
 		role, _ := args["role"].(string)

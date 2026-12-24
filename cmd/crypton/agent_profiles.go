@@ -121,7 +121,7 @@ var builtinCyberDomains = []agentDomainSpec{
 				DefaultTemp:    0.25,
 				PreferredSub:   "security_auditor",
 				DefaultSkills:  []string{"owasp-code-review"},
-				WorkflowPrompt: "Operating in READ-ONLY Authorized AppSec Audit mode. Never modify code. Map HTTP/API entrypoints first with explore_codebase and file_outline, inspect exact source lines with read_file, delegate deep module checks via spawn_subagent(role='security_auditor'), and record every confirmed vulnerability via record_finding with exact CWE, OWASP Top 10 category, file, line range, and minimal remediation.",
+				WorkflowPrompt: "Operating in READ-ONLY Authorized AppSec Audit mode. Never modify code. Run security_scan(scope='all') first to locate high-signal sinks and secrets, map HTTP/API entrypoints with explore_codebase and file_outline, verify exact lines with read_file, call open_code to highlight critical lines for the user, delegate deep module checks via spawn_subagent(role='security_auditor'), and record every confirmed vulnerability via record_finding with exact CWE, OWASP Top 10 category, file, line range, and minimal remediation.",
 				Shortcuts: []roleShortcut{
 					{Label: "OWASP Audit", Prompt: "Load owasp-code-review and audit this workspace for OWASP Top 10 / CWE vulnerabilities, recording confirmed findings with exact file and line evidence."},
 					{Label: "Surface Map", Prompt: "Map every external entrypoint (HTTP routes, WebSockets, IPC, file parsers), input sources, and trust boundaries in this project."},
@@ -175,7 +175,7 @@ var builtinCyberDomains = []agentDomainSpec{
 				DefaultTemp:    0.25,
 				PreferredSub:   "security_auditor",
 				DefaultSkills:  []string{"secrets-and-config-audit"},
-				WorkflowPrompt: "Operating in READ-ONLY Secrets & Supply Chain Audit mode. Inspect CI/CD workflows (.github/workflows), install scripts, dependency manifests (go.mod, package.json, requirements.txt), and source files for committed secrets, unpinned actions, unsafe script execution, or supply-chain exposure. Record verified issues via record_finding.",
+				WorkflowPrompt: "Operating in READ-ONLY Secrets & Supply Chain Audit mode. Run security_scan(scope='secrets') and inspect_dependencies() first, then inspect CI/CD workflows (.github/workflows), install scripts, dependency manifests (go.mod, package.json, requirements.txt), and source files for committed secrets, unpinned actions/packages, unsafe script execution, or supply-chain exposure. Record verified issues via record_finding.",
 				Shortcuts: []roleShortcut{
 					{Label: "Secret Scan", Prompt: "Load secrets-and-config-audit and search the workspace for hardcoded tokens, keys, default credentials, or unsafe .env handling."},
 					{Label: "CI/CD Audit", Prompt: "Inspect .github/workflows and build scripts for unpinned actions, excessive GITHUB_TOKEN permissions, or script injection."},
@@ -375,7 +375,7 @@ var builtinCyberDomains = []agentDomainSpec{
 				DefaultTemp:    0.25,
 				PreferredSub:   "explorer",
 				DefaultSkills:  []string{"cti-attack-analysis"},
-				WorkflowPrompt: "Operating in READ-ONLY CVE Reachability Research mode. Inspect project manifests (go.mod, package.json, lockfiles) and trace actual call sites with find_references to determine whether a reported CVE is actually reachable in this codebase, compute real environmental impact, and recommend upgrade/mitigation steps.",
+				WorkflowPrompt: "Operating in READ-ONLY CVE Reachability Research mode. Call inspect_dependencies(check_package=...) first to confirm declared versions in go.mod/package.json/requirements.txt/Cargo.toml/Dockerfiles and trace actual call sites with find_references to determine whether a reported CVE is actually reachable in this codebase, compute real environmental impact, and recommend upgrade/mitigation steps.",
 				Shortcuts: []roleShortcut{
 					{Label: "CVE Reachability", Prompt: "Check whether this CVE/package is present in our dependencies and trace with find_references if the affected function is actually reachable: "},
 					{Label: "Advisory Triage", Prompt: "Triage these dependency vulnerabilities by real reachability, exploitability context, and upgrade difficulty:\n"},
