@@ -59,10 +59,15 @@ func (s *Server) specialist(r *http.Request, parent agentRequest, role, task str
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
 	defer cancel()
-	// Prefetch explicitly named source files so simple questions do not require
-	// another model round trip just to discover their contents.
+	// Prefetch explicitly named source files and top ranked explorer matches so
+	// specialists start with high-signal context on step 1 instead of searching blindly.
 	if idx, err := s.index.scan(ctx, parent.WorkspacePath, false); err == nil {
 		task += idx.explicitContext(parent.WorkspacePath, task)
+	}
+	if strings.TrimSpace(parent.WorkspacePath) != "" {
+		if explored, _ := exploreCodebase(ctx, parent.WorkspacePath, task, 5); strings.HasPrefix(explored, "Top ") {
+			task += "\n\nRelevant workspace files:\n" + explored
+		}
 	}
 	child := agentRequest{
 		Model: parent.Model, Provider: parent.Provider, BaseURL: parent.BaseURL, APIKey: parent.APIKey,
