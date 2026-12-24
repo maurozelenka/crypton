@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
@@ -87,6 +88,7 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	conn.SetReadLimit(1 << 20)
 	defer conn.Close()
 
 	session, err := startPTY(shellID, cwd, cols, rows)
@@ -108,6 +110,7 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 	writeText := func(data []byte) error {
 		wsWriteMu.Lock()
 		defer wsWriteMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		return conn.WriteMessage(websocket.TextMessage, data)
 	}
 

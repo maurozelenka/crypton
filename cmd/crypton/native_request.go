@@ -83,6 +83,30 @@ func (s *Server) fitPayload(ctx context.Context, payload map[string]any, p infer
 		idx = low + (high-low)/2
 	}
 	if best < 0 {
+		// Fallback for a single oversized agent turn: trim long tool outputs head+tail before failing.
+		trimmed := make([]map[string]any, 0, first+len(msgs)-starts[len(starts)-1])
+		for _, m := range append(msgs[:first:first], msgs[starts[len(starts)-1]:]...) {
+			cp := make(map[string]any, len(m))
+			for k, v := range m {
+				cp[k] = v
+			}
+			if cp["role"] == "tool" {
+				if content, ok := cp["content"].(string); ok && len(content) > 600 {
+					cp["content"] = headTailTrim(content, 240, 200)
+				}
+			}
+			trimmed = append(trimmed, cp)
+		}
+		payload["messages"] = trimmed
+		count := s.tokenCount(ctx, payload)
+		if p.Context-count-64 >= 128 {
+			limit := p.Context - count - 64
+			if cap, ok := payload["max_tokens"].(int); ok {
+				limit = min(cap, limit)
+			}
+			payload["max_tokens"] = limit
+			return count, nil
+		}
 		return 0, fmt.Errorf("the latest request exceeds the active %d-token context. Shorten the request or attached project data", p.Context)
 	}
 	payload["messages"] = append(msgs[:first:first], msgs[starts[best]:]...)
