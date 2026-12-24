@@ -80,6 +80,9 @@ func (a agentRun) upgradeApprovalMode(level string) {
 }
 
 func (a agentRun) emit(event map[string]any) {
+	if a.turnID != "" {
+		defaultRunRegistry.recordEvent(a.turnID, event)
+	}
 	if a.emitMu != nil {
 		a.emitMu.Lock()
 		defer a.emitMu.Unlock()

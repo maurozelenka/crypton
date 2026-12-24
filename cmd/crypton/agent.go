@@ -1012,16 +1012,22 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 	if effectiveCtx < 2048 {
 		effectiveCtx = 8192
 	}
+	runCtx, cancelRun := context.WithCancel(r.Context())
+	defer cancelRun()
+	r = r.WithContext(runCtx)
+
 	seenReadCalls := map[string]int{}
 	loopGuard := newAgentLoopGuard()
 	ledger := newTurnLedger()
 	autoVerifyRan := false
 	streamRecoveries := 0
 	if !body.internal {
+		defaultRunRegistry.register(turnID, body.ThreadID, workspacePath, body.Model, body.Provider, cancelRun)
 		defaultTurnJournal.begin(turnID, body.ThreadID, workspacePath, body.Model, body.Provider, task)
 	}
 	defer func() {
 		if !body.internal {
+			defaultRunRegistry.finish(turnID)
 			status := "completed"
 			if r.Context().Err() != nil {
 				status = "interrupted"
@@ -1031,6 +1037,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		defaultAgentStats.record(body.Model, body.Provider, ledger)
 		if ev := ledger.summaryEvent(); ev != nil {
 			ev["turnId"] = turnID
+			defaultRunRegistry.recordEvent(turnID, ev)
 			emitMu.Lock()
 			emitSSE(w, flusher, ev)
 			emitMu.Unlock()
@@ -1038,6 +1045,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 	}()
 
 	for step := 1; step <= maxSteps; step++ {
+		if !body.internal {
+			defaultRunRegistry.setStep(turnID, step)
+		}
 		if step > 1 && autoCompact {
 			var cStats compactStats
 			convo, cStats = pruneAndCompactAgentConvo(convo, effectiveCtx)
