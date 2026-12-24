@@ -166,6 +166,23 @@ var cryptonAgentTools = []map[string]any{
 			},
 		},
 	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "load_skill",
+			"description": "Load a modular on-demand skill/playbook by name (from .crypton/skills/*.md or built-in security/engineering playbooks) when a task matches.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name": map[string]any{
+						"type":        "string",
+						"description": "Exact skill name from the available skills list (e.g. 'owasp-code-review', 'patch-and-verify')",
+					},
+				},
+				"required": []string{"name"},
+			},
+		},
+	},
 }
 
 var workspaceAgentTools = []map[string]any{
@@ -494,6 +511,43 @@ var workspaceAgentTools = []map[string]any{
 						"description": "Maximum number of commits to show (default 15)",
 					},
 				},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "record_finding",
+			"description": "Record a confirmed, evidence-backed security or reliability finding (CWE/OWASP/file/lines/remediation) into the project report store.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"title":       map[string]any{"type": "string"},
+					"severity":    map[string]any{"type": "string", "enum": []string{"critical", "high", "medium", "low", "info"}},
+					"cwe":         map[string]any{"type": "string", "description": "Optional CWE identifier, e.g. 'CWE-89'"},
+					"owasp":       map[string]any{"type": "string", "description": "Optional OWASP category, e.g. 'A03:2021'"},
+					"file":        map[string]any{"type": "string", "description": "Relative file path where the issue was observed"},
+					"lines":       map[string]any{"type": "string", "description": "Line or line range, e.g. '42-55'"},
+					"evidence":    map[string]any{"type": "string", "description": "Concise verified technical evidence"},
+					"remediation": map[string]any{"type": "string", "description": "Concrete minimal fix recommendation"},
+				},
+				"required": []string{"title", "severity"},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "update_finding",
+			"description": "Update the lifecycle status of a previously recorded finding (open -> patched -> verified or false_positive).",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"id":     map[string]any{"type": "string", "description": "Finding ID returned by record_finding (e.g. FND-A1B2C3)"},
+					"status": map[string]any{"type": "string", "enum": []string{"open", "patched", "verified", "false_positive"}},
+					"note":   map[string]any{"type": "string", "description": "Verification or remediation note"},
+				},
+				"required": []string{"id", "status"},
 			},
 		},
 	},
@@ -852,6 +906,11 @@ func executeAgentTool(ctx context.Context, workspacePath, name string, args map[
 		}
 		return txt, sum, nil
 
+	case "load_skill":
+		skillName, _ := args["name"].(string)
+		txt, sum := loadAgentSkill(workspacePath, skillName)
+		return txt, sum, nil
+
 	default:
 		return "Unknown tool: " + name, "Unknown tool", nil
 	}
@@ -1058,6 +1117,11 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		}
 		if rules := loadWorkspaceRules(workspacePath); rules != "" {
 			workspaceHint += "\n" + rules
+		}
+		if !body.internal {
+			if skillsHint := skillCatalogHint(workspacePath); skillsHint != "" {
+				workspaceHint += "\n" + skillsHint
+			}
 		}
 		if body.Memory != "" {
 			workspaceHint += "\nUser-maintained project notes:\n" + body.Memory[:min(6000, len(body.Memory))]

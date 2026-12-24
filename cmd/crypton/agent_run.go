@@ -111,6 +111,9 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 	} else if name == "spawn_subagent" {
 		role, _ := args["role"].(string)
 		target = strings.TrimSpace(role)
+	} else if name == "load_skill" {
+		skillName, _ := args["name"].(string)
+		target = strings.TrimSpace(skillName)
 	}
 	canUndo := false
 	finish := func(text, summary string, failed, rejected bool, sources []WebSource) agentMessage {
@@ -205,6 +208,46 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 			"steps":       steps,
 		})
 		return finish(formatPlanDigest(steps), fmt.Sprintf("Plan (%d steps)", len(steps)), false, false, nil)
+	}
+	if name == "record_finding" {
+		title, _ := args["title"].(string)
+		sev, _ := args["severity"].(string)
+		cwe, _ := args["cwe"].(string)
+		owasp, _ := args["owasp"].(string)
+		filePath, _ := args["file"].(string)
+		lines, _ := args["lines"].(string)
+		evidence, _ := args["evidence"].(string)
+		remediation, _ := args["remediation"].(string)
+		start(title)
+		saved, err := defaultFindings.add(securityFinding{
+			Workspace:   a.root,
+			TurnID:      a.turnID,
+			Title:       title,
+			Severity:    sev,
+			CWE:         cwe,
+			OWASP:       owasp,
+			File:        filePath,
+			Lines:       lines,
+			Evidence:    evidence,
+			Remediation: remediation,
+		})
+		if err != nil {
+			return fail(err)
+		}
+		a.emit(map[string]any{"agent_event": "finding_recorded", "finding": saved})
+		return finish(fmt.Sprintf("Recorded finding %s (%s): %s", saved.ID, strings.ToUpper(saved.Severity), saved.Title), saved.ID, false, false, nil)
+	}
+	if name == "update_finding" {
+		fid, _ := args["id"].(string)
+		status, _ := args["status"].(string)
+		note, _ := args["note"].(string)
+		start(fid + " -> " + status)
+		updated, err := defaultFindings.updateStatus(fid, status, note)
+		if err != nil {
+			return fail(err)
+		}
+		a.emit(map[string]any{"agent_event": "finding_updated", "finding": updated})
+		return finish(fmt.Sprintf("Updated finding %s status to %s.", updated.ID, updated.Status), updated.ID+" "+updated.Status, false, false, nil)
 	}
 	if name == "spawn_subagent" {
 		role, _ := args["role"].(string)
