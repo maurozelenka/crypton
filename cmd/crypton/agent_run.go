@@ -104,6 +104,8 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		target, _ = args["command"].(string)
 	} else if name == "read_tool_output" {
 		target, _ = args["id"].(string)
+	} else if name == "glob_files" {
+		target, _ = args["pattern"].(string)
 	}
 	canUndo := false
 	finish := func(text, summary string, failed, rejected bool, sources []WebSource) agentMessage {

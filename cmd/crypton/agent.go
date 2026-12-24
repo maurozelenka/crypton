@@ -325,6 +325,33 @@ var workspaceAgentTools = []map[string]any{
 	{
 		"type": "function",
 		"function": map[string]any{
+			"name":        "glob_files",
+			"description": "Find project files matching a glob pattern such as '**/*.go', 'src/**/*.{ts,tsx}', or '*_test.go' while respecting .gitignore (read-only).",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"pattern": map[string]any{
+						"type":        "string",
+						"description": "Glob pattern supporting **, *, ?, and {a,b} brace alternatives",
+					},
+					"subdir": map[string]any{
+						"type":        "string",
+						"description": "Optional relative subdirectory to scope the search",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     200,
+						"description": "Maximum file paths to return (default 80)",
+					},
+				},
+				"required": []string{"pattern"},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
 			"name":        "read_file",
 			"description": "Read source text. Use optional 1-based inclusive start_line/end_line to inspect sections of large files.",
 			"parameters": map[string]any{
@@ -624,6 +651,13 @@ func executeAgentTool(ctx context.Context, workspacePath, name string, args map[
 		}
 		subdir, _ := args["subdir"].(string)
 		txt, sum := workspaceListFiles(workspacePath, subdir)
+		return txt, sum, nil
+
+	case "glob_files":
+		pattern, _ := args["pattern"].(string)
+		subdir, _ := args["subdir"].(string)
+		limit := anyToInt(args["limit"])
+		txt, sum := workspaceGlobFiles(ctx, workspacePath, pattern, subdir, limit)
 		return txt, sum, nil
 
 	case "read_file":
@@ -980,7 +1014,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			for _, tool := range activeTools {
 				name := tool["function"].(map[string]any)["name"].(string)
 				switch name {
-				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "read_tool_output", "git_status", "git_diff", "git_log":
+				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "glob_files", "read_tool_output", "git_status", "git_diff", "git_log":
 					filtered = append(filtered, tool)
 					allowed[name] = true
 				}

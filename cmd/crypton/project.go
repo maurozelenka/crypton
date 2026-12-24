@@ -205,8 +205,44 @@ func (cache *indexCache) invalidate(root string) {
 
 var searchTerms = regexp.MustCompile(`[\pL\pN_$]{3,}`)
 
+func extractRankedQueryTerms(query string) []string {
+	rawTerms := searchTerms.FindAllString(query, 64)
+	seen := make(map[string]bool, len(rawTerms)*2)
+	terms := make([]string, 0, len(rawTerms)*2)
+	add := func(t string) {
+		t = strings.ToLower(t)
+		if len(t) < 3 || seen[t] {
+			return
+		}
+		seen[t] = true
+		terms = append(terms, t)
+	}
+	for _, tok := range rawTerms {
+		add(tok)
+		// Split snake_case and camelCase identifiers so "handleAgentApprove" also matches "approve".
+		for _, part := range strings.Split(tok, "_") {
+			add(part)
+			start := 0
+			for i := 1; i < len(part); i++ {
+				if part[i] >= 'A' && part[i] <= 'Z' && part[i-1] >= 'a' && part[i-1] <= 'z' {
+					add(part[start:i])
+					start = i
+				}
+			}
+			if start > 0 && start < len(part) {
+				add(part[start:])
+			}
+		}
+	}
+	return terms
+}
+
 func (idx projectIndex) relevant(query string, limit int) string {
-	terms := searchTerms.FindAllString(strings.ToLower(query), 64)
+	terms := extractRankedQueryTerms(query)
+	if len(terms) == 0 {
+		return ""
+	}
+	lowerQuery := strings.ToLower(query)
 	type ranked struct {
 		score int
 		label string
@@ -214,15 +250,18 @@ func (idx projectIndex) relevant(query string, limit int) string {
 	var hits []ranked
 	rank := func(label, name, path string) {
 		score := 0
-		name = strings.ToLower(name)
-		path = strings.ToLower(path)
+		nameLower := strings.ToLower(name)
+		pathLower := strings.ToLower(path)
+		if len(pathLower) >= 5 && strings.Contains(lowerQuery, pathLower) {
+			score += 35
+		}
 		for _, term := range terms {
 			switch {
-			case term == name:
+			case term == nameLower:
 				score += 20
-			case strings.Contains(name, term):
+			case strings.Contains(nameLower, term):
 				score += 5
-			case strings.Contains(path, term):
+			case strings.Contains(pathLower, term):
 				score++
 			}
 		}
