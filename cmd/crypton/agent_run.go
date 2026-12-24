@@ -41,6 +41,7 @@ type agentRun struct {
 	turnRollbacks  *turnRollbackStore
 	ledger         *turnLedger
 	fileTracker    *turnFileTracker
+	subagents      *subagentDispatcher
 	policy         EngagementPolicy
 	root           string
 	allowed        map[string]bool
@@ -107,6 +108,9 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		target, _ = args["id"].(string)
 	} else if name == "glob_files" {
 		target, _ = args["pattern"].(string)
+	} else if name == "spawn_subagent" {
+		role, _ := args["role"].(string)
+		target = strings.TrimSpace(role)
 	}
 	canUndo := false
 	finish := func(text, summary string, failed, rejected bool, sources []WebSource) agentMessage {
@@ -201,6 +205,13 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 			"steps":       steps,
 		})
 		return finish(formatPlanDigest(steps), fmt.Sprintf("Plan (%d steps)", len(steps)), false, false, nil)
+	}
+	if name == "spawn_subagent" {
+		role, _ := args["role"].(string)
+		taskText, _ := args["task"].(string)
+		start(role + ": " + taskText)
+		txt, sum := a.subagents.run(ctx, role, taskText)
+		return finish(txt, sum, strings.HasPrefix(txt, "Error:"), false, nil)
 	}
 	if name == "find_symbol" {
 		q, _ := args["query"].(string)

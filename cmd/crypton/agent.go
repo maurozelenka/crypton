@@ -1009,6 +1009,10 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		fileMap := renderBudgetedFileTree(idx.Files, 1800)
 		activeTools = append(activeTools, projectTool("find_symbol", "Find project declarations and paths by name. Read matching lines before editing.", map[string]any{"query": map[string]string{"type": "string"}}, "query"))
 		allowed["find_symbol"] = true
+		if !body.internal {
+			activeTools = append(activeTools, spawnSubagentToolDef())
+			allowed["spawn_subagent"] = true
+		}
 		if body.internal {
 			filtered := []map[string]any{}
 			allowed = map[string]bool{}
@@ -1208,6 +1212,10 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 	loopGuard := newAgentLoopGuard()
 	ledger := newTurnLedger()
 	fileTracker := newTurnFileTracker()
+	var subagentDisp *subagentDispatcher
+	if !body.internal && workspacePath != "" {
+		subagentDisp = newSubagentDispatcher(s, r, body, activePolicy)
+	}
 	autoVerifyRan := false
 	streamRecoveries := 0
 	if !body.internal {
@@ -1752,6 +1760,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			turnRollbacks:  &s.turnRollbacks,
 			ledger:         ledger,
 			fileTracker:    fileTracker,
+			subagents:      subagentDisp,
 			policy:         activePolicy,
 			root:           workspacePath,
 			allowed:        allowed,

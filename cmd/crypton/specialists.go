@@ -11,9 +11,11 @@ import (
 )
 
 var specialties = map[string]string{
-	"developer": "Design a minimal implementation. Identify exact files, symbols, dependencies and interfaces, with concrete code suggestions.",
-	"reviewer":  "Independently review relevant code for correctness, regressions and data loss. Rank findings by impact and cite paths and lines.",
-	"tester":    "Design reproducible checks. Identify real test commands and specific edge cases, expected outcomes and missing coverage.",
+	"developer":        "Design a minimal implementation. Identify exact files, symbols, dependencies and interfaces, with concrete code suggestions.",
+	"reviewer":         "Independently review relevant code for correctness, regressions and data loss. Rank findings by impact and cite paths and lines.",
+	"tester":           "Design reproducible checks. Identify real test commands and specific edge cases, expected outcomes and missing coverage.",
+	"security_auditor": "Perform a defensive security audit of the codebase (OWASP Top 10, CWE, auth/authz boundaries, input validation, secret hygiene, and configuration hardening). Cite exact file paths, line numbers, severity, and concrete remediation steps.",
+	"explorer":         "Map the relevant architecture, entrypoints, call graph, and key data structures quickly. Cite exact file paths and line numbers.",
 }
 
 func projectTool(name, desc string, props map[string]any, required ...string) map[string]any {
@@ -72,7 +74,7 @@ func (s *Server) specialist(r *http.Request, parent agentRequest, role, task str
 	child := agentRequest{
 		Model: parent.Model, Provider: parent.Provider, BaseURL: parent.BaseURL, APIKey: parent.APIKey,
 		ThinkingLevel: "off", NumCtx: parent.NumCtx, WorkspacePath: parent.WorkspacePath, Mode: "plan",
-		MaxSteps: 3, Memory: parent.Memory, internal: true,
+		MaxSteps: 4, Memory: parent.Memory, Policy: parent.Policy, internal: true,
 		System:   "You are the " + role + ". " + description + " Inspect files if needed. Return a concise report under 350 words. Do not claim to have changed files or run commands.",
 		Messages: []incomingMessage{{Role: "user", Content: task}},
 	}
