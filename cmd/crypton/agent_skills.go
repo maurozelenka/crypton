@@ -53,6 +53,25 @@ var builtinAgentSkills = []agentSkill{
 3. Run the relevant unit/integration test suite via run_command (or verify syntax checks) and confirm zero regressions.
 4. Update any linked security finding status from open -> patched -> verified once tests pass.`,
 	},
+	{
+		Name:        "blue-hardening-audit",
+		Description: "Defensive hardening checklist for HTTP headers, auth/sessions, Docker containers, CI/CD, and least privilege.",
+		Source:      "builtin",
+		Body: `# Blue Team Hardening Playbook
+1. Inspect HTTP server setup, middleware, CORS, CSP, cookie flags (HttpOnly, Secure, SameSite), and rate limiting.
+2. Inspect containers and deployment manifests: non-root user, read-only rootfs, minimal base images, dropped capabilities, no exposed debug ports.
+3. Verify secrets management: no hardcoded credentials, strict file permissions, safe environment variable handling.
+4. Propose concrete minimal diffs and verify with tests.`,
+	},
+	{
+		Name:        "detection-rules-and-triage",
+		Description: "Write or review Sigma/YARA/WAF detection rules and triage local application, auth, or access logs.",
+		Source:      "builtin",
+		Body: `# Detection Engineering & Log Triage Playbook
+1. Identify the attacker behavior or anomaly pattern (MITRE ATT&CK technique, auth brute force, path traversal, SSRF, suspicious process spawn).
+2. Draft precise, low-false-positive detection logic (Sigma YAML, YARA rule, WAF/rate-limit rule, or structured log query) with clear metadata and test cases.
+3. When triaging logs, correlate timestamps, source IPs, user/session IDs, status codes, and root-cause code paths.`,
+	},
 }
 
 func parseSkillMarkdown(fallbackName, source, raw string) agentSkill {

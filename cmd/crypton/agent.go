@@ -939,8 +939,9 @@ type agentRequest struct {
 	System        string            `json:"system"`
 	NumCtx        int               `json:"numCtx"`
 	MaxSteps      int               `json:"maxSteps"`
-	Mode          string            `json:"mode"`
-	WorkspacePath string            `json:"workspacePath"`
+	Mode           string              `json:"mode"`
+	Profile        string              `json:"profile,omitempty"`
+	WorkspacePath  string              `json:"workspacePath"`
 	ApprovalMode  string            `json:"approvalMode"`
 	Provider      string            `json:"provider"`
 	BaseURL       string            `json:"baseUrl"`
@@ -1136,8 +1137,10 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		workspaceHint = strings.TrimSpace(workspaceHint + "\n" + notice)
 	}
 
+	activeProfile := resolveAgentProfile(body.Profile)
 	agentSys := strings.TrimSpace(strings.Join([]string{
 		"You are Crypton Agent, a coding and research assistant. Use only the available tools.",
+		activeProfile.SystemGuidance,
 		workspaceHint,
 		"Use tools whenever current facts, URLs, local project files, or exact math are needed. You may call multiple tools across steps before giving a concise, well-cited final answer. Never use emojis.",
 		body.System,
