@@ -821,22 +821,83 @@ func (e *NativeEngine) findGGUFPath(modelName string) (string, error) {
 	return "", fmt.Errorf("model %q is not installed locally — click Install in Models", modelName)
 }
 
+func deleteModelInDir(dir, modelName string, unloadIfLoaded func(path string) error) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("model %q not installed", modelName)
+	}
+	target := strings.TrimSpace(modelName)
+
+	// 1. Check imported external model links first: remove ONLY the .link.json metadata,
+	// never deleting the user's external .gguf file stored outside Crypton's models folder.
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".link.json") {
+			continue
+		}
+		linkPath := filepath.Join(dir, entry.Name())
+		raw, rerr := os.ReadFile(linkPath)
+		if rerr != nil {
+			continue
+		}
+		var meta nativeModelMeta
+		if json.Unmarshal(raw, &meta) != nil {
+			continue
+		}
+		if strings.EqualFold(meta.Name, target) {
+			if meta.ExternalPath != "" && unloadIfLoaded != nil {
+				if err := unloadIfLoaded(meta.ExternalPath); err != nil {
+					return err
+				}
+			}
+			return os.Remove(linkPath)
+		}
+	}
+
+	// 2. Crypton-managed GGUF inside models dir: unload if active and delete model + sidecars.
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".gguf") {
+			continue
+		}
+		fullPath := filepath.Join(dir, entry.Name())
+		matched := strings.EqualFold(entry.Name(), target) || strings.EqualFold(strings.TrimSuffix(entry.Name(), ".gguf"), target)
+		if !matched {
+			if raw, rerr := os.ReadFile(fullPath + ".meta.json"); rerr == nil {
+				var meta nativeModelMeta
+				if json.Unmarshal(raw, &meta) == nil && strings.EqualFold(meta.Name, target) {
+					matched = true
+				}
+			}
+		}
+		if matched {
+			if unloadIfLoaded != nil {
+				if err := unloadIfLoaded(fullPath); err != nil {
+					return err
+				}
+			}
+			_ = os.Remove(fullPath + ".meta.json")
+			_ = os.Remove(fullPath + ".part")
+			return os.Remove(fullPath)
+		}
+	}
+	return fmt.Errorf("model %q is not installed locally", modelName)
+}
+
 func (e *NativeEngine) DeleteModel(modelName string) error {
-	ggufPath, err := e.findGGUFPath(modelName)
+	dir, err := cryptonModelsDir()
 	if err != nil {
 		return err
 	}
-	e.mu.Lock()
-	if e.loadedPath == ggufPath {
-		if e.users > 0 {
-			e.mu.Unlock()
-			return fmt.Errorf("model is currently in use")
+	return deleteModelInDir(dir, modelName, func(ggufPath string) error {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if e.loadedPath == ggufPath {
+			if e.users > 0 {
+				return fmt.Errorf("model is currently in use")
+			}
+			e.stopLocked()
 		}
-		e.stopLocked()
-	}
-	e.mu.Unlock()
-	_ = os.Remove(ggufPath + ".meta.json")
-	return os.Remove(ggufPath)
+		return nil
+	})
 }
 
 // scanGGUFChatTemplate inspects the GGUF metadata header for poisoned chat_template prompt/shell injections

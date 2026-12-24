@@ -675,7 +675,7 @@ func executeAgentTool(ctx context.Context, workspacePath, name string, args map[
 		q, _ := args["query"].(string)
 		include, _ := args["include"].(string)
 		isRegex, _ := args["regex"].(bool)
-		txt, sum := workspaceSearchFilesFiltered(workspacePath, q, include, isRegex)
+		txt, sum := workspaceSearchFilesContext(ctx, workspacePath, q, include, isRegex)
 		return txt, sum, nil
 
 	case "git_status":

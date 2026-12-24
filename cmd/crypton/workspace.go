@@ -161,6 +161,10 @@ func workspaceSearchFiles(root, query string) (string, string) {
 }
 
 func workspaceSearchFilesFiltered(root, query, include string, isRegex bool) (string, string) {
+	return workspaceSearchFilesContext(context.Background(), root, query, include, isRegex)
+}
+
+func workspaceSearchFilesContext(ctx context.Context, root, query, include string, isRegex bool) (string, string) {
 	rawQuery := strings.TrimSpace(query)
 	if rawQuery == "" {
 		return "Error: empty search query", "Empty query"
@@ -190,13 +194,17 @@ func workspaceSearchFilesFiltered(root, query, include string, isRegex bool) (st
 	const maxMatches = 40
 
 	_ = filepath.WalkDir(absRoot, func(path string, d os.DirEntry, walkErr error) error {
+		if ctx != nil && ctx.Err() != nil {
+			return filepath.SkipAll
+		}
 		if walkErr != nil || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		rel, _ := filepath.Rel(absRoot, path)
 		relSlash := filepath.ToSlash(rel)
 		if d.IsDir() {
-			if path != absRoot && (skipDirs[d.Name()] || gi.Match(relSlash, true)) {
+			name := d.Name()
+			if path != absRoot && (skipDirs[name] || name == "vendor" || name == ".cache" || name == "coverage" || gi.Match(relSlash, true)) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -222,6 +230,9 @@ func workspaceSearchFilesFiltered(root, query, include string, isRegex bool) (st
 		jobsList = append(jobsList, searchJob{absPath: path, relSlash: relSlash})
 		return nil
 	})
+	if ctx != nil && ctx.Err() != nil {
+		return "Error: search cancelled", "Cancelled"
+	}
 
 	type searchHit struct {
 		rel  string
@@ -249,6 +260,9 @@ func workspaceSearchFilesFiltered(root, query, include string, isRegex bool) (st
 		go func() {
 			defer wg.Done()
 			for j := range jobCh {
+				if ctx != nil && ctx.Err() != nil {
+					return
+				}
 				hitMu.Lock()
 				full := len(hits) >= maxMatches*2
 				hitMu.Unlock()
@@ -259,6 +273,20 @@ func workspaceSearchFilesFiltered(root, query, include string, isRegex bool) (st
 				if err != nil {
 					continue
 				}
+				var probe [512]byte
+				pn, _ := f.Read(probe[:])
+				isBin := false
+				for i := 0; i < pn; i++ {
+					if probe[i] == 0 {
+						isBin = true
+						break
+					}
+				}
+				if isBin {
+					_ = f.Close()
+					continue
+				}
+				_, _ = f.Seek(0, 0)
 				scanner := bufio.NewScanner(f)
 				scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
 				lineNo := 0
@@ -481,6 +509,8 @@ func (s *Server) handleWorkspaceClone(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		cloneURL := fmt.Sprintf("https://github.com/%s/%s.git", owner, repo)
 		cmd := exec.CommandContext(ctx, "git", "clone", "--depth", "1", cloneURL, dest)
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		hideCmdWindow(cmd)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			sendJSON(w, http.StatusBadGateway, map[string]string{"error": "git clone failed: " + strings.TrimSpace(string(out))})

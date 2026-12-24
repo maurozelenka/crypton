@@ -25,6 +25,7 @@ func stripANSIEscapes(s string) string {
 
 type liveOutput struct {
 	mu        sync.Mutex
+	capture   *terminalOutput
 	emit      func(string)
 	carry     []byte
 	remaining int
@@ -37,6 +38,11 @@ func (out *liveOutput) Write(p []byte) (int, error) {
 	}
 	out.mu.Lock()
 	defer out.mu.Unlock()
+	// Always feed the bounded head+tail summary buffer even after live SSE chunk
+	// streaming reaches its display cap, so trailing build/test errors are never lost.
+	if out.capture != nil && len(p) > 0 {
+		_, _ = out.capture.Write(p)
+	}
 	if out.remaining <= 0 {
 		return len(p), nil
 	}
@@ -52,11 +58,11 @@ func (out *liveOutput) Write(p []byte) (int, error) {
 			break
 		}
 	}
-	if cut > 0 {
+	if cut > 0 && out.emit != nil {
 		out.emit(string(chunk[:cut]))
 	}
 	out.carry = append([]byte(nil), chunk[cut:]...)
-	if out.remaining == 0 {
+	if out.remaining == 0 && out.emit != nil {
 		out.emit("\n[Live output limit reached]\n")
 	}
 	return len(p), nil
@@ -66,7 +72,9 @@ func (out *liveOutput) flushCarry() {
 	out.mu.Lock()
 	defer out.mu.Unlock()
 	if len(out.carry) > 0 {
-		out.emit(string(out.carry))
+		if out.emit != nil {
+			out.emit(string(out.carry))
+		}
 		out.carry = nil
 	}
 }
@@ -158,16 +166,12 @@ func runLiveCommandWithTimeouts(
 
 	var summary terminalOutput
 	stream := liveOutput{
+		capture:   &summary,
 		remaining: 256 << 10,
 		onChunk: func() {
 			lastActivity.Store(time.Now().UnixNano())
 		},
-		emit: func(s string) {
-			_, _ = summary.Write([]byte(s))
-			if emit != nil {
-				emit(s)
-			}
-		},
+		emit: emit,
 	}
 	cmd.Stdout = &stream
 	cmd.Stderr = &stream
