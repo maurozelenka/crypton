@@ -1188,7 +1188,7 @@ func (t *tailBuffer) String() string {
 func (s *Server) streamCLIProvider(
 	w http.ResponseWriter,
 	r *http.Request,
-	provider, model, system, thinkingLevel, approvalMode, mode, workspacePath, cliSessionID string,
+	provider, model, system, thinkingLevel, approvalMode, mode, workspacePath, cliSessionID, threadID string,
 	messages []incomingMessage,
 	cliPaths ...map[string]string,
 ) {
@@ -1230,6 +1230,9 @@ func (s *Server) streamCLIProvider(
 		return
 	}
 
+	if strings.TrimSpace(cliSessionID) == "" && strings.TrimSpace(threadID) != "" {
+		cliSessionID = defaultCLISessions.get(provider, threadID)
+	}
 	resuming := strings.TrimSpace(cliSessionID) != "" && (provider == "antigravity-cli" || provider == "claude-cli" || provider == "codex-cli")
 	prompt := buildCLIConversationPrompt(system, messages)
 	if resuming && len(messages) > 0 {
@@ -1358,6 +1361,9 @@ func (s *Server) streamCLIProvider(
 		if emittedSessionID == "" {
 			if sid := extractCLISessionID(provider, line); sid != "" {
 				emittedSessionID = sid
+				if strings.TrimSpace(threadID) != "" {
+					defaultCLISessions.put(provider, threadID, workspacePath, sid)
+				}
 				emitSSE(w, flusher, map[string]any{
 					"cli_session_id": sid,
 					"cli_provider":   provider,

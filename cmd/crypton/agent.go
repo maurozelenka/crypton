@@ -143,6 +143,29 @@ var workspaceAgentTools = []map[string]any{
 	{
 		"type": "function",
 		"function": map[string]any{
+			"name":        "explore_codebase",
+			"description": "Fast parallel codebase explorer. Ranks the most relevant files by path, symbol, and content matches with line-numbered snippets in a single step. Prefer this first before calling read_file repeatedly.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{
+						"type":        "string",
+						"description": "Keywords, symbol names, or feature description to locate in the project",
+					},
+					"max_files": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     20,
+						"description": "Maximum ranked files to return (default 8)",
+					},
+				},
+				"required": []string{"query"},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
 			"name":        "list_files",
 			"description": "List files inside the user's selected local project folder (read-only).",
 			"parameters": map[string]any{
@@ -448,6 +471,12 @@ func executeAgentTool(ctx context.Context, workspacePath, name string, args map[
 		txt, sum := readSourceRange(workspacePath, rel, int(start), int(end))
 		return txt, sum, nil
 
+	case "explore_codebase":
+		q, _ := args["query"].(string)
+		maxF, _ := args["max_files"].(float64)
+		txt, sum := exploreCodebase(ctx, workspacePath, q, int(maxF))
+		return txt, sum, nil
+
 	case "search_files":
 		if strings.TrimSpace(workspacePath) == "" {
 			return "No local project folder is currently selected.", "No folder", nil
@@ -584,6 +613,7 @@ type agentRequest struct {
 	APIKey        string            `json:"apiKey"`
 	ThinkingLevel  string            `json:"thinkingLevel"`
 	CLISessionID   string            `json:"cliSessionId"`
+	ThreadID       string            `json:"threadId"`
 	CLIPaths       map[string]string `json:"cliPaths"`
 	AutoVerify     bool              `json:"autoVerify"`
 	AutoCheckpoint *bool             `json:"autoCheckpoint"`
@@ -637,35 +667,7 @@ func parseInlineToolCalls(content string, allowed map[string]bool, step int) (st
 }
 
 func compactAgentConvo(convo []agentMessage, numCtx int) []agentMessage {
-	if numCtx <= 0 {
-		numCtx = 8192
-	}
-	budgetChars := int(float64(numCtx) * 4.0 * 0.65)
-	if budgetChars < 4000 {
-		budgetChars = 4000
-	}
-	totalChars := 0
-	for _, m := range convo {
-		totalChars += len(m.Content)
-	}
-	if totalChars <= budgetChars {
-		return convo
-	}
-	cutoff := len(convo) - 4
-	if cutoff <= 1 {
-		return convo
-	}
-	out := make([]agentMessage, len(convo))
-	copy(out, convo)
-	for i := 1; i < cutoff && totalChars > budgetChars; i++ {
-		if out[i].Role != "tool" || len(out[i].Content) <= 700 {
-			continue
-		}
-		origLen := len(out[i].Content)
-		trimmed := out[i].Content[:600] + fmt.Sprintf("\n... [trimmed %d chars from earlier step; re-read if needed]", origLen-600)
-		totalChars -= origLen - len(trimmed)
-		out[i].Content = trimmed
-	}
+	out, _ := pruneAndCompactAgentConvo(convo, numCtx)
 	return out
 }
 
@@ -684,7 +686,7 @@ func (s *Server) handleAgent(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequest) {
 	if isCLIProvider(body.Provider) {
-		s.streamCLIProvider(w, r, body.Provider, body.Model, body.System, body.ThinkingLevel, body.ApprovalMode, body.Mode, body.WorkspacePath, body.CLISessionID, body.Messages, body.CLIPaths)
+		s.streamCLIProvider(w, r, body.Provider, body.Model, body.System, body.ThinkingLevel, body.ApprovalMode, body.Mode, body.WorkspacePath, body.CLISessionID, body.ThreadID, body.Messages, body.CLIPaths)
 		return
 	}
 	if body.Mode != "" && body.Mode != "agent" && body.Mode != "plan" {
@@ -737,7 +739,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			for _, tool := range activeTools {
 				name := tool["function"].(map[string]any)["name"].(string)
 				switch name {
-				case "find_symbol", "read_file", "search_files", "list_files":
+				case "explore_codebase", "find_symbol", "read_file", "search_files", "list_files":
 					filtered = append(filtered, tool)
 					allowed[name] = true
 				}
@@ -887,10 +889,34 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		effectiveCtx = 8192
 	}
 	seenReadCalls := map[string]int{}
+	loopGuard := newAgentLoopGuard()
+	ledger := newTurnLedger()
+	defer func() {
+		if ev := ledger.summaryEvent(); ev != nil {
+			emitMu.Lock()
+			emitSSE(w, flusher, ev)
+			emitMu.Unlock()
+		}
+	}()
 
 	for step := 1; step <= maxSteps; step++ {
 		if step > 1 && autoCompact {
-			convo = compactAgentConvo(convo, effectiveCtx)
+			var cStats compactStats
+			convo, cStats = pruneAndCompactAgentConvo(convo, effectiveCtx)
+			if cStats.SavedChars > 0 {
+				ledger.recordCompaction(cStats.SavedChars)
+			}
+			if cStats.SavedChars > 0 && (cStats.CompactedMessages > 0 || cStats.DeduplicatedReads > 0 || cStats.TrimmedTools > 0) {
+				emitMu.Lock()
+				emitSSE(w, flusher, map[string]any{
+					"agent_event":       "context_compacted",
+					"savedChars":        cStats.SavedChars,
+					"deduplicatedReads": cStats.DeduplicatedReads,
+					"trimmedTools":      cStats.TrimmedTools,
+					"compactedMessages": cStats.CompactedMessages,
+				})
+				emitMu.Unlock()
+			}
 		}
 		var stepContent, stepThinking string
 		var stepToolCalls []ollamaToolReq
@@ -1326,10 +1352,15 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			flusher:        flusher,
 		}
 		execTool := func(call ollamaToolReq) agentMessage {
+			canonBytes, _ := json.Marshal(call.Function.Arguments)
+			canonArgs := string(canonBytes)
+			if blockedMsg, blocked := loopGuard.checkBefore(call.Function.Name, canonArgs); blocked {
+				ledger.recordTool(call.Function.Name, call.Function.Arguments, blockedMsg)
+				return agentMessage{Role: "tool", ToolCallID: call.ID, Content: blockedMsg}
+			}
 			isMutating := needsApproval(call.Function.Name) || enabledMCP[call.Function.Name] != ""
 			if !isMutating {
-				canonArgs, _ := json.Marshal(call.Function.Arguments)
-				key := call.Function.Name + ":" + string(canonArgs)
+				key := call.Function.Name + ":" + canonArgs
 				emitMu.Lock()
 				prevStep, dup := seenReadCalls[key]
 				if !dup {
@@ -1345,6 +1376,10 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				}
 			}
 			msg := run.call(r.Context(), call)
+			ledger.recordTool(call.Function.Name, call.Function.Arguments, msg.Content)
+			if hint := loopGuard.recordResult(call.Function.Name, canonArgs, msg.Content); hint != "" {
+				msg.Content += hint
+			}
 			if isMutating && !strings.HasPrefix(msg.Content, "Error:") && !strings.HasPrefix(msg.Content, "Rejected") {
 				emitMu.Lock()
 				clear(seenReadCalls)
@@ -1352,38 +1387,14 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			}
 			return msg
 		}
-		allReadOnly := len(stepToolCalls) > 1
-		if allReadOnly {
-			for _, tc := range stepToolCalls {
-				if needsApproval(tc.Function.Name) || enabledMCP[tc.Function.Name] != "" {
-					allReadOnly = false
-					break
-				}
-			}
+		isParallelSafe := func(tc ollamaToolReq) bool {
+			return !needsApproval(tc.Function.Name) && enabledMCP[tc.Function.Name] == ""
 		}
-		if allReadOnly {
-			results := make([]agentMessage, len(stepToolCalls))
-			var wg sync.WaitGroup
-			for i, tc := range stepToolCalls {
-				wg.Add(1)
-				go func(idx int, call ollamaToolReq) {
-					defer wg.Done()
-					results[idx] = execTool(call)
-				}(i, tc)
-			}
-			wg.Wait()
-			if r.Context().Err() != nil {
-				return
-			}
-			convo = append(convo, results...)
-		} else {
-			for _, tc := range stepToolCalls {
-				if r.Context().Err() != nil {
-					return
-				}
-				convo = append(convo, execTool(tc))
-			}
+		batchResults, ok := executeToolBatches(r.Context(), stepToolCalls, isParallelSafe, execTool)
+		if !ok {
+			return
 		}
+		convo = append(convo, batchResults...)
 	}
 
 	// If maxSteps hit, stream a final synthesis without tools

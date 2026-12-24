@@ -349,6 +349,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		ApprovalMode  string            `json:"approvalMode"`
 		Mode          string            `json:"mode"`
 		CLISessionID  string            `json:"cliSessionId"`
+		ThreadID      string            `json:"threadId"`
 		CLIPaths      map[string]string `json:"cliPaths"`
 	}
 	if err := readJSONBody(r, &body); err != nil || strings.TrimSpace(body.Model) == "" || body.Messages == nil {
@@ -375,7 +376,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isCLIProvider(body.Provider) {
-		s.streamCLIProvider(w, r, body.Provider, body.Model, body.System, body.ThinkingLevel, body.ApprovalMode, body.Mode, body.WorkspacePath, body.CLISessionID, body.Messages, body.CLIPaths)
+		s.streamCLIProvider(w, r, body.Provider, body.Model, body.System, body.ThinkingLevel, body.ApprovalMode, body.Mode, body.WorkspacePath, body.CLISessionID, body.ThreadID, body.Messages, body.CLIPaths)
 		return
 	}
 
