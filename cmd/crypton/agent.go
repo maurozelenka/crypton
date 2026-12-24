@@ -638,7 +638,7 @@ func parseInlineToolCalls(content string, allowed map[string]bool, step int) (st
 			Arguments map[string]any `json:"arguments"`
 			Args      map[string]any `json:"args"`
 		}
-		if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
+		if err := repairAndUnmarshalJSON(rawJSON, &parsed); err != nil {
 			continue
 		}
 		name := strings.TrimSpace(parsed.Name)
@@ -1128,7 +1128,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 					continue
 				}
 				var parsedArgs map[string]any
-				if acc.args.Len() > 0 && json.Unmarshal([]byte(acc.args.String()), &parsedArgs) != nil {
+				if acc.args.Len() > 0 && repairAndUnmarshalJSON(acc.args.String(), &parsedArgs) != nil {
 					emitSSE(w, flusher, map[string]any{"message": map[string]string{"content": "Invalid tool arguments. No tools were run for this step."}, "done": true})
 					return
 				}

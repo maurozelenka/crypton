@@ -37,6 +37,11 @@ func inspectSource(root, path string) (*fileProposal, error) {
 	if !info.Mode().IsRegular() || info.Size() > maxSourceBytes {
 		return nil, fmt.Errorf("expected a regular text file up to 4 MiB")
 	}
+	modNano := info.ModTime().UnixNano()
+	if cached, ok := defaultSourceCache.get(target, modNano, info.Size()); ok {
+		p.exists, p.mode, p.before = true, info.Mode().Perm(), cached
+		return p, nil
+	}
 	f, err := os.Open(target)
 	if err != nil {
 		return nil, err
@@ -49,7 +54,9 @@ func inspectSource(root, path string) (*fileProposal, error) {
 	if len(b) > maxSourceBytes || !utf8.Valid(b) || strings.ContainsRune(string(b), 0) {
 		return nil, fmt.Errorf("expected UTF-8 text up to 4 MiB")
 	}
-	p.exists, p.mode, p.before = true, info.Mode().Perm(), string(b)
+	content := string(b)
+	defaultSourceCache.put(target, modNano, info.Size(), content)
+	p.exists, p.mode, p.before = true, info.Mode().Perm(), content
 	return p, nil
 }
 
