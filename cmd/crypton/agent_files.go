@@ -90,21 +90,7 @@ func proposeFile(root, tool string, args map[string]any) (*fileProposal, error) 
 		if !matched {
 			hint := ""
 			if !ambiguous {
-				firstLine := ""
-				for _, l := range strings.Split(old, "\n") {
-					if t := strings.TrimSpace(l); t != "" {
-						firstLine = t
-						break
-					}
-				}
-				if firstLine != "" {
-					for i, l := range strings.Split(p.before, "\n") {
-						if strings.TrimSpace(l) == firstLine {
-							hint = fmt.Sprintf(" (hint: similar line near line %d — call read_file around that line)", i+1)
-							break
-						}
-					}
-				}
+				hint = nearestLineHint(p.before, old)
 			}
 			return nil, fmt.Errorf("old_text must match exactly once. Read the file and include unique surrounding lines%s", hint)
 		}
@@ -140,21 +126,7 @@ func proposeFile(root, tool string, args map[string]any) (*fileProposal, error) 
 			if !matched {
 				hint := ""
 				if !ambiguous {
-					firstLine := ""
-					for _, l := range strings.Split(old, "\n") {
-						if t := strings.TrimSpace(l); t != "" {
-							firstLine = t
-							break
-						}
-					}
-					if firstLine != "" {
-						for li, l := range strings.Split(working, "\n") {
-							if strings.TrimSpace(l) == firstLine {
-								hint = fmt.Sprintf(" (hint: similar line near line %d — call read_file around that line)", li+1)
-								break
-							}
-						}
-					}
+					hint = nearestLineHint(working, old)
 				}
 				return nil, fmt.Errorf("edit #%d: old_text must match exactly once. Read the file and include unique surrounding lines%s", i+1, hint)
 			}
@@ -175,6 +147,64 @@ func proposeFile(root, tool string, args map[string]any) (*fileProposal, error) 
 
 func windowsLines(s string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\n", "\r\n")
+}
+
+// nearestLineHint locates the closest matching line in content for a failed edit_file,
+// multi_edit, or patch_files block so the model can jump straight to the right line range.
+func nearestLineHint(content, oldText string) string {
+	oldLines := strings.Split(oldText, "\n")
+	firstLine := ""
+	longestLine := ""
+	for _, l := range oldLines {
+		t := strings.TrimSpace(l)
+		if t == "" {
+			continue
+		}
+		if firstLine == "" {
+			firstLine = t
+		}
+		if len(t) > len(longestLine) {
+			longestLine = t
+		}
+	}
+	if firstLine == "" {
+		return ""
+	}
+	contentLines := strings.Split(content, "\n")
+	// Pass 1: exact trimmed match on first non-empty line or longest distinctive line.
+	for _, anchor := range []string{firstLine, longestLine} {
+		if anchor == "" {
+			continue
+		}
+		for i, l := range contentLines {
+			if strings.TrimSpace(l) == anchor {
+				return fmt.Sprintf(" (hint: similar line near line %d; call read_file around that line)", i+1)
+			}
+		}
+	}
+	// Pass 2: token overlap fallback when line 1 had a minor typo.
+	tokens := tokenizeExplorerQuery(longestLine)
+	if len(tokens) < 2 {
+		return ""
+	}
+	bestLine, bestScore := -1, 1
+	for i, l := range contentLines {
+		lower := strings.ToLower(l)
+		score := 0
+		for _, tok := range tokens {
+			if strings.Contains(lower, tok) {
+				score++
+			}
+		}
+		if score > bestScore {
+			bestScore = score
+			bestLine = i + 1
+		}
+	}
+	if bestLine > 0 {
+		return fmt.Sprintf(" (hint: closest matching line near line %d; call read_file around that line)", bestLine)
+	}
+	return ""
 }
 
 // Trim only identical edges. Reorders, repeated lines and trailing newlines stay visible.

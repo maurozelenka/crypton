@@ -69,42 +69,69 @@ func (g *agentLoopGuard) recordResult(toolName, canonArgs, output string) string
 	return ""
 }
 
+type toolMetric struct {
+	Calls   int   `json:"calls"`
+	Errors  int   `json:"errors"`
+	TotalMs int64 `json:"totalMs"`
+	AvgMs   int64 `json:"avgMs"`
+}
+
 // turnLedger tracks structured per-turn state (modified files, tools run, failures, compaction savings)
 // inspired by T3 Code's projection store.
 type turnLedger struct {
-	mu             sync.Mutex
-	startedAt      time.Time
-	filesModified    []string
-	fileSet          map[string]bool
-	plan             []planStep
-	toolsRun         int
-	commandsRun      int
-	failedTools      int
-	compactedChars   int
-	verifiedAfterEd  bool
+	mu              sync.Mutex
+	startedAt       time.Time
+	filesModified   []string
+	fileSet         map[string]bool
+	plan            []planStep
+	toolMetrics     map[string]toolMetric
+	toolsRun        int
+	commandsRun     int
+	failedTools     int
+	compactedChars  int
+	verifiedAfterEd bool
 }
 
 func newTurnLedger() *turnLedger {
 	return &turnLedger{
-		startedAt: time.Now(),
-		fileSet:   make(map[string]bool),
+		startedAt:   time.Now(),
+		fileSet:     make(map[string]bool),
+		toolMetrics: make(map[string]toolMetric),
 	}
 }
 
 func (l *turnLedger) recordTool(name string, args map[string]any, output string) {
+	l.recordToolTimed(name, args, output, 0)
+}
+
+func (l *turnLedger) recordToolTimed(name string, args map[string]any, output string, durationMs int64) {
 	if l == nil {
 		return
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.toolsRun++
+	failed := isToolFailure(output)
+	if name != "" {
+		if l.toolMetrics == nil {
+			l.toolMetrics = make(map[string]toolMetric)
+		}
+		m := l.toolMetrics[name]
+		m.Calls++
+		if failed {
+			m.Errors++
+		}
+		if durationMs > 0 {
+			m.TotalMs += durationMs
+		}
+		l.toolMetrics[name] = m
+	}
 	if name == "run_command" {
 		l.commandsRun++
-		if !isToolFailure(output) {
+		if !failed {
 			l.verifiedAfterEd = true
 		}
 	}
-	failed := isToolFailure(output)
 	if failed {
 		l.failedTools++
 		return

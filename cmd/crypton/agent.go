@@ -1623,12 +1623,12 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 						emitMu.Unlock()
 					})
 					vFailed := vSummary != "Exit 0"
-					ledger.recordTool("run_command", map[string]any{"command": verifyCmd}, func() string {
+					ledger.recordToolTimed("run_command", map[string]any{"command": verifyCmd}, func() string {
 						if vFailed {
 							return "Error: " + vSummary
 						}
 						return vOut
-					}())
+					}(), time.Since(vStart).Milliseconds())
 					emitMu.Lock()
 					emitSSE(w, flusher, map[string]any{
 						"agent_event": "tool_result",
@@ -1744,8 +1744,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 					}
 				}
 			}
+			toolStart := time.Now()
 			msg := run.call(r.Context(), call)
-			ledger.recordTool(call.Function.Name, call.Function.Arguments, msg.Content)
+			ledger.recordToolTimed(call.Function.Name, call.Function.Arguments, msg.Content, time.Since(toolStart).Milliseconds())
 			if hint := loopGuard.recordResult(call.Function.Name, canonArgs, msg.Content); hint != "" {
 				msg.Content += hint
 			}

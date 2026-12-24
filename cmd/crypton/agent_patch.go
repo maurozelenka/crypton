@@ -61,7 +61,7 @@ func proposePatchFiles(root string, args map[string]any) (*patchBundle, error) {
 		}
 		updated, matched, ambiguous := locateAndApplyEdit(working, oldApply, newApply)
 		if !matched {
-			reason := "old_text not found"
+			reason := "old_text not found" + nearestLineHint(working, oldApply)
 			if ambiguous {
 				reason = "old_text matched multiple locations"
 			}

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -1330,6 +1331,12 @@ func (s *Server) streamCLIProvider(
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
 
+	var cliNonce [6]byte
+	_, _ = rand.Read(cliNonce[:])
+	cliTurnID := fmt.Sprintf("cli-%x", cliNonce)
+	defaultRunRegistry.register(cliTurnID, threadID, workspacePath, model, provider, cancel)
+	defer defaultRunRegistry.finish(cliTurnID)
+
 	cmd := exec.CommandContext(ctx, bin, args...)
 	if strings.TrimSpace(workspacePath) != "" {
 		if absRoot, err := safeWorkspacePath(workspacePath, ""); err == nil {
@@ -1360,6 +1367,16 @@ func (s *Server) streamCLIProvider(
 	}
 	setSSEHeaders(w)
 
+	var cliEmitMu sync.Mutex
+	stopKeepalive := startSSEKeepalive(ctx, w, flusher, &cliEmitMu, 15*time.Second)
+	defer stopKeepalive()
+	cliEmit := func(payload map[string]any) {
+		defaultRunRegistry.recordEvent(cliTurnID, payload)
+		cliEmitMu.Lock()
+		emitSSE(w, flusher, payload)
+		cliEmitMu.Unlock()
+	}
+
 	start := time.Now()
 	chunkCount := 0
 	sawOutput := false
@@ -1375,7 +1392,7 @@ func (s *Server) streamCLIProvider(
 				if strings.TrimSpace(threadID) != "" {
 					defaultCLISessions.put(provider, threadID, workspacePath, sid)
 				}
-				emitSSE(w, flusher, map[string]any{
+				cliEmit(map[string]any{
 					"cli_session_id": sid,
 					"cli_provider":   provider,
 				})
@@ -1400,12 +1417,12 @@ func (s *Server) streamCLIProvider(
 		}
 		if agentEvt != nil {
 			sawOutput = true
-			emitSSE(w, flusher, agentEvt)
+			cliEmit(agentEvt)
 		}
 		if content != "" || thinking != "" {
 			sawOutput = true
 			chunkCount++
-			emitSSE(w, flusher, map[string]any{
+			cliEmit(map[string]any{
 				"message": map[string]string{
 					"content":  content,
 					"thinking": thinking,
@@ -1419,7 +1436,7 @@ func (s *Server) streamCLIProvider(
 	if waitErr != nil && !sawOutput && ctx.Err() == nil {
 		if resuming && strings.TrimSpace(threadID) != "" {
 			defaultCLISessions.delete(provider, threadID)
-			emitSSE(w, flusher, map[string]any{
+			cliEmit(map[string]any{
 				"cli_session_reset": true,
 				"cli_provider":      provider,
 			})
@@ -1428,7 +1445,7 @@ func (s *Server) streamCLIProvider(
 		if errText == "" {
 			errText = waitErr.Error()
 		}
-		emitSSE(w, flusher, map[string]any{
+		cliEmit(map[string]any{
 			"message": map[string]string{
 				"content": fmt.Sprintf("CLI error (%s): %s\n\nMake sure you ran `%s` first.", provider, errText, loginHint),
 			},
@@ -1436,13 +1453,16 @@ func (s *Server) streamCLIProvider(
 		})
 	}
 
-	emitSSE(w, flusher, map[string]any{
+	cliEmit(map[string]any{
 		"done":          true,
 		"eval_count":    chunkCount,
 		"eval_duration": time.Since(start).Nanoseconds(),
 	})
+	stopKeepalive()
+	cliEmitMu.Lock()
 	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 	if flusher != nil {
 		flusher.Flush()
 	}
+	cliEmitMu.Unlock()
 }
