@@ -713,10 +713,21 @@ func buildCLIConversationPrompt(system string, messages []incomingMessage) strin
 		b.WriteString(strings.Join(selectedPrior, "\n\n"))
 		b.WriteString("\n\nLatest user request:\n")
 		b.WriteString(strings.TrimSpace(latest.Content))
-		return b.String()
+		out := b.String()
+		const maxCLICmdPrompt = 26000
+		if runtime.GOOS == "windows" && len(out) > maxCLICmdPrompt {
+			out = headTailTrim(out, 6000, maxCLICmdPrompt-6200)
+		}
+		return out
 	}
 	b.WriteString(strings.TrimSpace(latest.Content))
-	return b.String()
+	out := b.String()
+	// Stay safely under Windows CreateProcessW 32,767-char command line limit.
+	const maxCLICmdPrompt = 26000
+	if runtime.GOOS == "windows" && len(out) > maxCLICmdPrompt {
+		out = headTailTrim(out, 6000, maxCLICmdPrompt-6200)
+	}
+	return out
 }
 
 func extractCLISessionID(provider, line string) string {
@@ -1406,6 +1417,13 @@ func (s *Server) streamCLIProvider(
 
 	waitErr := cmd.Wait()
 	if waitErr != nil && !sawOutput && ctx.Err() == nil {
+		if resuming && strings.TrimSpace(threadID) != "" {
+			defaultCLISessions.delete(provider, threadID)
+			emitSSE(w, flusher, map[string]any{
+				"cli_session_reset": true,
+				"cli_provider":      provider,
+			})
+		}
 		errText := stderrBuf.String()
 		if errText == "" {
 			errText = waitErr.Error()

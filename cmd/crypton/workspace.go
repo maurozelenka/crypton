@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -180,7 +182,11 @@ func workspaceSearchFilesFiltered(root, query, include string, isRegex bool) (st
 	incLower := strings.ToLower(inc)
 
 	gi := loadWorkspaceGitignore(absRoot)
-	var matches []string
+	type searchJob struct {
+		absPath  string
+		relSlash string
+	}
+	var jobsList []searchJob
 	const maxMatches = 40
 
 	_ = filepath.WalkDir(absRoot, func(path string, d os.DirEntry, walkErr error) error {
@@ -195,10 +201,10 @@ func workspaceSearchFilesFiltered(root, query, include string, isRegex bool) (st
 			}
 			return nil
 		}
-		if gi.Match(relSlash, false) {
+		if gi.Match(relSlash, false) || explorerBinaryExts[strings.ToLower(filepath.Ext(d.Name()))] {
 			return nil
 		}
-		if len(matches) >= maxMatches {
+		if len(jobsList) >= 4000 {
 			return filepath.SkipAll
 		}
 		if inc != "" {
@@ -210,42 +216,99 @@ func workspaceSearchFilesFiltered(root, query, include string, isRegex bool) (st
 			}
 		}
 		info, err := d.Info()
-		if err != nil || info.Size() > 512*1024 {
+		if err != nil || info.Size() == 0 || info.Size() > 512*1024 {
 			return nil
 		}
-		f, err := os.Open(path)
-		if err != nil {
-			return nil
-		}
-		defer f.Close()
-
-		scanner := bufio.NewScanner(f)
-		lineNo := 0
-		for scanner.Scan() {
-			lineNo++
-			line := scanner.Text()
-			hit := false
-			if re != nil {
-				hit = re.MatchString(line)
-			} else {
-				hit = strings.Contains(strings.ToLower(line), q)
-			}
-			if hit {
-				trimmed := strings.TrimSpace(line)
-				if len(trimmed) > 160 {
-					trimmed = trimmed[:160] + "..."
-				}
-				matches = append(matches, fmt.Sprintf("%s:%d: %s", relSlash, lineNo, trimmed))
-				if len(matches) >= maxMatches {
-					return filepath.SkipAll
-				}
-			}
-		}
+		jobsList = append(jobsList, searchJob{absPath: path, relSlash: relSlash})
 		return nil
 	})
 
-	if len(matches) == 0 {
+	type searchHit struct {
+		rel  string
+		line int
+		text string
+	}
+	workers := runtime.NumCPU()
+	if workers < 2 {
+		workers = 2
+	}
+	if workers > 8 {
+		workers = 8
+	}
+	jobCh := make(chan searchJob, len(jobsList))
+	for _, j := range jobsList {
+		jobCh <- j
+	}
+	close(jobCh)
+
+	var hitMu sync.Mutex
+	var hits []searchHit
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobCh {
+				hitMu.Lock()
+				full := len(hits) >= maxMatches*2
+				hitMu.Unlock()
+				if full {
+					return
+				}
+				f, err := os.Open(j.absPath)
+				if err != nil {
+					continue
+				}
+				scanner := bufio.NewScanner(f)
+				scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
+				lineNo := 0
+				var local []searchHit
+				for scanner.Scan() {
+					lineNo++
+					line := scanner.Text()
+					hit := false
+					if re != nil {
+						hit = re.MatchString(line)
+					} else {
+						hit = strings.Contains(strings.ToLower(line), q)
+					}
+					if hit {
+						trimmed := strings.TrimSpace(line)
+						if len(trimmed) > 160 {
+							trimmed = trimmed[:160] + "..."
+						}
+						local = append(local, searchHit{rel: j.relSlash, line: lineNo, text: trimmed})
+						if len(local) >= 10 {
+							break
+						}
+					}
+				}
+				_ = f.Close()
+				if len(local) > 0 {
+					hitMu.Lock()
+					hits = append(hits, local...)
+					hitMu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if len(hits) == 0 {
 		return "No matches found for: " + rawQuery, "0 matches"
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].rel != hits[j].rel {
+			return hits[i].rel < hits[j].rel
+		}
+		return hits[i].line < hits[j].line
+	})
+	if len(hits) > maxMatches {
+		hits = hits[:maxMatches]
+	}
+	matches := make([]string, len(hits))
+	for i, h := range hits {
+		matches[i] = fmt.Sprintf("%s:%d: %s", h.rel, h.line, h.text)
 	}
 	return strings.Join(matches, "\n"), fmt.Sprintf("%d match(es)", len(matches))
 }

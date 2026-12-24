@@ -9,9 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -49,6 +51,13 @@ func (cache *indexCache) scan(ctx context.Context, root string, refresh bool) (p
 	}
 	gi := loadWorkspaceGitignore(base)
 	idx := projectIndex{Files: []string{}, Symbols: []symbol{}}
+	type codeFileJob struct {
+		absPath string
+		relPath string
+		modNano int64
+		size    int64
+	}
+	var codeJobs []codeFileJob
 	var scanned int64
 	err = filepath.WalkDir(base, func(path string, d os.DirEntry, err error) error {
 		if ctx.Err() != nil {
@@ -87,27 +96,90 @@ func (cache *indexCache) scan(ctx context.Context, root string, refresh bool) (p
 			return nil
 		}
 		info, err := d.Info()
-		if err != nil || info.Size() > 1<<20 || scanned+info.Size() > 32<<20 || len(idx.Symbols) >= 20000 {
+		if err != nil || info.Size() > 1<<20 || scanned+info.Size() > 32<<20 {
 			idx.Partial = true
 			return nil
 		}
 		scanned += info.Size()
-		data, err := os.ReadFile(path)
-		if err != nil || !utf8.Valid(data) {
-			idx.Partial = true
-			return nil
-		}
-		for i, line := range strings.Split(string(data), "\n") {
-			if len(idx.Symbols) >= 20000 {
-				idx.Partial = true
-				break
-			}
-			if match := declarations.FindStringSubmatch(line); match != nil {
-				idx.Symbols = append(idx.Symbols, symbol{match[2], rel, i + 1, match[1]})
-			}
-		}
+		codeJobs = append(codeJobs, codeFileJob{
+			absPath: path,
+			relPath: rel,
+			modNano: info.ModTime().UnixNano(),
+			size:    info.Size(),
+		})
 		return nil
 	})
+	if err == nil && len(codeJobs) > 0 {
+		workers := runtime.NumCPU()
+		if workers < 2 {
+			workers = 2
+		}
+		if workers > 8 {
+			workers = 8
+		}
+		jobCh := make(chan codeFileJob, len(codeJobs))
+		for _, j := range codeJobs {
+			jobCh <- j
+		}
+		close(jobCh)
+
+		var symMu sync.Mutex
+		var partialFlag atomic.Bool
+		var symCount atomic.Int64
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := range jobCh {
+					if ctx.Err() != nil || symCount.Load() >= 20000 {
+						return
+					}
+					content, cached := defaultSourceCache.get(j.absPath, j.modNano, j.size)
+					if !cached {
+						data, rerr := os.ReadFile(j.absPath)
+						if rerr != nil || !utf8.Valid(data) {
+							partialFlag.Store(true)
+							continue
+						}
+						content = string(data)
+						defaultSourceCache.put(j.absPath, j.modNano, j.size, content)
+					}
+					var local []symbol
+					for i, line := range strings.Split(content, "\n") {
+						if match := declarations.FindStringSubmatch(line); match != nil {
+							local = append(local, symbol{match[2], j.relPath, i + 1, match[1]})
+						}
+					}
+					if len(local) > 0 {
+						symMu.Lock()
+						room := 20000 - len(idx.Symbols)
+						if room <= 0 {
+							partialFlag.Store(true)
+						} else {
+							if len(local) > room {
+								local = local[:room]
+								partialFlag.Store(true)
+							}
+							idx.Symbols = append(idx.Symbols, local...)
+							symCount.Store(int64(len(idx.Symbols)))
+						}
+						symMu.Unlock()
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if partialFlag.Load() {
+			idx.Partial = true
+		}
+		sort.Slice(idx.Symbols, func(i, j int) bool {
+			if idx.Symbols[i].Path != idx.Symbols[j].Path {
+				return idx.Symbols[i].Path < idx.Symbols[j].Path
+			}
+			return idx.Symbols[i].Line < idx.Symbols[j].Line
+		})
+	}
 	if err == nil {
 		cache.root = base
 		cache.data = idx

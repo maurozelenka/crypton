@@ -101,6 +101,20 @@ func (s *cliSessionStore) get(provider, threadID string) string {
 	return s.entries[cliSessionKey(provider, threadID)].SessionID
 }
 
+func (s *cliSessionStore) delete(provider, threadID string) {
+	if s == nil || strings.TrimSpace(provider) == "" || strings.TrimSpace(threadID) == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadLocked()
+	key := cliSessionKey(provider, threadID)
+	if _, ok := s.entries[key]; ok {
+		delete(s.entries, key)
+		s.saveLocked()
+	}
+}
+
 func (s *cliSessionStore) put(provider, threadID, workspace, sessionID string) {
 	if s == nil || strings.TrimSpace(provider) == "" || strings.TrimSpace(threadID) == "" || strings.TrimSpace(sessionID) == "" {
 		return
