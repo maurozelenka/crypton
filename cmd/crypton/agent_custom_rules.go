@@ -300,3 +300,222 @@ func (s *Server) handleAgentRules(w http.ResponseWriter, r *http.Request) {
 		"rules":        summaries,
 	})
 }
+
+type customRuleTestMatch struct {
+	Line    int    `json:"line"`
+	Raw     string `json:"raw"`
+	Preview string `json:"preview"`
+}
+
+func customUIRulesPath(workspaceRoot string) (string, error) {
+	dir, err := safeWorkspacePath(workspaceRoot, ".crypton/rules")
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "custom-ui.json"), nil
+}
+
+func validateCustomRuleSpec(spec customSecurityRuleSpec) (customSecurityRuleSpec, *regexp.Regexp, error) {
+	spec.ID = strings.TrimSpace(spec.ID)
+	spec.Title = strings.TrimSpace(spec.Title)
+	spec.Pattern = strings.TrimSpace(spec.Pattern)
+	spec.Category = normalizeRuleCategory(spec.Category)
+	spec.Severity = normalizeRuleSeverity(spec.Severity)
+	spec.CWE = strings.TrimSpace(spec.CWE)
+	spec.OWASP = strings.TrimSpace(spec.OWASP)
+	spec.Remediation = strings.TrimSpace(spec.Remediation)
+	if spec.ID == "" {
+		return spec, nil, fmt.Errorf("rule id is required")
+	}
+	if spec.Disabled {
+		return spec, nil, nil
+	}
+	if spec.Pattern == "" {
+		return spec, nil, fmt.Errorf("regex pattern is required")
+	}
+	if len(spec.Pattern) > maxCustomRulePatternLen {
+		return spec, nil, fmt.Errorf("pattern exceeds %d chars", maxCustomRulePatternLen)
+	}
+	re, err := regexp.Compile(spec.Pattern)
+	if err != nil {
+		return spec, nil, fmt.Errorf("invalid regex: %w", err)
+	}
+	if spec.Title == "" {
+		spec.Title = spec.ID
+	}
+	if spec.Remediation == "" {
+		spec.Remediation = "Review and remediate match for custom rule " + spec.ID
+	}
+	return spec, re, nil
+}
+
+func testCustomRulePattern(pattern, sample string, redact bool) ([]customRuleTestMatch, error) {
+	pat := strings.TrimSpace(pattern)
+	if pat == "" {
+		return nil, fmt.Errorf("pattern is required")
+	}
+	if len(pat) > maxCustomRulePatternLen {
+		return nil, fmt.Errorf("pattern exceeds %d chars", maxCustomRulePatternLen)
+	}
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		return nil, fmt.Errorf("invalid regex: %w", err)
+	}
+	var matches []customRuleTestMatch
+	for idx, line := range strings.Split(strings.ReplaceAll(sample, "\r\n", "\n"), "\n") {
+		if !re.MatchString(line) {
+			continue
+		}
+		preview := strings.TrimSpace(line)
+		if redact {
+			preview = redactSecretSnippet(line, re)
+		}
+		matches = append(matches, customRuleTestMatch{
+			Line:    idx + 1,
+			Raw:     strings.TrimSpace(line),
+			Preview: preview,
+		})
+		if len(matches) >= 50 {
+			break
+		}
+	}
+	return matches, nil
+}
+
+func upsertWorkspaceCustomRule(workspaceRoot string, spec customSecurityRuleSpec) (customSecurityRuleSpec, error) {
+	clean, _, err := validateCustomRuleSpec(spec)
+	if err != nil {
+		return customSecurityRuleSpec{}, err
+	}
+	p, err := customUIRulesPath(workspaceRoot)
+	if err != nil {
+		return customSecurityRuleSpec{}, err
+	}
+	var list []customSecurityRuleSpec
+	if existing, perr := parseCustomRuleFile(p); perr == nil {
+		list = existing
+	}
+	replaced := false
+	for i := range list {
+		if strings.EqualFold(list[i].ID, clean.ID) {
+			list[i] = clean
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		if len(list) >= maxCustomSecurityRules {
+			return customSecurityRuleSpec{}, fmt.Errorf("custom rule limit reached (%d)", maxCustomSecurityRules)
+		}
+		list = append(list, clean)
+	}
+	payload, err := json.MarshalIndent(map[string]any{"rules": list}, "", "  ")
+	if err != nil {
+		return customSecurityRuleSpec{}, err
+	}
+	if err := atomicWriteJSONDurable(p, payload); err != nil {
+		return customSecurityRuleSpec{}, err
+	}
+	return clean, nil
+}
+
+func deleteWorkspaceCustomRule(workspaceRoot, id string) (bool, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false, fmt.Errorf("missing rule id")
+	}
+	p, err := customUIRulesPath(workspaceRoot)
+	if err != nil {
+		return false, err
+	}
+	list, err := parseCustomRuleFile(p)
+	if err != nil {
+		return false, nil
+	}
+	out := make([]customSecurityRuleSpec, 0, len(list))
+	removed := false
+	for _, item := range list {
+		if strings.EqualFold(item.ID, id) {
+			removed = true
+			continue
+		}
+		out = append(out, item)
+	}
+	if !removed {
+		return false, nil
+	}
+	payload, err := json.MarshalIndent(map[string]any{"rules": out}, "", "  ")
+	if err != nil {
+		return false, err
+	}
+	return true, atomicWriteJSONDurable(p, payload)
+}
+
+func (s *Server) handleAgentCustomRuleCRUD(w http.ResponseWriter, r *http.Request) {
+	if !localRequest(r) {
+		sendJSON(w, http.StatusForbidden, map[string]string{"error": "Local requests only"})
+		return
+	}
+	switch r.Method {
+	case http.MethodPost:
+		var body struct {
+			Workspace string                 `json:"workspace"`
+			Rule      customSecurityRuleSpec `json:"rule"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON"})
+			return
+		}
+		saved, err := upsertWorkspaceCustomRule(body.Workspace, body.Rule)
+		if err != nil {
+			sendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		sendJSON(w, http.StatusOK, map[string]any{"ok": true, "rule": saved})
+	case http.MethodDelete:
+		ws := strings.TrimSpace(r.URL.Query().Get("workspace"))
+		id := strings.TrimSpace(r.URL.Query().Get("id"))
+		removed, err := deleteWorkspaceCustomRule(ws, id)
+		if err != nil {
+			sendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if !removed {
+			sendJSON(w, http.StatusNotFound, map[string]string{"error": "Custom rule not found"})
+			return
+		}
+		sendJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	default:
+		sendJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
+	}
+}
+
+func (s *Server) handleAgentCustomRuleTest(w http.ResponseWriter, r *http.Request) {
+	if !localRequest(r) {
+		sendJSON(w, http.StatusForbidden, map[string]string{"error": "Local requests only"})
+		return
+	}
+	if r.Method != http.MethodPost {
+		sendJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
+		return
+	}
+	var body struct {
+		Pattern string `json:"pattern"`
+		Sample  string `json:"sample"`
+		Redact  bool   `json:"redact"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON"})
+		return
+	}
+	matches, err := testCustomRulePattern(body.Pattern, body.Sample, body.Redact)
+	if err != nil {
+		sendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	sendJSON(w, http.StatusOK, map[string]any{
+		"valid":   true,
+		"count":   len(matches),
+		"matches": matches,
+	})
+}

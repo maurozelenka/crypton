@@ -182,7 +182,7 @@ var builtinSecurityRules = []securityScanRule{
 		AttackRef:   "T1190",
 		Remediation: "Use parameterized prepared statements (? / $1 placeholders) instead of string formatting or concatenation.",
 		Extensions:  []string{".go", ".py", ".js", ".ts", ".java", ".php", ".rb"},
-		Pattern:     regexp.MustCompile(`(?i)(?:fmt\.Sprintf|execute|query|raw)\s*\(\s*[f"'\x60][^"'\x60]*\b(?:SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b[^"'\x60]*(?:%s|\$\{|\{\s*\w|\+\s*\w)`),
+		Pattern:     regexp.MustCompile(`(?i)(?:fmt\.Sprintf|execute|query|raw)\s*\(\s*[f"'\x60][^\n]*\b(?:SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b[^\n]*(?:%s|%v|\$\{|\{\s*\w|\+\s*\w)`),
 	},
 	{
 		ID:          "INJ-GO-HTML",
@@ -241,7 +241,7 @@ var builtinSecurityRules = []securityScanRule{
 		OWASP:       "A05:2021",
 		Remediation: "Restrict Access-Control-Allow-Origin to an explicit allowlist of trusted origins.",
 		Extensions:  []string{".go", ".js", ".ts", ".py", ".java", ".nginx", ".conf", ".yaml", ".yml"},
-		Pattern:     regexp.MustCompile(`Access-Control-Allow-Origin["']?\s*[:,]\s*["']\*["']`),
+		Pattern:     regexp.MustCompile(`Access-Control-Allow-Origin["']?\]?\s*[:,=]\s*["']\*["']`),
 	},
 	{
 		ID:          "NET-COOKIE-INSECURE",

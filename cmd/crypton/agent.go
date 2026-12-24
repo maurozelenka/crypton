@@ -1066,6 +1066,17 @@ var workspaceAgentTools = []map[string]any{
 	{
 		"type": "function",
 		"function": map[string]any{
+			"name":        "audit_supply_chain",
+			"description": "Run advanced software supply-chain analysis on workspace dependencies: detects Levenshtein typosquatting against popular npm/PyPI/Go packages, unpinned Git/HTTP URLs, suspicious npm lifecycle hooks (preinstall/postinstall), lockfile drift, and GRC license risks (read-only).",
+			"parameters": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
 			"name":        "run_command",
 			"description": "Run a shell/terminal command inside the user's selected local project folder. Requires explicit user approval before execution.",
 			"parameters": map[string]any{
@@ -1614,7 +1625,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			for _, tool := range activeTools {
 				name := tool["function"].(map[string]any)["name"].(string)
 				switch name {
-				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "read_subtree", "glob_files", "read_tool_output", "git_status", "git_diff", "git_log", "list_findings", "security_scan", "inspect_dependencies", "map_attack_surface", "compliance_assess", "triage_logs", "validate_detection_rule", "crypto_inspect", "scan_cves", "recall_memory", "check_staged_secrets", "audit_git_diff", "run_cyber_pipeline", "analyze_impact", "generate_ci_gate", "triage_findings", "compare_audit_history":
+				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "read_subtree", "glob_files", "read_tool_output", "git_status", "git_diff", "git_log", "list_findings", "security_scan", "inspect_dependencies", "map_attack_surface", "compliance_assess", "triage_logs", "validate_detection_rule", "crypto_inspect", "scan_cves", "recall_memory", "check_staged_secrets", "audit_git_diff", "run_cyber_pipeline", "analyze_impact", "generate_ci_gate", "triage_findings", "compare_audit_history", "audit_supply_chain":
 					filtered = append(filtered, tool)
 					allowed[name] = true
 				}

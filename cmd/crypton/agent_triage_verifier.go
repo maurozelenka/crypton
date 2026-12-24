@@ -262,8 +262,8 @@ func triageSecurityHits(workspaceRoot string, hits []securityScanHit) triageRepo
 			hi := min(len(lines), h.Line+15)
 			blockText = strings.Join(lines[lo:hi], "\n")
 
-			// Check inline suppression on same line or immediately preceding line.
-			for checkIdx := max(0, h.Line-2); checkIdx <= h.Line-1; checkIdx++ {
+			// Check inline suppression on same line, preceding line, or function-header comment (up to 2 lines above).
+			for checkIdx := max(0, h.Line-3); checkIdx <= h.Line-1; checkIdx++ {
 				if m := inlineIgnoreRe.FindStringSubmatch(lines[checkIdx]); m != nil {
 					if strings.EqualFold(m[1], h.RuleID) || m[1] == "ALL" {
 						suppressed = true
@@ -288,7 +288,10 @@ func triageSecurityHits(workspaceRoot string, hits []securityScanHit) triageRepo
 					score -= 35
 					reasons = append(reasons, "value appears loaded from environment/config rather than literal")
 				}
-				if (h.Category == "injection" || h.Category == "network") && sanitizerCueRe.MatchString(blockText) {
+				if (h.Category == "injection" || h.Category == "network") && sanitizerCueRe.MatchString(targetLine) {
+					score -= 40
+					reasons = append(reasons, "known sanitizer/guard called directly on matched line")
+				} else if (h.Category == "injection" || h.Category == "network") && sanitizerCueRe.MatchString(blockText) {
 					score -= 25
 					reasons = append(reasons, "known sanitizer/guard cue present within +/-15 lines")
 				}

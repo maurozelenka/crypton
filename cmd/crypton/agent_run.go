@@ -237,6 +237,8 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 	} else if name == "import_security_report" {
 		p, _ := args["path"].(string)
 		target = strings.TrimSpace(p)
+	} else if name == "audit_supply_chain" {
+		target = "typosquat/scripts/lockfiles/licenses"
 	}
 	canUndo := false
 	finish := func(text, summary string, failed, rejected bool, sources []WebSource) agentMessage {
@@ -849,6 +851,18 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		out := fmt.Sprintf("Imported %d new finding(s) from %s (%s format; %d total parsed, %d duplicates skipped, %dms).",
 			rep.Imported, rel, rep.Format, rep.TotalFound, rep.SkippedDup, rep.DurationMs)
 		return finish(out, fmt.Sprintf("%d imported (%s)", rep.Imported, rep.Format), false, false, nil)
+	}
+	if name == "audit_supply_chain" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		start(target)
+		rep, err := auditWorkspaceSupplyChain(ctx, a.root)
+		if err != nil {
+			return fail(err)
+		}
+		sum := fmt.Sprintf("%d pkg(s), %d alert(s)", rep.TotalPackages, rep.AlertCount)
+		return finish(formatSupplyChainAuditText(rep), sum, false, false, nil)
 	}
 	if name == "spawn_subagent" {
 		role, _ := args["role"].(string)
