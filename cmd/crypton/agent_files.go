@@ -79,10 +79,10 @@ func proposeFile(root, tool string, args map[string]any) (*fileProposal, error) 
 			old = windowsLines(old)
 			replacement = windowsLines(replacement)
 		}
-		pos := strings.Index(p.before, old)
-		if pos < 0 || pos != strings.LastIndex(p.before, old) {
+		updated, matched, ambiguous := locateAndApplyEdit(p.before, old, replacement)
+		if !matched {
 			hint := ""
-			if pos < 0 {
+			if !ambiguous {
 				firstLine := ""
 				for _, l := range strings.Split(old, "\n") {
 					if t := strings.TrimSpace(l); t != "" {
@@ -101,7 +101,7 @@ func proposeFile(root, tool string, args map[string]any) (*fileProposal, error) 
 			}
 			return nil, fmt.Errorf("old_text must match exactly once. Read the file and include unique surrounding lines%s", hint)
 		}
-		p.after = p.before[:pos] + replacement + p.before[pos+len(old):]
+		p.after = updated
 	case "multi_edit":
 		if !p.exists {
 			return nil, fmt.Errorf("multi_edit needs an existing file")
@@ -129,10 +129,10 @@ func proposeFile(root, tool string, args map[string]any) (*fileProposal, error) 
 				old = windowsLines(old)
 				replacement = windowsLines(replacement)
 			}
-			pos := strings.Index(working, old)
-			if pos < 0 || pos != strings.LastIndex(working, old) {
+			updated, matched, ambiguous := locateAndApplyEdit(working, old, replacement)
+			if !matched {
 				hint := ""
-				if pos < 0 {
+				if !ambiguous {
 					firstLine := ""
 					for _, l := range strings.Split(old, "\n") {
 						if t := strings.TrimSpace(l); t != "" {
@@ -151,7 +151,7 @@ func proposeFile(root, tool string, args map[string]any) (*fileProposal, error) 
 				}
 				return nil, fmt.Errorf("edit #%d: old_text must match exactly once. Read the file and include unique surrounding lines%s", i+1, hint)
 			}
-			working = working[:pos] + replacement + working[pos+len(old):]
+			working = updated
 		}
 		p.after = working
 	default:

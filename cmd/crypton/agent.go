@@ -1352,6 +1352,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			flusher:        flusher,
 		}
 		execTool := func(call ollamaToolReq) agentMessage {
+			call.Function.Arguments = normalizeToolCallArgs(call.Function.Name, call.Function.Arguments)
 			canonBytes, _ := json.Marshal(call.Function.Arguments)
 			canonArgs := string(canonBytes)
 			if blockedMsg, blocked := loopGuard.checkBefore(call.Function.Name, canonArgs); blocked {
