@@ -273,6 +273,28 @@ var cryptonAgentTools = []map[string]any{
 			},
 		},
 	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "crypto_inspect",
+			"description": "Offline read-only cryptographic & encoding inspector for Auth AppSec, DFIR, and CTI Static Triage: decodes JWT headers/payloads with security warnings, parses X.509 PEM certificates, safely decodes Base64/Hex/URL blobs (defanging IOCs), and computes SHA-256/SHA-512 hashes.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"mode": map[string]any{
+						"type":        "string",
+						"enum":        []string{"auto", "jwt", "x509", "decode", "base64", "hex", "url", "hash"},
+						"description": "Inspection mode (default 'auto')",
+					},
+					"input": map[string]any{
+						"type":        "string",
+						"description": "JWT token, X.509 PEM certificate, encoded string, or text to hash/inspect",
+					},
+				},
+				"required": []string{"input"},
+			},
+		},
+	},
 }
 
 var workspaceAgentTools = []map[string]any{
@@ -752,6 +774,17 @@ var workspaceAgentTools = []map[string]any{
 		"function": map[string]any{
 			"name":        "compliance_assess",
 			"description": "Run an automated technical GRC compliance scorecard mapping verified workspace evidence (SAST, SBOM, route auth cues, SHA-256 audit chain, RoE policy, findings) against ISO/IEC 27001:2022, Spanish ENS, EU NIS2, and OWASP ASVS (read-only).",
+			"parameters": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "scan_cves",
+			"description": "Query Google's open-source OSV.dev vulnerability database in a single batch against all pinned dependencies in the workspace SBOM (go.mod, package.json, requirements.txt, Cargo.toml) to find real CVE/GHSA advisories (read-only; respects offline network policy).",
 			"parameters": map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
@@ -1308,7 +1341,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			for _, tool := range activeTools {
 				name := tool["function"].(map[string]any)["name"].(string)
 				switch name {
-				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "glob_files", "read_tool_output", "git_status", "git_diff", "git_log", "list_findings", "security_scan", "inspect_dependencies", "map_attack_surface", "compliance_assess", "triage_logs", "validate_detection_rule":
+				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "glob_files", "read_tool_output", "git_status", "git_diff", "git_log", "list_findings", "security_scan", "inspect_dependencies", "map_attack_surface", "compliance_assess", "triage_logs", "validate_detection_rule", "crypto_inspect", "scan_cves":
 					filtered = append(filtered, tool)
 					allowed[name] = true
 				}
@@ -1577,6 +1610,14 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 	for step := 1; step <= maxSteps; step++ {
 		if !body.internal {
 			defaultRunRegistry.setStep(turnID, step)
+		}
+		if step > 1 && workspacePath != "" {
+			if drifted := fileTracker.detectExternalChanges(workspacePath); len(drifted) > 0 {
+				convo = append(convo, agentMessage{
+					Role:    "system",
+					Content: fmt.Sprintf("[Workspace sync notice: file(s) changed on disk since last read: %s. Re-read them with read_file before relying on older snippets or editing.]", strings.Join(drifted, ", ")),
+				})
+			}
 		}
 		if step > 1 && autoCompact {
 			var cStats compactStats

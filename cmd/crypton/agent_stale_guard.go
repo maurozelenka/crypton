@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 )
 
@@ -82,4 +83,39 @@ func (t *turnFileTracker) checkBeforeMutate(absPath, displayPath string) error {
 		return fmt.Errorf("file %s changed on disk since you last read it (external edit or command). Call read_file on %s before modifying it", displayPath, displayPath)
 	}
 	return nil
+}
+
+// detectExternalChanges proactively checks all tracked workspace files between agent steps
+// so if a shell command or editor save modified files on disk, the model is informed before
+// reasoning from stale contents. Returns relative paths of changed/deleted files.
+func (t *turnFileTracker) detectExternalChanges(workspaceRoot string) []string {
+	if t == nil || workspaceRoot == "" {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.stamps) == 0 {
+		return nil
+	}
+	var changed []string
+	for absPath, prev := range t.stamps {
+		info, err := os.Lstat(absPath)
+		if os.IsNotExist(err) {
+			if rel, rerr := filepath.Rel(workspaceRoot, absPath); rerr == nil {
+				changed = append(changed, filepath.ToSlash(rel)+" (deleted)")
+			}
+			continue
+		}
+		if err != nil {
+			continue
+		}
+		if info.ModTime().UnixNano() != prev.modNano || info.Size() != prev.size {
+			if rel, rerr := filepath.Rel(workspaceRoot, absPath); rerr == nil {
+				changed = append(changed, filepath.ToSlash(rel))
+			}
+			// Keep the stale stamp intact so checkBeforeMutate still enforces a fresh read_file before editing!
+		}
+	}
+	sort.Strings(changed)
+	return changed
 }

@@ -370,3 +370,100 @@ func TestComplianceAssessmentScorecard(t *testing.T) {
 		t.Fatalf("expected exposed secret to lower compliance score: before=%d%% after=%d%% fail=%d", rep.ScorePercent, rep2.ScorePercent, rep2.FailCount)
 	}
 }
+
+func TestOSVBatchCVEScannerAndOfflineCryptoLab(t *testing.T) {
+	ws := t.TempDir()
+	_ = os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module demo\n\ngo 1.24\n\nrequire (\n\tgolang.org/x/net v0.17.0\n)\n"), 0o600)
+
+	mockOSV := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"vulns":[{"id":"GO-2024-2687","aliases":["CVE-2023-45288"],"modified":"2024-04-04T00:00:00Z"}]}]}`))
+	}))
+	defer mockOSV.Close()
+
+	rep, err := scanWorkspaceCVEs(context.Background(), ws, mockOSV.URL)
+	if err != nil {
+		t.Fatalf("scanWorkspaceCVEs failed: %v", err)
+	}
+	if rep.QueriedCount != 1 || rep.TotalMatches != 1 || rep.Matches[0].ID != "GO-2024-2687" {
+		t.Fatalf("unexpected OSV CVE scan report: %+v", rep)
+	}
+
+	// Offline policy must block scan_cves.
+	offline := EngagementPolicy{Enabled: true, AllowNetwork: false}
+	if ok, _ := offline.evaluateTool("scan_cves", nil); ok {
+		t.Fatalf("expected scan_cves blocked under offline policy")
+	}
+
+	// Test Crypto Lab: alg=none JWT detection + Base64 IOC defanging + SHA-256 hash.
+	// Header: {"alg":"none","typ":"JWT"} -> eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0
+	// Payload: {"sub":"admin"} -> eyJzdWIiOiJhZG1pbiJ9
+	jwtOut, _, err := runCryptoInspect("jwt", "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhZG1pbiJ9.")
+	if err != nil || !strings.Contains(jwtOut, "alg is 'none'") || !strings.Contains(jwtOut, "signature segment is empty") {
+		t.Fatalf("expected alg=none + empty sig warnings, got err=%v out=%s", err, jwtOut)
+	}
+
+	// Base64 of "https://evil.example/payload" -> aHR0cHM6Ly9ldmlsLmV4YW1wbGUvcGF5bG9hZA==
+	decOut, _, err := runCryptoInspect("decode", "aHR0cHM6Ly9ldmlsLmV4YW1wbGUvcGF5bG9hZA==")
+	if err != nil || !strings.Contains(decOut, "hxxps[://]evil[.]example/payload") {
+		t.Fatalf("expected defanged base64 decode, got err=%v out=%s", err, decOut)
+	}
+
+	hashOut, _, err := runCryptoInspect("hash", "crypton")
+	if err != nil || !strings.Contains(hashOut, "SHA-256:") || !strings.Contains(hashOut, "SHA-512:") {
+		t.Fatalf("expected SHA-256 and SHA-512, got err=%v out=%s", err, hashOut)
+	}
+}
+
+func TestWorkingSetCompactionDriftSyncAndCyberBenchmark(t *testing.T) {
+	// 1. Working-set outlines preserved across hard compaction while modified files are excluded.
+	bigGo := strings.Repeat("// filler comment padding\n", 120) + "func HandleAuthToken(w http.ResponseWriter) {}\ntype SessionGuard struct{}\n"
+	convo := []agentMessage{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "audit auth"},
+		{Role: "assistant", ToolCalls: []ollamaToolReq{{ID: "r1", Function: struct {
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
+		}{Name: "read_file", Arguments: map[string]any{"path": "auth.go"}}}}},
+		{Role: "tool", ToolCallID: "r1", Content: bigGo},
+		{Role: "assistant", Content: strings.Repeat("analysis step ", 260)},
+		{Role: "user", Content: "keep going"},
+		{Role: "assistant", Content: strings.Repeat("more analysis ", 260)},
+		{Role: "user", Content: "check next"},
+		{Role: "assistant", Content: "tail 1"},
+		{Role: "user", Content: "tail 2"},
+		{Role: "assistant", Content: "tail 3"},
+		{Role: "user", Content: "tail 4"},
+	}
+	compacted, stats := pruneAndCompactAgentConvoWithPlan(convo, 1500, "Plan: audit auth")
+	if stats.CompactedMessages == 0 {
+		t.Fatalf("expected hard compaction to trigger")
+	}
+	joined := ""
+	for _, m := range compacted {
+		joined += m.Content + "\n"
+	}
+	if !strings.Contains(joined, "Working-set outlines") || !strings.Contains(joined, "HandleAuthToken") {
+		t.Fatalf("expected working-set outline for auth.go to survive compaction, got:\n%s", joined)
+	}
+
+	// 2. Proactive external file drift detection.
+	ws := t.TempDir()
+	fPath := filepath.Join(ws, "live.go")
+	_ = os.WriteFile(fPath, []byte("package a\n"), 0o600)
+	tracker := newTurnFileTracker()
+	tracker.recordPath(ws, "live.go")
+	if drifted := tracker.detectExternalChanges(ws); len(drifted) != 0 {
+		t.Fatalf("expected 0 drift initially, got %v", drifted)
+	}
+	_ = os.WriteFile(fPath, []byte("package a\n// changed externally\n"), 0o600)
+	if drifted := tracker.detectExternalChanges(ws); len(drifted) != 1 || drifted[0] != "live.go" {
+		t.Fatalf("expected drift on live.go, got %v", drifted)
+	}
+
+	// 3. Quantitative Cyber Engine Self-Benchmark (all 8 cases must pass 100%).
+	bench := runCyberEngineBenchmark(context.Background())
+	if bench.TotalCases != 8 || bench.PassedCases != 8 || bench.PassRatePct != 100 {
+		t.Fatalf("expected 8/8 (100%%) self-benchmark pass, got %d/%d (%d%%): %+v", bench.PassedCases, bench.TotalCases, bench.PassRatePct, bench.Cases)
+	}
+}

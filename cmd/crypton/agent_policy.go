@@ -97,7 +97,7 @@ func (p EngagementPolicy) evaluateTool(toolName string, args map[string]any) (al
 	if p.ReadOnly && needsApproval(toolName) {
 		return false, fmt.Sprintf("policy %q is read-only: %s is blocked", p.Name, toolName)
 	}
-	if !p.AllowNetwork && (toolName == "web_search" || toolName == "fetch_url" || ((toolName == "open_web" || toolName == "inspect_http_posture") && !isLoopbackWebURL(args))) {
+	if !p.AllowNetwork && (toolName == "web_search" || toolName == "fetch_url" || toolName == "scan_cves" || ((toolName == "open_web" || toolName == "inspect_http_posture") && !isLoopbackWebURL(args))) {
 		return false, fmt.Sprintf("policy %q disables external network tools (%s)", p.Name, toolName)
 	}
 

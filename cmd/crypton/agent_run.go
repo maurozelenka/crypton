@@ -162,6 +162,15 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		}
 	} else if name == "compliance_assess" {
 		target = "ISO27001/ENS/NIS2/ASVS"
+	} else if name == "scan_cves" {
+		target = "OSV.dev batch"
+	} else if name == "crypto_inspect" {
+		m, _ := args["mode"].(string)
+		if strings.TrimSpace(m) != "" {
+			target = strings.TrimSpace(m)
+		} else {
+			target = "auto"
+		}
 	}
 	canUndo := false
 	finish := func(text, summary string, failed, rejected bool, sources []WebSource) agentMessage {
@@ -512,6 +521,28 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		}
 		summary := fmt.Sprintf("Score %d%% (%d/%d pass)", rep.ScorePercent, rep.PassCount, len(rep.Controls))
 		return finish(formatComplianceText(rep), summary, false, false, nil)
+	}
+	if name == "scan_cves" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		start(target)
+		rep, err := scanWorkspaceCVEs(ctx, a.root, osvBatchEndpoint)
+		if err != nil {
+			return fail(err)
+		}
+		summary := fmt.Sprintf("%d CVE(s) in %d pkg(s)", rep.TotalMatches, rep.VulnPackages)
+		return finish(formatCVEScanText(rep), summary, false, false, nil)
+	}
+	if name == "crypto_inspect" {
+		mode, _ := args["mode"].(string)
+		input, _ := args["input"].(string)
+		start(target)
+		out, sum, err := runCryptoInspect(mode, input)
+		if err != nil {
+			return fail(err)
+		}
+		return finish(out, sum, false, false, nil)
 	}
 	if name == "spawn_subagent" {
 		role, _ := args["role"].(string)
