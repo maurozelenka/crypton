@@ -68,3 +68,12 @@ func (c *sourceReadCache) put(absPath string, modNano, size int64, content strin
 		access:  c.clock,
 	}
 }
+
+func (c *sourceReadCache) len() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries)
+}

@@ -628,7 +628,7 @@ func (s *Server) streamNDJSONAsSSE(w http.ResponseWriter, body io.Reader) {
 }
 
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		sendJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
 		return
 	}
@@ -641,6 +641,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 
 	var content []byte
 	var err error
+	fromEmbedded := false
 
 	// Prefer local client/dist when running from a dev checkout; otherwise use embedded bundle.
 	if s.distDir != "" {
@@ -655,6 +656,9 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	}
 	if (s.distDir == "" || err != nil) && s.embeddedFS != nil {
 		content, err = fs.ReadFile(s.embeddedFS, slashPath)
+		if err == nil {
+			fromEmbedded = true
+		}
 	}
 
 	if err != nil {
@@ -662,7 +666,9 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="2"><style>body{margin:0;height:100vh;display:grid;place-items:center;background:#000;color:#a1a1aa;font-family:system-ui,sans-serif;font-size:14px}</style></head><body>Rebuilding UI...</body></html>`))
+			if r.Method != http.MethodHead {
+				_, _ = w.Write([]byte(`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="2"><style>body{margin:0;height:100vh;display:grid;place-items:center;background:#000;color:#a1a1aa;font-family:system-ui,sans-serif;font-size:14px}</style></head><body>Rebuilding UI...</body></html>`))
+			}
 			return
 		}
 		sendJSON(w, http.StatusNotFound, map[string]string{"error": "Not found"})
@@ -674,13 +680,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if ext == ".html" {
-		w.Header().Set("Cache-Control", "no-store")
-	}
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(content)
+	writeStaticBytes(w, r, slashPath, ext, contentType, content, fromEmbedded)
 }
 
 func main() {
@@ -707,19 +707,14 @@ func main() {
 		engine:     &NativeEngine{},
 	}
 	defer srv.engine.Stop()
-	go func() {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-		<-sigCh
-		srv.engine.Stop()
-		os.Exit(0)
-	}()
+	defer defaultToolOutputs.cleanup()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/project/", srv.handleProject)
 	mux.HandleFunc("/api/terminal/shells", srv.handleTerminalShells)
 	mux.HandleFunc("/api/terminal/ws", srv.handleTerminalWS)
 	mux.HandleFunc("/api/status", srv.handleStatus)
+	mux.HandleFunc("/api/health", srv.handleHealth)
 	mux.HandleFunc("/api/hardware", srv.handleHardware)
 	mux.HandleFunc("/api/update-check", srv.handleUpdateCheck)
 	mux.HandleFunc("/api/network", srv.handleNetworkInfo)
@@ -795,6 +790,15 @@ func main() {
 			mux.ServeHTTP(w, r)
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
-	log.Fatal(httpServer.Serve(ln))
+	go func() {
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		<-sigCh
+		gracefulShutdown(httpServer, srv.engine)
+	}()
+	if err := httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
 }

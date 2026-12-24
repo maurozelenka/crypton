@@ -78,13 +78,20 @@ func (r *activeRunRegistry) pruneLocked() {
 		maxKeep = 20
 	}
 	for len(r.order) > maxKeep {
-		oldest := r.order[0]
-		if tr, ok := r.byID[oldest]; ok && tr.info.Running {
-			// Do not evict an active running turn.
+		evictIdx := -1
+		for i, id := range r.order {
+			if tr, ok := r.byID[id]; !ok || !tr.info.Running {
+				evictIdx = i
+				break
+			}
+		}
+		if evictIdx < 0 {
+			// All tracked turns are actively running; never evict them.
 			break
 		}
-		r.order = r.order[1:]
-		delete(r.byID, oldest)
+		evictID := r.order[evictIdx]
+		r.order = append(r.order[:evictIdx], r.order[evictIdx+1:]...)
+		delete(r.byID, evictID)
 	}
 }
 
@@ -152,6 +159,24 @@ func (r *activeRunRegistry) cancel(turnID string) bool {
 		return true
 	}
 	return false
+}
+
+func (r *activeRunRegistry) cancelAll() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	var cancels []context.CancelFunc
+	for _, tr := range r.byID {
+		if tr.info.Running && tr.cancel != nil {
+			cancels = append(cancels, tr.cancel)
+		}
+	}
+	r.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+	return len(cancels)
 }
 
 func (r *activeRunRegistry) activeList() []activeRunInfo {
