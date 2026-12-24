@@ -298,5 +298,9 @@ func readSourceRange(root, path string, start, end int) (string, string) {
 		return "Error: single line exceeds 12000 bytes", "Line too large"
 	}
 	summary := fmt.Sprintf("Lines %d–%d of %d", start, last, len(lines))
-	return summary + "\n" + out.String(), summary
+	result := summary + "\n" + out.String()
+	if last < end {
+		result += fmt.Sprintf("... [truncated at 12KB; %d more lines remain. Use file_outline or read_file(path=%q, start_line=%d) to continue.]\n", len(lines)-last, path, last+1)
+	}
+	return result, summary
 }

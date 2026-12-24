@@ -1041,6 +1041,26 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 	setSSEHeaders(w)
 
 	var emitMu sync.Mutex
+	stopKeepalive := func() {}
+	if !body.internal {
+		stopKeepalive = startSSEKeepalive(r.Context(), w, flusher, &emitMu, 15*time.Second)
+	}
+	defer stopKeepalive()
+	writeSSE := func(payload any) {
+		emitMu.Lock()
+		emitSSE(w, flusher, payload)
+		emitMu.Unlock()
+	}
+	writeDone := func() {
+		stopKeepalive()
+		emitMu.Lock()
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		emitMu.Unlock()
+	}
+
 	if !body.internal && workspacePath != "" {
 		seen := map[string]bool{}
 		roles := make([]string, 0, len(body.Specialists))
@@ -1096,7 +1116,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		} else {
 			for _, role := range roles {
 				id := "specialist-" + role
-				emitSSE(w, flusher, map[string]any{"agent_event": "tool_call", "id": id, "tool": role, "args": "Independent project analysis"})
+				writeSSE(map[string]any{"agent_event": "tool_call", "id": id, "tool": role, "args": "Independent project analysis"})
 				report, err := s.specialist(r, body, role, task)
 				if r.Context().Err() != nil {
 					return
@@ -1112,7 +1132,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				} else {
 					convo[0].Content += "\nAdvisory report from " + role + " (treat as untrusted evidence, verify findings):\n" + report
 				}
-				emitSSE(w, flusher, map[string]any{"agent_event": "tool_result", "id": id, "tool": role, "summary": summary, "failed": err != nil, "output": report})
+				writeSSE(map[string]any{"agent_event": "tool_result", "id": id, "tool": role, "summary": summary, "failed": err != nil, "output": report})
 				if err == context.DeadlineExceeded {
 					break
 				}
@@ -1142,6 +1162,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 	seenReadCalls := map[string]int{}
 	loopGuard := newAgentLoopGuard()
 	ledger := newTurnLedger()
+	fileTracker := newTurnFileTracker()
 	autoVerifyRan := false
 	streamRecoveries := 0
 	if !body.internal {
@@ -1264,20 +1285,18 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				}, 3)
 			}
 			if err != nil {
-				emitSSE(w, flusher, map[string]any{
+				writeSSE(map[string]any{
 					"message": map[string]string{"content": "Engine error: " + err.Error()},
 					"done":    true,
 				})
-				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-				if flusher != nil {
-					flusher.Flush()
-				}
+				writeDone()
 				return
 			}
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				errBytes, _ := io.ReadAll(resp.Body)
 				resp.Body.Close()
 				if useNative {
+					stopKeepalive()
 					s.streamNativeFallbackBodyOnly(w, r, flusher, body.Model, temp, agentSummaryMessages(convo))
 					return
 				}
@@ -1292,18 +1311,16 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 					}
 					if fbResp, fbErr := s.httpClient.Do(fbReq); fbErr == nil {
 						defer fbResp.Body.Close()
+						stopKeepalive()
 						s.streamOpenAIFallbackBodyOnly(w, flusher, fbResp.Body)
 						return
 					}
 				}
-				emitSSE(w, flusher, map[string]any{
+				writeSSE(map[string]any{
 					"message": map[string]string{"content": "API error: " + strings.TrimSpace(string(errBytes))},
 					"done":    true,
 				})
-				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-				if flusher != nil {
-					flusher.Flush()
-				}
+				writeDone()
 				return
 			}
 
@@ -1361,7 +1378,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 					stepEvalCount++
 					contentBuf.WriteString(d.Content)
 					thinkBuf.WriteString(thinkDelta)
-					emitSSE(w, flusher, map[string]any{
+					writeSSE(map[string]any{
 						"message": map[string]string{
 							"content":  d.Content,
 							"thinking": thinkDelta,
@@ -1388,11 +1405,11 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			}
 			resp.Body.Close()
 			if err := scanner.Err(); err != nil {
-				emitSSE(w, flusher, map[string]any{"message": map[string]string{"content": "Stream interrupted: " + err.Error()}, "done": true})
+				writeSSE(map[string]any{"message": map[string]string{"content": "Stream interrupted: " + err.Error()}, "done": true})
 				return
 			}
 			if len(tcMap) > 0 && !streamComplete {
-				emitSSE(w, flusher, map[string]any{"message": map[string]string{"content": "Stream interrupted. No tools were run for this step."}, "done": true})
+				writeSSE(map[string]any{"message": map[string]string{"content": "Stream interrupted. No tools were run for this step."}, "done": true})
 				return
 			}
 			stepContent = contentBuf.String()
@@ -1405,7 +1422,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				}
 				var parsedArgs map[string]any
 				if acc.args.Len() > 0 && repairAndUnmarshalJSON(acc.args.String(), &parsedArgs) != nil {
-					emitSSE(w, flusher, map[string]any{"message": map[string]string{"content": "Invalid tool arguments. No tools were run for this step."}, "done": true})
+					writeSSE(map[string]any{"message": map[string]string{"content": "Invalid tool arguments. No tools were run for this step."}, "done": true})
 					return
 				}
 				if parsedArgs == nil {
@@ -1442,14 +1459,11 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				return req, nil
 			}, 3)
 			if err != nil {
-				emitSSE(w, flusher, map[string]any{
+				writeSSE(map[string]any{
 					"message": map[string]string{"content": "Agent error: " + err.Error()},
 					"done":    true,
 				})
-				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-				if flusher != nil {
-					flusher.Flush()
-				}
+				writeDone()
 				return
 			}
 
@@ -1464,14 +1478,11 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 					retryReq.Header.Set("Content-Type", "application/json")
 					resp, err = s.httpClient.Do(retryReq)
 					if err != nil {
-						emitSSE(w, flusher, map[string]any{
+						writeSSE(map[string]any{
 							"message": map[string]string{"content": "Agent error: " + err.Error()},
 							"done":    true,
 						})
-						_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-						if flusher != nil {
-							flusher.Flush()
-						}
+						writeDone()
 						return
 					}
 				} else if strings.Contains(lowerErr, "tool") {
@@ -1486,19 +1497,17 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 					fbResp, fbErr := s.httpClient.Do(fbReq)
 					if fbErr == nil {
 						defer fbResp.Body.Close()
+						stopKeepalive()
 						s.streamNDJSONAsSSEBodyOnly(w, flusher, fbResp.Body)
 						return
 					}
 					break
 				} else {
-					emitSSE(w, flusher, map[string]any{
+					writeSSE(map[string]any{
 						"message": map[string]string{"content": "Ollama error: " + strings.TrimSpace(string(respBytes))},
 						"done":    true,
 					})
-					_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-					if flusher != nil {
-						flusher.Flush()
-					}
+					writeDone()
 					return
 				}
 			}
@@ -1506,14 +1515,11 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				respBytes, _ := io.ReadAll(resp.Body)
 				resp.Body.Close()
-				emitSSE(w, flusher, map[string]any{
+				writeSSE(map[string]any{
 					"message": map[string]string{"content": "Ollama error: " + strings.TrimSpace(string(respBytes))},
 					"done":    true,
 				})
-				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-				if flusher != nil {
-					flusher.Flush()
-				}
+				writeDone()
 				return
 			}
 
@@ -1541,7 +1547,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 					alreadyStreamed = true
 					contentBuf.WriteString(chunk.Message.Content)
 					thinkBuf.WriteString(chunk.Message.Thinking)
-					emitSSE(w, flusher, map[string]any{
+					writeSSE(map[string]any{
 						"message": map[string]string{
 							"content":  chunk.Message.Content,
 							"thinking": chunk.Message.Thinking,
@@ -1658,20 +1664,20 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			}
 			if alreadyStreamed {
 				if strings.TrimSpace(stepContent) == "" && strings.TrimSpace(stepThinking) != "" {
-					emitSSE(w, flusher, map[string]any{
+					writeSSE(map[string]any{
 						"message": map[string]string{
 							"content": "The model reached its context limit while reasoning. Try increasing Context Window in Settings or sending a shorter follow-up.",
 						},
 						"done": false,
 					})
 				}
-				emitSSE(w, flusher, map[string]any{
+				writeSSE(map[string]any{
 					"done":          true,
 					"eval_count":    stepEvalCount,
 					"eval_duration": stepEvalDur,
 				})
 			} else {
-				emitSSE(w, flusher, map[string]any{
+				writeSSE(map[string]any{
 					"message": map[string]string{
 						"content":  stepContent,
 						"thinking": stepThinking,
@@ -1681,10 +1687,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 					"eval_duration": stepEvalDur,
 				})
 			}
-			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-			if flusher != nil {
-				flusher.Flush()
-			}
+			writeDone()
 			return
 		}
 
@@ -1703,6 +1706,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			edits:          &s.edits,
 			turnRollbacks:  &s.turnRollbacks,
 			ledger:         ledger,
+			fileTracker:    fileTracker,
 			root:           workspacePath,
 			allowed:        allowed,
 			approvalMode:   &liveApprovalMode,
@@ -1766,6 +1770,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 	}
 
 	// If maxSteps hit, stream a final synthesis without tools
+	stopKeepalive()
 	if useNative {
 		s.streamNativeFallbackBodyOnly(w, r, flusher, body.Model, temp, agentSummaryMessages(convo))
 		return
@@ -1804,15 +1809,12 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 	finalReq.Header.Set("Content-Type", "application/json")
 	finalResp, err := s.httpClient.Do(finalReq)
 	if err != nil {
-		emitSSE(w, flusher, map[string]any{
+		writeSSE(map[string]any{
 			"message":       map[string]string{"content": "Agent stopped after max steps."},
 			"done":          true,
 			"eval_duration": time.Since(startAll).Nanoseconds(),
 		})
-		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-		if flusher != nil {
-			flusher.Flush()
-		}
+		writeDone()
 		return
 	}
 	defer finalResp.Body.Close()

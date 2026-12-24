@@ -1,0 +1,85 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+)
+
+type fileStamp struct {
+	modNano int64
+	size    int64
+}
+
+// turnFileTracker records the exact (modTimeNano, size) of every workspace file read
+// or written during an agent turn. If a file changes externally on disk (for example
+// via an IDE save, formatter, or shell command) between the agent's last read and a
+// subsequent edit/overwrite, checkBeforeMutate blocks the stale mutation and tells
+// the model to re-read the file first.
+type turnFileTracker struct {
+	mu     sync.Mutex
+	stamps map[string]fileStamp
+}
+
+func newTurnFileTracker() *turnFileTracker {
+	return &turnFileTracker{
+		stamps: make(map[string]fileStamp),
+	}
+}
+
+func (t *turnFileTracker) recordPath(root, relPath string) {
+	if t == nil || root == "" || relPath == "" {
+		return
+	}
+	absPath, err := safeWorkspacePath(root, relPath)
+	if err != nil {
+		return
+	}
+	t.recordAbs(absPath)
+}
+
+func (t *turnFileTracker) recordAbs(absPath string) {
+	if t == nil || absPath == "" {
+		return
+	}
+	info, err := os.Lstat(absPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	t.mu.Lock()
+	if t.stamps == nil {
+		t.stamps = make(map[string]fileStamp)
+	}
+	t.stamps[filepath.Clean(absPath)] = fileStamp{
+		modNano: info.ModTime().UnixNano(),
+		size:    info.Size(),
+	}
+	t.mu.Unlock()
+}
+
+// checkBeforeMutate verifies that if absPath was previously read in this turn, its
+// on-disk metadata has not drifted externally before applying an edit or overwrite.
+func (t *turnFileTracker) checkBeforeMutate(absPath, displayPath string) error {
+	if t == nil || absPath == "" {
+		return nil
+	}
+	clean := filepath.Clean(absPath)
+	t.mu.Lock()
+	prev, seen := t.stamps[clean]
+	t.mu.Unlock()
+	if !seen {
+		return nil
+	}
+	info, err := os.Lstat(clean)
+	if os.IsNotExist(err) {
+		return fmt.Errorf("file %s was deleted externally since you read it. Inspect the workspace before modifying it", displayPath)
+	}
+	if err != nil {
+		return nil
+	}
+	if info.ModTime().UnixNano() != prev.modNano || info.Size() != prev.size {
+		return fmt.Errorf("file %s changed on disk since you last read it (external edit or command). Call read_file on %s before modifying it", displayPath, displayPath)
+	}
+	return nil
+}

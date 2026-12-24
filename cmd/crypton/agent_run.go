@@ -40,6 +40,7 @@ type agentRun struct {
 	edits          *editHistory
 	turnRollbacks  *turnRollbackStore
 	ledger         *turnLedger
+	fileTracker    *turnFileTracker
 	root           string
 	allowed        map[string]bool
 	approvalMode   *string
@@ -198,7 +199,22 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		encoded, _ := json.Marshal(args)
 		start(string(encoded))
 		text, summary, sources := executeAgentTool(ctx, a.root, name, args)
-		return finish(text, summary, strings.HasPrefix(text, "Error:"), false, sources)
+		failed := strings.HasPrefix(text, "Error:")
+		if !failed && a.fileTracker != nil && a.root != "" {
+			switch name {
+			case "read_file", "file_outline":
+				a.fileTracker.recordPath(a.root, target)
+			case "read_files":
+				if rawPaths, ok := args["paths"].([]any); ok {
+					for _, item := range rawPaths {
+						if p, ok := item.(string); ok {
+							a.fileTracker.recordPath(a.root, p)
+						}
+					}
+				}
+			}
+		}
+		return finish(text, summary, failed, false, sources)
 	}
 	var proposal *fileProposal
 	var bundle *patchBundle
@@ -216,6 +232,13 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		if err != nil {
 			return fail(err)
 		}
+		if a.fileTracker != nil {
+			for _, p := range bundle.proposals {
+				if err := a.fileTracker.checkBeforeMutate(p.absolute, p.path); err != nil {
+					return fail(err)
+				}
+			}
+		}
 		target = bundle.pathsSummary()
 		preview, err = bundle.preview()
 		if err != nil {
@@ -226,6 +249,11 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		proposal, err = proposeFile(a.root, name, args)
 		if err != nil {
 			return fail(err)
+		}
+		if proposal.exists && a.fileTracker != nil {
+			if err := a.fileTracker.checkBeforeMutate(proposal.absolute, proposal.path); err != nil {
+				return fail(err)
+			}
 		}
 		preview, err = proposal.preview()
 		if err != nil {
@@ -298,6 +326,9 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		}
 		var syntaxErrors []string
 		for _, p := range bundle.proposals {
+			if a.fileTracker != nil {
+				a.fileTracker.recordAbs(p.absolute)
+			}
 			if a.turnRollbacks != nil && a.turnID != "" {
 				a.turnRollbacks.record(a.turnID, *p)
 			}
@@ -318,6 +349,9 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 	if proposal != nil {
 		if err := proposal.commit(ctx); err != nil {
 			return finish("Error: "+err.Error(), "Not applied", true, false, nil)
+		}
+		if a.fileTracker != nil {
+			a.fileTracker.recordAbs(proposal.absolute)
 		}
 		if a.turnRollbacks != nil && a.turnID != "" {
 			a.turnRollbacks.record(a.turnID, *proposal)
