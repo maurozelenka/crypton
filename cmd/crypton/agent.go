@@ -971,7 +971,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 	workspaceHint := ""
 	if workspacePath != "" {
 		idx, _ = s.index.scan(r.Context(), workspacePath, false)
-		fileMap := strings.Join(idx.Files[:min(80, len(idx.Files))], "\n")
+		fileMap := renderBudgetedFileTree(idx.Files, 1800)
 		activeTools = append(activeTools, projectTool("find_symbol", "Find project declarations and paths by name. Read matching lines before editing.", map[string]any{"query": map[string]string{"type": "string"}}, "query"))
 		allowed["find_symbol"] = true
 		if body.internal {
@@ -1016,6 +1016,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		}
 		if tcHint := detectProjectToolchain(workspacePath); tcHint != "" {
 			workspaceHint += "\n" + tcHint
+		}
+		if rules := loadWorkspaceRules(workspacePath); rules != "" {
+			workspaceHint += "\n" + rules
 		}
 		if body.Memory != "" {
 			workspaceHint += "\nUser-maintained project notes:\n" + body.Memory[:min(6000, len(body.Memory))]
