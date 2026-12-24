@@ -231,7 +231,7 @@ func TestTerminalOutputIsBounded(t *testing.T) {
 	var out terminalOutput
 	data := bytes.Repeat([]byte("logs"), 100000)
 	n, err := out.Write(data)
-	if err != nil || n != len(data) || !out.truncated || out.buf.Len() != 12000 {
+	if err != nil || n != len(data) || !out.truncated || out.head.Len()+len(out.tail) != 12000 {
 		t.Fatal("unexpected output retention")
 	}
 }

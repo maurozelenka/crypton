@@ -5,19 +5,38 @@ import (
 	"fmt"
 	"net/http"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
 
+var reANSIEscape = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+
+func stripANSIEscapes(s string) string {
+	if !strings.ContainsRune(s, '\x1b') {
+		return s
+	}
+	return reANSIEscape.ReplaceAllString(s, "")
+}
+
 type liveOutput struct {
+	mu        sync.Mutex
 	emit      func(string)
 	carry     []byte
 	remaining int
+	onChunk   func()
 }
 
 func (out *liveOutput) Write(p []byte) (int, error) {
+	if out.onChunk != nil {
+		out.onChunk()
+	}
+	out.mu.Lock()
+	defer out.mu.Unlock()
 	if out.remaining <= 0 {
 		return len(p), nil
 	}
@@ -43,6 +62,15 @@ func (out *liveOutput) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func (out *liveOutput) flushCarry() {
+	out.mu.Lock()
+	defer out.mu.Unlock()
+	if len(out.carry) > 0 {
+		out.emit(string(out.carry))
+		out.carry = nil
+	}
+}
+
 func streamTerminal(w http.ResponseWriter, r *http.Request, b projectRequest) {
 	if b.Action != "run" || strings.TrimSpace(b.Value) == "" {
 		sendJSON(w, 400, map[string]string{"error": "Enter a command"})
@@ -60,6 +88,15 @@ func streamTerminal(w http.ResponseWriter, r *http.Request, b projectRequest) {
 }
 
 func runLiveCommand(ctx context.Context, root, command string, emit func(string)) (string, string) {
+	return runLiveCommandWithTimeouts(ctx, root, command, 5*time.Minute, 60*time.Second, emit)
+}
+
+func runLiveCommandWithTimeouts(
+	ctx context.Context,
+	root, command string,
+	totalTimeout, idleTimeout time.Duration,
+	emit func(string),
+) (string, string) {
 	absRoot, err := safeWorkspacePath(root, "")
 	if err != nil {
 		return "Error: " + err.Error(), "Invalid workspace"
@@ -67,8 +104,47 @@ func runLiveCommand(ctx context.Context, root, command string, emit func(string)
 	if strings.TrimSpace(command) == "" {
 		return "Error: empty command", "Empty command"
 	}
-	runCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	if totalTimeout <= 0 {
+		totalTimeout = 5 * time.Minute
+	}
+	runCtx, cancel := context.WithTimeout(ctx, totalTimeout)
 	defer cancel()
+
+	var idleTimedOut atomic.Bool
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+
+	doneWatch := make(chan struct{})
+	defer close(doneWatch)
+	if idleTimeout > 0 {
+		poll := idleTimeout / 4
+		if poll < 50*time.Millisecond {
+			poll = 50 * time.Millisecond
+		}
+		if poll > time.Second {
+			poll = time.Second
+		}
+		go func() {
+			ticker := time.NewTicker(poll)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-doneWatch:
+					return
+				case <-runCtx.Done():
+					return
+				case now := <-ticker.C:
+					last := time.Unix(0, lastActivity.Load())
+					if now.Sub(last) >= idleTimeout {
+						idleTimedOut.Store(true)
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+	}
+
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
 		cmd = exec.CommandContext(runCtx, "powershell", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "+command)
@@ -79,17 +155,28 @@ func runLiveCommand(ctx context.Context, root, command string, emit func(string)
 	cmd.WaitDelay = 2 * time.Second
 	hideCmdWindow(cmd)
 	configureTerminal(cmd)
+
 	var summary terminalOutput
-	stream := liveOutput{remaining: 256 << 10, emit: func(s string) { summary.Write([]byte(s)); emit(s) }}
+	stream := liveOutput{
+		remaining: 256 << 10,
+		onChunk: func() {
+			lastActivity.Store(time.Now().UnixNano())
+		},
+		emit: func(s string) {
+			_, _ = summary.Write([]byte(s))
+			if emit != nil {
+				emit(s)
+			}
+		},
+	}
 	cmd.Stdout = &stream
 	cmd.Stderr = &stream
 	err = cmd.Run()
-	if len(stream.carry) > 0 {
-		stream.emit(string(stream.carry))
-	}
-	output := summary.buf.String()
-	if summary.truncated {
-		output += "\n... [output truncated]"
+	stream.flushCarry()
+
+	output := stripANSIEscapes(summary.String())
+	if idleTimedOut.Load() {
+		return fmt.Sprintf("Command stopped: no output for %s (possible interactive prompt or hung process).\n%s", idleTimeout, output), "Idle timeout"
 	}
 	if runCtx.Err() != nil {
 		return "Command stopped: " + runCtx.Err().Error() + "\n" + output, "Stopped"
@@ -98,7 +185,7 @@ func runLiveCommand(ctx context.Context, root, command string, emit func(string)
 		status := err.Error()
 		if cmd.ProcessState != nil {
 			status = fmt.Sprintf("Exit %d", cmd.ProcessState.ExitCode())
-		} else {
+		} else if emit != nil {
 			emit(status)
 		}
 		return fmt.Sprintf("Exit error: %v\nOutput:\n%s", err, output), status

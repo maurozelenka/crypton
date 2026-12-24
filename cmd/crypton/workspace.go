@@ -344,17 +344,44 @@ func (s *Server) handleWorkspaceRead(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// Drain both pipes even after reaching the display limit, without growing memory.
+// Drain both pipes even after reaching the display limit, keeping both the opening head
+// and the latest tail bytes so build/test errors at the end are never lost.
 type terminalOutput struct {
-	buf       bytes.Buffer
+	head      bytes.Buffer
+	tail      []byte
+	omitted   int
 	truncated bool
 }
 
+const (
+	termHeadMax = 4000
+	termTailMax = 8000
+)
+
 func (out *terminalOutput) Write(p []byte) (int, error) {
-	n := min(len(p), 12000-out.buf.Len())
-	out.buf.Write(p[:n])
-	out.truncated = out.truncated || n < len(p)
+	rem := p
+	if !out.truncated && out.head.Len() < termHeadMax {
+		take := min(len(rem), termHeadMax-out.head.Len())
+		out.head.Write(rem[:take])
+		rem = rem[take:]
+	}
+	if len(rem) > 0 {
+		out.tail = append(out.tail, rem...)
+		if len(out.tail) > termTailMax {
+			drop := len(out.tail) - termTailMax
+			out.omitted += drop
+			out.truncated = true
+			out.tail = append([]byte(nil), out.tail[drop:]...)
+		}
+	}
 	return len(p), nil
+}
+
+func (out *terminalOutput) String() string {
+	if out.omitted == 0 {
+		return out.head.String() + string(out.tail)
+	}
+	return out.head.String() + fmt.Sprintf("\n... [%d bytes omitted] ...\n", out.omitted) + string(out.tail)
 }
 
 func (s *Server) handleWorkspaceClone(w http.ResponseWriter, r *http.Request) {
