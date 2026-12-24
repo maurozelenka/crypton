@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import offlineCatalog from "@/data/uncensored-catalog.json";
 export type ModelFamily =
   | "llama"
   | "deepseek"
@@ -67,7 +68,7 @@ export function useModelCatalog({
   reportError: (message: string) => void;
 }) {
   const liveMode = catalogFilter === "new";
-  const [catalogItems, setCatalogItems] = useState<CatalogModel[]>([]);
+  const [catalogItems, setCatalogItems] = useState<CatalogModel[]>(offlineCatalog as CatalogModel[]);
   const [liveModels, setLiveModels] = useState<CatalogModel[]>([]);
   const [loadingLive, setLoadingLive] = useState(false);
   const [savedLive, setSavedLive] = useState<CatalogModel[]>(() => {
@@ -110,25 +111,17 @@ export function useModelCatalog({
   };
 
   useEffect(() => {
-    if (!browsing || catalogItems.length) return;
+    if (!browsing) return;
     let active = true;
     const controller = new AbortController();
-    const synced = fetch("/api/catalog/synced", { signal: controller.signal })
+    fetch("/api/catalog/synced", { signal: controller.signal })
       .then((response) => (response.ok ? response.json() : null))
-      .catch(() => null);
-    import("@/data/uncensored-catalog.json")
-      .then(async ({ default: offline }) => {
-        if (!active) return;
-        setCatalogItems(offline as CatalogModel[]);
-        const data = await synced;
-        if (active && Array.isArray(data?.models) && data.models.length > offline.length) {
+      .then((data) => {
+        if (active && Array.isArray(data?.models) && data.models.length > offlineCatalog.length) {
           setCatalogItems(data.models);
         }
       })
-      .catch(async () => {
-        const data = await synced;
-        if (active && Array.isArray(data?.models)) setCatalogItems(data.models);
-      });
+      .catch(() => {});
     return () => {
       active = false;
       controller.abort();
@@ -208,7 +201,7 @@ export function useModelCatalog({
     savedLive,
   ]);
 
-  const loading = liveMode ? loadingLive : !catalogItems.length || loadingLive;
+  const loading = liveMode ? loadingLive : browsing && (!catalogItems.length || loadingLive);
 
   return {
     catalogItems,
