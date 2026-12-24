@@ -965,6 +965,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 	seenReadCalls := map[string]int{}
 	loopGuard := newAgentLoopGuard()
 	ledger := newTurnLedger()
+	autoVerifyRan := false
 	defer func() {
 		defaultAgentStats.record(body.Model, body.Provider, ledger)
 		if ev := ledger.summaryEvent(); ev != nil {
@@ -1378,8 +1379,68 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			}
 		}
 
-		// No tool calls -> final answer reached!
+		// No tool calls -> check if automatic post-edit verification is needed before finishing!
 		if len(stepToolCalls) == 0 {
+			if body.AutoVerify && !plan && workspacePath != "" && liveApprovalMode == "full" && !autoVerifyRan && step < maxSteps && ledger.needsAutoVerify() {
+				if verifyCmd := selectAutoVerifyCommand(workspacePath, ledger.modifiedFilesCopy()); verifyCmd != "" {
+					autoVerifyRan = true
+					verifyID := fmt.Sprintf("auto-verify-%d", step)
+					emitMu.Lock()
+					emitSSE(w, flusher, map[string]any{
+						"agent_event": "tool_call",
+						"id":          verifyID,
+						"tool":        "run_command",
+						"target":      verifyCmd,
+						"args":        verifyCmd,
+						"stepIndex":   step,
+						"maxSteps":    maxSteps,
+					})
+					emitMu.Unlock()
+					vStart := time.Now()
+					vOut, vSummary := runLiveCommandWithTimeouts(r.Context(), workspacePath, verifyCmd, 90*time.Second, 45*time.Second, func(chunk string) {
+						emitMu.Lock()
+						emitSSE(w, flusher, map[string]any{
+							"agent_event": "tool_output",
+							"id":          verifyID,
+							"tool":        "run_command",
+							"output":      chunk,
+						})
+						emitMu.Unlock()
+					})
+					vFailed := vSummary != "Exit 0"
+					ledger.recordTool("run_command", map[string]any{"command": verifyCmd}, func() string {
+						if vFailed {
+							return "Error: " + vSummary
+						}
+						return vOut
+					}())
+					emitMu.Lock()
+					emitSSE(w, flusher, map[string]any{
+						"agent_event": "tool_result",
+						"id":          verifyID,
+						"tool":        "run_command",
+						"target":      verifyCmd,
+						"summary":     "Auto-verify: " + vSummary,
+						"output":      headTailTrim(vOut, 3000, 6000),
+						"failed":      vFailed,
+						"durationMs":  time.Since(vStart).Milliseconds(),
+					})
+					emitMu.Unlock()
+					if vFailed && r.Context().Err() == nil {
+						convo = append(convo,
+							agentMessage{Role: "assistant", Content: stepContent},
+							agentMessage{
+								Role: "user",
+								Content: fmt.Sprintf(
+									"[Auto-verify FAILED for `%s` (%s)]\n%s\nFix the errors above before giving your final answer.",
+									verifyCmd, vSummary, headTailTrim(vOut, 2500, 5000),
+								),
+							},
+						)
+						continue
+					}
+				}
+			}
 			if alreadyStreamed {
 				if strings.TrimSpace(stepContent) == "" && strings.TrimSpace(stepThinking) != "" {
 					emitSSE(w, flusher, map[string]any{

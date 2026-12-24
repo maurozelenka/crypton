@@ -74,12 +74,13 @@ func (g *agentLoopGuard) recordResult(toolName, canonArgs, output string) string
 type turnLedger struct {
 	mu             sync.Mutex
 	startedAt      time.Time
-	filesModified  []string
-	fileSet        map[string]bool
-	toolsRun       int
-	commandsRun    int
-	failedTools    int
-	compactedChars int
+	filesModified    []string
+	fileSet          map[string]bool
+	toolsRun         int
+	commandsRun      int
+	failedTools      int
+	compactedChars   int
+	verifiedAfterEd  bool
 }
 
 func newTurnLedger() *turnLedger {
@@ -98,6 +99,9 @@ func (l *turnLedger) recordTool(name string, args map[string]any, output string)
 	l.toolsRun++
 	if name == "run_command" {
 		l.commandsRun++
+		if !isToolFailure(output) {
+			l.verifiedAfterEd = true
+		}
 	}
 	failed := isToolFailure(output)
 	if failed {
@@ -105,6 +109,7 @@ func (l *turnLedger) recordTool(name string, args map[string]any, output string)
 		return
 	}
 	if name == "edit_file" || name == "write_file" || name == "multi_edit" {
+		l.verifiedAfterEd = false
 		if p, ok := args["path"].(string); ok {
 			p = strings.TrimSpace(p)
 			if p != "" && !l.fileSet[p] {
@@ -113,6 +118,26 @@ func (l *turnLedger) recordTool(name string, args map[string]any, output string)
 			}
 		}
 	}
+}
+
+func (l *turnLedger) needsAutoVerify() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.filesModified) > 0 && !l.verifiedAfterEd
+}
+
+func (l *turnLedger) modifiedFilesCopy() []string {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]string, len(l.filesModified))
+	copy(out, l.filesModified)
+	return out
 }
 
 func (l *turnLedger) recordCompaction(savedChars int) {

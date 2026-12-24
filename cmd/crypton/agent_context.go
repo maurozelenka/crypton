@@ -150,17 +150,49 @@ func pruneAndCompactAgentConvo(convo []agentMessage, numCtx int) ([]agentMessage
 		if keepTailStart-keepHead >= 2 {
 			middle := out[keepHead:keepTailStart]
 			var summaryLines []string
-			seenFiles := make(map[string]bool)
+			modifiedFiles := make(map[string]bool)
+			inspectedFiles := make(map[string]bool)
 			toolCounts := make(map[string]int)
+			var userNotes []string
+			lastError := ""
 			for _, m := range middle {
-				if m.Role == "assistant" {
+				switch m.Role {
+				case "user":
+					note := strings.TrimSpace(m.Content)
+					if note != "" {
+						if len(note) > 220 {
+							note = note[:220] + "..."
+						}
+						userNotes = append(userNotes, note)
+					}
+				case "tool":
+					if isToolFailure(m.Content) {
+						errLine := strings.TrimSpace(m.Content)
+						if len(errLine) > 240 {
+							errLine = errLine[:240] + "..."
+						}
+						lastError = errLine
+					}
+				case "assistant":
 					for _, tc := range m.ToolCalls {
 						toolCounts[tc.Function.Name]++
 						if p, ok := tc.Function.Arguments["path"].(string); ok && strings.TrimSpace(p) != "" {
-							seenFiles[strings.TrimSpace(p)] = true
+							clean := strings.TrimSpace(p)
+							switch tc.Function.Name {
+							case "edit_file", "write_file", "multi_edit":
+								modifiedFiles[clean] = true
+							default:
+								inspectedFiles[clean] = true
+							}
 						}
 					}
 				}
+			}
+			if len(userNotes) > 0 {
+				if len(userNotes) > 4 {
+					userNotes = userNotes[len(userNotes)-4:]
+				}
+				summaryLines = append(summaryLines, "Earlier user instructions: "+strings.Join(userNotes, " | "))
 			}
 			if len(toolCounts) > 0 {
 				parts := make([]string, 0, len(toolCounts))
@@ -169,15 +201,32 @@ func pruneAndCompactAgentConvo(convo []agentMessage, numCtx int) ([]agentMessage
 				}
 				summaryLines = append(summaryLines, "Tools run: "+strings.Join(parts, ", "))
 			}
-			if len(seenFiles) > 0 {
-				files := make([]string, 0, len(seenFiles))
-				for f := range seenFiles {
+			if len(modifiedFiles) > 0 {
+				files := make([]string, 0, len(modifiedFiles))
+				for f := range modifiedFiles {
 					files = append(files, f)
 				}
 				if len(files) > 12 {
 					files = append(files[:12], fmt.Sprintf("... (+%d more)", len(files)-12))
 				}
-				summaryLines = append(summaryLines, "Files touched/inspected: "+strings.Join(files, ", "))
+				summaryLines = append(summaryLines, "Files modified: "+strings.Join(files, ", "))
+			}
+			if len(inspectedFiles) > 0 {
+				files := make([]string, 0, len(inspectedFiles))
+				for f := range inspectedFiles {
+					if !modifiedFiles[f] {
+						files = append(files, f)
+					}
+				}
+				if len(files) > 10 {
+					files = append(files[:10], fmt.Sprintf("... (+%d more)", len(files)-10))
+				}
+				if len(files) > 0 {
+					summaryLines = append(summaryLines, "Files inspected: "+strings.Join(files, ", "))
+				}
+			}
+			if lastError != "" {
+				summaryLines = append(summaryLines, "Latest error seen: "+lastError)
 			}
 			digest := fmt.Sprintf("[Auto-compacted %d earlier agent messages to stay within context window]", len(middle))
 			if len(summaryLines) > 0 {
