@@ -11,8 +11,22 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+var (
+	catalogHTTPClient = &http.Client{Timeout: 10 * time.Second}
+	catalogMemMu      sync.Mutex
+	liveCatalogCache  = make(map[string]cachedLiveCatalog)
+	syncedCatalogMem  []map[string]any
+	syncedCatalogAt   time.Time
+)
+
+type cachedLiveCatalog struct {
+	expiresAt time.Time
+	models    []liveCatalogModel
+}
 
 const remoteCatalogURL = "https://raw.githubusercontent.com/maurozelenka/crypton/main/client/src/data/uncensored-catalog.json"
 
@@ -155,8 +169,7 @@ func queryHFModels(ctx context.Context, search, sortBy string, limit int) ([]hfS
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "Crypton-Desktop/1.2")
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := catalogHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -217,6 +230,16 @@ func (s *Server) handleCatalogLive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	cacheKey := strings.ToLower(q)
+	catalogMemMu.Lock()
+	if cached, ok := liveCatalogCache[cacheKey]; ok && time.Now().Before(cached.expiresAt) {
+		modelsCopy := append([]liveCatalogModel(nil), cached.models...)
+		catalogMemMu.Unlock()
+		sendJSON(w, http.StatusOK, map[string]any{"models": modelsCopy, "cached": true})
+		return
+	}
+	catalogMemMu.Unlock()
+
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
 
@@ -229,7 +252,7 @@ func (s *Server) handleCatalogLive(w http.ResponseWriter, r *http.Request) {
 		}
 		rawItems = items
 	} else {
-		// Day-0 latest uncensored / abliterated / heretic GGUF releases from vetted quantizers
+		// Day-0 latest uncensored / abliterated / heretic GGUF releases fetched concurrently.
 		type hfQuery struct {
 			search string
 			author string
@@ -242,28 +265,39 @@ func (s *Server) handleCatalogLive(w http.ResponseWriter, r *http.Request) {
 			{search: "", author: "OpenUncensored"},
 			{search: "abliterated", author: "bartowski"},
 		}
+		buckets := make([][]hfSearchItem, len(queries))
+		var wg sync.WaitGroup
+		for i, qSpec := range queries {
+			wg.Add(1)
+			go func(idx int, spec hfQuery) {
+				defer wg.Done()
+				u := "https://huggingface.co/api/models?filter=gguf&sort=lastModified&direction=-1&limit=10&author=" + url.QueryEscape(spec.author)
+				if spec.search != "" {
+					u += "&search=" + url.QueryEscape(spec.search)
+				}
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+				if err != nil {
+					return
+				}
+				req.Header.Set("User-Agent", "Crypton-Desktop/1.2")
+				resp, err := catalogHTTPClient.Do(req)
+				if err != nil {
+					return
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					var items []hfSearchItem
+					if json.NewDecoder(resp.Body).Decode(&items) == nil {
+						buckets[idx] = items
+					}
+				}
+			}(i, qSpec)
+		}
+		wg.Wait()
+
 		seen := make(map[string]bool)
-		for _, qSpec := range queries {
-			u := "https://huggingface.co/api/models?filter=gguf&sort=lastModified&direction=-1&limit=10&author=" + url.QueryEscape(qSpec.author)
-			if qSpec.search != "" {
-				u += "&search=" + url.QueryEscape(qSpec.search)
-			}
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-			if err != nil {
-				continue
-			}
-			req.Header.Set("User-Agent", "Crypton-Desktop/1.2")
-			client := &http.Client{Timeout: 8 * time.Second}
-			resp, err := client.Do(req)
-			if err != nil {
-				continue
-			}
-			var items []hfSearchItem
-			if resp.StatusCode == http.StatusOK {
-				_ = json.NewDecoder(resp.Body).Decode(&items)
-			}
-			resp.Body.Close()
-			for _, it := range items {
+		for _, bucket := range buckets {
+			for _, it := range bucket {
 				if it.ID == "" || seen[it.ID] {
 					continue
 				}
@@ -292,6 +326,17 @@ func (s *Server) handleCatalogLive(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
+	if len(out) > 0 {
+		catalogMemMu.Lock()
+		if len(liveCatalogCache) >= 32 {
+			clear(liveCatalogCache)
+		}
+		liveCatalogCache[cacheKey] = cachedLiveCatalog{
+			expiresAt: time.Now().Add(5 * time.Minute),
+			models:    append([]liveCatalogModel(nil), out...),
+		}
+		catalogMemMu.Unlock()
+	}
 	sendJSON(w, http.StatusOK, map[string]any{"models": out})
 }
 
@@ -312,6 +357,15 @@ func (s *Server) handleCatalogSynced(w http.ResponseWriter, r *http.Request) {
 		sendJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
 		return
 	}
+	catalogMemMu.Lock()
+	if len(syncedCatalogMem) > 0 && time.Since(syncedCatalogAt) < 15*time.Minute {
+		cached := syncedCatalogMem
+		catalogMemMu.Unlock()
+		sendJSON(w, http.StatusOK, map[string]any{"models": cached, "source": "memory"})
+		return
+	}
+	catalogMemMu.Unlock()
+
 	cachePath, _ := catalogCachePath()
 
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -320,12 +374,15 @@ func (s *Server) handleCatalogSynced(w http.ResponseWriter, r *http.Request) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, remoteCatalogURL, nil)
 	if err == nil {
 		req.Header.Set("User-Agent", "Crypton-Desktop/1.2")
-		client := &http.Client{Timeout: 5 * time.Second}
-		if resp, err := client.Do(req); err == nil {
+		if resp, err := catalogHTTPClient.Do(req); err == nil {
 			defer resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				var parsed []map[string]any
 				if err := json.NewDecoder(resp.Body).Decode(&parsed); err == nil && len(parsed) > 50 {
+					catalogMemMu.Lock()
+					syncedCatalogMem = parsed
+					syncedCatalogAt = time.Now()
+					catalogMemMu.Unlock()
 					if cachePath != "" {
 						if b, err := json.Marshal(parsed); err == nil {
 							_ = os.WriteFile(cachePath+".tmp", b, 0o644)

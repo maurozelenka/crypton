@@ -127,9 +127,10 @@ func (e *NativeEngine) stopLocked() {
 	e.loadedCtx = 0
 }
 
+var engineHealthClient = &http.Client{Timeout: 800 * time.Millisecond}
+
 func (e *NativeEngine) isHealthy() bool {
-	client := &http.Client{Timeout: 800 * time.Millisecond}
-	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/health", nativeLlamaPort))
+	resp, err := engineHealthClient.Get(fmt.Sprintf("http://127.0.0.1:%d/health", nativeLlamaPort))
 	if err != nil {
 		return false
 	}

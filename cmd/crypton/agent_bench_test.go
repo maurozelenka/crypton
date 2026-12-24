@@ -1,0 +1,59 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+func BenchmarkPruneAndCompactAgentConvo(b *testing.B) {
+	big := strings.Repeat("func example() { return 42 }\n", 80)
+	convo := []agentMessage{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "refactor project"},
+		{Role: "assistant", ToolCalls: []ollamaToolReq{makeTestToolCall("t1", "read_file", map[string]any{"path": "a.go"})}},
+		{Role: "tool", ToolCallID: "t1", Content: big},
+		{Role: "assistant", ToolCalls: []ollamaToolReq{makeTestToolCall("t2", "edit_file", map[string]any{"path": "a.go"})}},
+		{Role: "tool", ToolCallID: "t2", Content: "Applied"},
+		{Role: "assistant", Content: "step 3"},
+		{Role: "user", Content: "next"},
+		{Role: "assistant", Content: "step 4"},
+		{Role: "user", Content: "latest"},
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = pruneAndCompactAgentConvo(convo, 4096)
+	}
+}
+
+func BenchmarkLocateAndApplyEditFuzzy(b *testing.B) {
+	file := strings.Repeat("func noop() {\n\treturn\n}\n", 100) + "func target() string {\n\treturn \"old\"\n}\n"
+	old := "func target() string {\n    return \"old\"\n}"
+	rep := "func target() string {\n    return \"new\"\n}"
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, ok, _ := locateAndApplyEdit(file, old, rep)
+		if !ok {
+			b.Fatal("expected match")
+		}
+	}
+}
+
+func BenchmarkGitignoreMatch(b *testing.B) {
+	m := parseGitignore("*.log\n!important.log\nnode_modules/\ndist/\n**/generated/**\n/secret.env\n")
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = m.Match("apps/web/generated/schema.ts", false)
+		_ = m.Match("cmd/crypton/agent.go", false)
+	}
+}
+
+func BenchmarkRepairAndUnmarshalJSON(b *testing.B) {
+	raw := "```json\n{\"path\": \"cmd/crypton/agent.go\", \"old_text\": \"line1\nline2\",}\n```"
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var dst map[string]any
+		if err := repairAndUnmarshalJSON(raw, &dst); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
