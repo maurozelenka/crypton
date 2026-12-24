@@ -43,19 +43,21 @@ func (c *mcpClient) rpc(ctx context.Context, method string, params any, dest any
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", c.endpoint, bytes.NewReader(raw))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set("Content-Type", "application/json")
-	if c.session != "" {
-		req.Header.Set("Mcp-Session-Id", c.session)
-	}
-	if method != "initialize" {
-		req.Header.Set("MCP-Protocol-Version", c.version)
-	}
-	resp, err := mcpHTTP.Do(req)
+	resp, err := doRequestWithRetry(ctx, mcpHTTP, func() (*http.Request, error) {
+		req, rerr := http.NewRequestWithContext(ctx, "POST", c.endpoint, bytes.NewReader(raw))
+		if rerr != nil {
+			return nil, rerr
+		}
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Content-Type", "application/json")
+		if c.session != "" {
+			req.Header.Set("Mcp-Session-Id", c.session)
+		}
+		if method != "initialize" {
+			req.Header.Set("MCP-Protocol-Version", c.version)
+		}
+		return req, nil
+	}, 2)
 	if err != nil {
 		return err
 	}
@@ -209,7 +211,7 @@ func callMCP(ctx context.Context, endpoint, name string, args map[string]any) (s
 	}
 	value := strings.Join(text, "\n")
 	if len(value) > 12000 {
-		value = value[:12000] + "\n[truncated]"
+		value = headTailTrim(value, 4000, 7800)
 	}
 	if result.IsError {
 		return "", fmt.Errorf("MCP tool failed: %s", value)

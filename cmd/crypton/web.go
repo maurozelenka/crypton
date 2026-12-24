@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -55,8 +57,61 @@ func unwrapDDGURL(raw string) string {
 	return raw
 }
 
+type webCacheEntry struct {
+	expiresAt time.Time
+	source    WebSource
+	results   []WebSource
+}
+
+var (
+	webCacheMu sync.Mutex
+	webCache   = make(map[string]webCacheEntry)
+)
+
+func isPrivateOrLocalHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+	}
+	return false
+}
+
+func isSafePublicHTTPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return false
+	}
+	return !isPrivateOrLocalHost(u.Hostname())
+}
+
+var sharedWebClient = &http.Client{
+	Timeout: 8 * time.Second,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("too many redirects")
+		}
+		if !isSafePublicHTTPURL(req.URL.String()) {
+			return fmt.Errorf("redirect to private or local address blocked")
+		}
+		return nil
+	},
+}
+
 func fetchURLSnippet(ctx context.Context, targetURL string) (WebSource, error) {
-	client := &http.Client{Timeout: 8 * time.Second}
+	if !isSafePublicHTTPURL(targetURL) {
+		return WebSource{}, fmt.Errorf("blocked non-public URL")
+	}
+	cacheKey := "url:" + targetURL
+	webCacheMu.Lock()
+	if e, ok := webCache[cacheKey]; ok && time.Now().Before(e.expiresAt) {
+		webCacheMu.Unlock()
+		return e.source, nil
+	}
+	webCacheMu.Unlock()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return WebSource{}, err
@@ -64,7 +119,7 @@ func fetchURLSnippet(ctx context.Context, targetURL string) (WebSource, error) {
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8")
 
-	resp, err := client.Do(req)
+	resp, err := sharedWebClient.Do(req)
 	if err != nil {
 		return WebSource{}, err
 	}
@@ -85,11 +140,26 @@ func fetchURLSnippet(ctx context.Context, targetURL string) (WebSource, error) {
 	if len(text) > 2200 {
 		text = text[:2200] + "..."
 	}
-	return WebSource{Title: title, URL: targetURL, Snippet: text}, nil
+	src := WebSource{Title: title, URL: targetURL, Snippet: text}
+	webCacheMu.Lock()
+	if len(webCache) >= 64 {
+		clear(webCache)
+	}
+	webCache[cacheKey] = webCacheEntry{expiresAt: time.Now().Add(3 * time.Minute), source: src}
+	webCacheMu.Unlock()
+	return src, nil
 }
 
 func searchDuckDuckGo(ctx context.Context, query string, maxResults int) []WebSource {
-	client := &http.Client{Timeout: 8 * time.Second}
+	cacheKey := fmt.Sprintf("ddg:%d:%s", maxResults, strings.ToLower(strings.TrimSpace(query)))
+	webCacheMu.Lock()
+	if e, ok := webCache[cacheKey]; ok && time.Now().Before(e.expiresAt) {
+		out := append([]WebSource(nil), e.results...)
+		webCacheMu.Unlock()
+		return out
+	}
+	webCacheMu.Unlock()
+
 	endpoint := "https://html.duckduckgo.com/html/?q=" + url.QueryEscape(query)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -98,7 +168,7 @@ func searchDuckDuckGo(ctx context.Context, query string, maxResults int) []WebSo
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9,es;q=0.8")
 
-	resp, err := client.Do(req)
+	resp, err := sharedWebClient.Do(req)
 	if err != nil {
 		return nil
 	}
@@ -138,6 +208,14 @@ func searchDuckDuckGo(ctx context.Context, query string, maxResults int) []WebSo
 			URL:     href,
 			Snippet: snip,
 		})
+	}
+	if len(results) > 0 {
+		webCacheMu.Lock()
+		if len(webCache) >= 64 {
+			clear(webCache)
+		}
+		webCache[cacheKey] = webCacheEntry{expiresAt: time.Now().Add(3 * time.Minute), results: append([]WebSource(nil), results...)}
+		webCacheMu.Unlock()
 	}
 	return results
 }
