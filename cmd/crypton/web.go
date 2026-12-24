@@ -68,13 +68,20 @@ var (
 	webCache   = make(map[string]webCacheEntry)
 )
 
+func isBlockedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+}
+
 func isPrivateOrLocalHost(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
 	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") {
 		return true
 	}
 	if ip := net.ParseIP(h); ip != nil {
-		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()
+		return isBlockedIP(ip)
 	}
 	return false
 }
@@ -87,8 +94,48 @@ func isSafePublicHTTPURL(raw string) bool {
 	return !isPrivateOrLocalHost(u.Hostname())
 }
 
+// safePublicDialContext resolves hostnames before connecting and refuses any private,
+// loopback, link-local, or multicast IP, preventing DNS-rebinding SSRF bypasses.
+func safePublicDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if isPrivateOrLocalHost(host) {
+		return nil, fmt.Errorf("blocked connection to non-public host %q", host)
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	if ip := net.ParseIP(host); ip != nil {
+		if isBlockedIP(ip) {
+			return nil, fmt.Errorf("blocked connection to non-public IP %s", ip)
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("host %q resolved to no addresses", host)
+	}
+	for _, ipa := range ips {
+		if isBlockedIP(ipa.IP) {
+			return nil, fmt.Errorf("blocked connection to host %q resolving to non-public IP %s", host, ipa.IP)
+		}
+	}
+	// Dial the first validated literal IP directly so DNS cannot rebind between check and connect.
+	return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+}
+
 var sharedWebClient = &http.Client{
 	Timeout: 8 * time.Second,
+	Transport: &http.Transport{
+		DialContext:           safePublicDialContext,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 6 * time.Second,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       60 * time.Second,
+	},
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return fmt.Errorf("too many redirects")
@@ -221,14 +268,13 @@ func searchDuckDuckGo(ctx context.Context, query string, maxResults int) []WebSo
 }
 
 func searchWikipediaFallback(ctx context.Context, query string, maxResults int) []WebSource {
-	client := &http.Client{Timeout: 6 * time.Second}
 	endpoint := fmt.Sprintf("https://en.wikipedia.org/w/api.php?action=opensearch&search=%s&limit=%d&namespace=0&format=json", url.QueryEscape(query), maxResults)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil
 	}
 	req.Header.Set("User-Agent", "Crypton/1.0 (https://github.com/maurozelenka/crypton)")
-	resp, err := client.Do(req)
+	resp, err := sharedWebClient.Do(req)
 	if err != nil {
 		return nil
 	}

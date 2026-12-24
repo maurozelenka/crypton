@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 )
 
 // readMultipleFiles reads up to 8 workspace files concurrently under a shared character budget,
@@ -88,9 +89,17 @@ func containsWholeWord(line, symbol string) bool {
 			return false
 		}
 		abs := start + idx
-		leftOK := abs == 0 || !isIdentChar(rune(line[abs-1]))
+		leftOK := abs == 0
+		if !leftOK {
+			r, _ := utf8.DecodeLastRuneInString(line[:abs])
+			leftOK = !isIdentChar(r)
+		}
 		rightPos := abs + len(symbol)
-		rightOK := rightPos >= len(line) || !isIdentChar(rune(line[rightPos]))
+		rightOK := rightPos >= len(line)
+		if !rightOK {
+			r, _ := utf8.DecodeRuneInString(line[rightPos:])
+			rightOK = !isIdentChar(r)
+		}
 		if leftOK && rightOK {
 			return true
 		}
@@ -103,6 +112,11 @@ func findSymbolReferences(ctx context.Context, root, symbol string, maxHits int)
 	if strings.TrimSpace(root) == "" {
 		return "No local project folder is currently selected.", "No folder"
 	}
+	base, err := safeWorkspacePath(root, "")
+	if err != nil {
+		return "Error: " + err.Error(), "Invalid folder"
+	}
+	root = base
 	symbol = strings.TrimSpace(symbol)
 	if len(symbol) < 2 {
 		return "Error: symbol must be at least 2 characters.", "Invalid symbol"
@@ -118,7 +132,10 @@ func findSymbolReferences(ctx context.Context, root, symbol string, maxHits int)
 	gi := loadWorkspaceGitignore(root)
 	var jobsList []fileJob
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			return fs.SkipAll
+		}
+		if err != nil || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		name := d.Name()
@@ -181,6 +198,20 @@ func findSymbolReferences(ctx context.Context, root, symbol string, maxHits int)
 				if err != nil {
 					continue
 				}
+				var probe [512]byte
+				pn, _ := f.Read(probe[:])
+				isBin := false
+				for i := 0; i < pn; i++ {
+					if probe[i] == 0 {
+						isBin = true
+						break
+					}
+				}
+				if isBin {
+					_ = f.Close()
+					continue
+				}
+				_, _ = f.Seek(0, 0)
 				scanner := bufio.NewScanner(f)
 				scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
 				lineNo := 0

@@ -56,6 +56,11 @@ func exploreCodebase(ctx context.Context, root, query string, maxFiles int) (str
 	if strings.TrimSpace(root) == "" {
 		return "No local project folder is currently selected.", "No folder"
 	}
+	base, err := safeWorkspacePath(root, "")
+	if err != nil {
+		return "Error: " + err.Error(), "Invalid folder"
+	}
+	root = base
 	tokens := tokenizeExplorerQuery(query)
 	if len(tokens) == 0 {
 		return "Error: provide a non-empty query with keywords or symbols to explore.", "Empty query"
@@ -74,7 +79,10 @@ func exploreCodebase(ctx context.Context, root, query string, maxFiles int) (str
 	const maxWalkFiles = 4000
 
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			return fs.SkipAll
+		}
+		if err != nil || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		name := d.Name()
@@ -153,6 +161,20 @@ func exploreCodebase(ctx context.Context, root, query string, maxFiles int) (str
 				if err != nil {
 					continue
 				}
+				var probe [512]byte
+				pn, _ := f.Read(probe[:])
+				isBin := false
+				for i := 0; i < pn; i++ {
+					if probe[i] == 0 {
+						isBin = true
+						break
+					}
+				}
+				if isBin {
+					_ = f.Close()
+					continue
+				}
+				_, _ = f.Seek(0, 0)
 				var snippets []string
 				matchedTokens := make(map[string]bool)
 				scanner := bufio.NewScanner(f)
