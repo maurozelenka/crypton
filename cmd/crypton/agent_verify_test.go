@@ -21,4 +21,13 @@ func TestQuickVerifyEditedContentGoAndJSON(t *testing.T) {
 	if errMsg := quickVerifyEditedContent("notes.md", []byte("# hello")); errMsg != "" {
 		t.Fatalf("expected non-checked extension to pass, got %q", errMsg)
 	}
+	if errMsg := quickVerifyEditedContent("app.tsx", []byte("export function App() { const s = \"unmatched {\"; return (<div>ok</div>); }\n")); errMsg != "" {
+		t.Fatalf("expected valid TSX with string literal brace to pass, got %q", errMsg)
+	}
+	if errMsg := quickVerifyEditedContent("broken.ts", []byte("export function broken() {\n  if (true) {\n    return 1;\n}\n")); !strings.Contains(errMsg, "unclosed '{'") {
+		t.Fatalf("expected unclosed brace error in TS, got %q", errMsg)
+	}
+	if errMsg := quickVerifyEditedContent("bad.css", []byte(".card { color: red; ]] }\n")); !strings.Contains(errMsg, "mismatched ']'") {
+		t.Fatalf("expected mismatched bracket error in CSS, got %q", errMsg)
+	}
 }

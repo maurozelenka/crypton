@@ -773,6 +773,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		if gitCtx := workspaceGitContext(r.Context(), workspacePath); gitCtx != "" {
 			workspaceHint += "\n" + gitCtx
 		}
+		if tcHint := detectProjectToolchain(workspacePath); tcHint != "" {
+			workspaceHint += "\n" + tcHint
+		}
 		if body.Memory != "" {
 			workspaceHint += "\nUser-maintained project notes:\n" + body.Memory[:min(6000, len(body.Memory))]
 		}
@@ -1165,9 +1168,14 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				ollamaReq["think"] = false
 			}
 			reqPayload, _ := json.Marshal(ollamaReq)
-			req, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, ollamaBase+"/api/chat", bytes.NewReader(reqPayload))
-			req.Header.Set("Content-Type", "application/json")
-			resp, err := s.httpClient.Do(req)
+			resp, err := doRequestWithRetry(r.Context(), s.httpClient, func() (*http.Request, error) {
+				req, reqErr := http.NewRequestWithContext(r.Context(), http.MethodPost, ollamaBase+"/api/chat", bytes.NewReader(reqPayload))
+				if reqErr != nil {
+					return nil, reqErr
+				}
+				req.Header.Set("Content-Type", "application/json")
+				return req, nil
+			}, 3)
 			if err != nil {
 				emitSSE(w, flusher, map[string]any{
 					"message": map[string]string{"content": "Agent error: " + err.Error()},
@@ -1187,9 +1195,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				if body.ThinkingLevel == "off" && strings.Contains(lowerErr, "think") {
 					delete(ollamaReq, "think")
 					reqPayload, _ = json.Marshal(ollamaReq)
-					req, _ = http.NewRequestWithContext(r.Context(), http.MethodPost, ollamaBase+"/api/chat", bytes.NewReader(reqPayload))
-					req.Header.Set("Content-Type", "application/json")
-					resp, err = s.httpClient.Do(req)
+					retryReq, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, ollamaBase+"/api/chat", bytes.NewReader(reqPayload))
+					retryReq.Header.Set("Content-Type", "application/json")
+					resp, err = s.httpClient.Do(retryReq)
 					if err != nil {
 						emitSSE(w, flusher, map[string]any{
 							"message": map[string]string{"content": "Agent error: " + err.Error()},
