@@ -208,7 +208,7 @@ func normalizeToolCallArgs(toolName string, args map[string]any) map[string]any 
 	}
 
 	switch toolName {
-	case "read_file", "write_file", "edit_file", "multi_edit":
+	case "read_file", "write_file", "edit_file", "multi_edit", "file_outline":
 		alias("path", "file_path", "filepath", "file", "filename", "target")
 		if p, ok := out["path"].(string); ok {
 			p = strings.TrimSpace(strings.Trim(p, `"'`))

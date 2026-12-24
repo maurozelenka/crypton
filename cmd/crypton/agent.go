@@ -219,6 +219,23 @@ var workspaceAgentTools = []map[string]any{
 	{
 		"type": "function",
 		"function": map[string]any{
+			"name":        "file_outline",
+			"description": "Inspect the structural symbol outline (types, functions, methods, classes) and exact start-end line numbers of a source file before reading specific line ranges.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path": map[string]any{
+						"type":        "string",
+						"description": "Relative file path inside the project folder, e.g. 'cmd/crypton/agent.go'",
+					},
+				},
+				"required": []string{"path"},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
 			"name":        "find_references",
 			"description": "Find all whole-word call sites and references to a function, type, or symbol across the project in parallel.",
 			"parameters": map[string]any{
@@ -609,6 +626,11 @@ func executeAgentTool(ctx context.Context, workspacePath, name string, args map[
 		txt, sum := readMultipleFiles(workspacePath, paths, int(maxL))
 		return txt, sum, nil
 
+	case "file_outline":
+		rel, _ := args["path"].(string)
+		txt, sum := workspaceFileOutline(workspacePath, rel)
+		return txt, sum, nil
+
 	case "find_references":
 		sym, _ := args["symbol"].(string)
 		if sym == "" {
@@ -897,7 +919,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			for _, tool := range activeTools {
 				name := tool["function"].(map[string]any)["name"].(string)
 				switch name {
-				case "explore_codebase", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files":
+				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "read_tool_output":
 					filtered = append(filtered, tool)
 					allowed[name] = true
 				}
