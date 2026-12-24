@@ -951,8 +951,9 @@ type agentRequest struct {
 	CLIPaths       map[string]string `json:"cliPaths"`
 	AutoVerify     bool              `json:"autoVerify"`
 	AutoCheckpoint *bool             `json:"autoCheckpoint"`
-	AutoCompact    *bool             `json:"autoCompact"`
-	Policy         *EngagementPolicy `json:"policy,omitempty"`
+	AutoCompact    *bool               `json:"autoCompact"`
+	Policy         *EngagementPolicy   `json:"policy,omitempty"`
+	FallbackModels []modelFallbackSpec `json:"fallbackModels,omitempty"`
 }
 
 var reInlineToolCall = regexp.MustCompile(`(?s)<tool_call>\s*(\{.*?\})\s*</tool_call>`)
@@ -1282,6 +1283,29 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 	}
 	autoVerifyRan := false
 	streamRecoveries := 0
+	fallbacks := newFallbackChain(body.FallbackModels)
+	tryFallback := func(reason string) bool {
+		fb, ok := fallbacks.next()
+		if !ok {
+			return false
+		}
+		prev := body.Model
+		body.Provider = fb.Provider
+		body.Model = fb.Model
+		body.BaseURL = fb.BaseURL
+		body.APIKey = fb.APIKey
+		useNative = false
+		useOpenAI = fb.Provider == "openai"
+		useOpenAIStream = useOpenAI
+		writeSSE(map[string]any{
+			"agent_event": "model_fallback",
+			"from":        prev,
+			"to":          fb.Model,
+			"provider":    fb.Provider,
+			"reason":      reason,
+		})
+		return true
+	}
 	if !body.internal {
 		defaultRunRegistry.register(turnID, body.ThreadID, workspacePath, body.Model, body.Provider, cancelRun)
 		defaultTurnJournal.begin(turnID, body.ThreadID, workspacePath, body.Model, body.Provider, task)
@@ -1402,6 +1426,10 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				}, 3)
 			}
 			if err != nil {
+				if r.Context().Err() == nil && tryFallback(err.Error()) {
+					step--
+					continue
+				}
 				writeSSE(map[string]any{
 					"message": map[string]string{"content": "Engine error: " + err.Error()},
 					"done":    true,
@@ -1412,6 +1440,10 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				errBytes, _ := io.ReadAll(resp.Body)
 				resp.Body.Close()
+				if !useNative && shouldTriggerModelFallback(resp.StatusCode) && r.Context().Err() == nil && tryFallback(fmt.Sprintf("HTTP %d", resp.StatusCode)) {
+					step--
+					continue
+				}
 				if useNative {
 					stopKeepalive()
 					s.streamNativeFallbackBodyOnly(w, r, flusher, body.Model, temp, agentSummaryMessages(convo))
@@ -1576,6 +1608,10 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				return req, nil
 			}, 3)
 			if err != nil {
+				if r.Context().Err() == nil && tryFallback(err.Error()) {
+					step--
+					continue
+				}
 				writeSSE(map[string]any{
 					"message": map[string]string{"content": "Agent error: " + err.Error()},
 					"done":    true,
@@ -1632,6 +1668,10 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				respBytes, _ := io.ReadAll(resp.Body)
 				resp.Body.Close()
+				if shouldTriggerModelFallback(resp.StatusCode) && r.Context().Err() == nil && tryFallback(fmt.Sprintf("HTTP %d", resp.StatusCode)) {
+					step--
+					continue
+				}
 				writeSSE(map[string]any{
 					"message": map[string]string{"content": "Ollama error: " + strings.TrimSpace(string(respBytes))},
 					"done":    true,
