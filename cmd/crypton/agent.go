@@ -770,6 +770,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		if refs := idx.relevant(task, 10); refs != "" {
 			workspaceHint += "\nPotentially related declarations and files:\n" + refs
 		}
+		if gitCtx := workspaceGitContext(r.Context(), workspacePath); gitCtx != "" {
+			workspaceHint += "\n" + gitCtx
+		}
 		if body.Memory != "" {
 			workspaceHint += "\nUser-maintained project notes:\n" + body.Memory[:min(6000, len(body.Memory))]
 		}
@@ -980,12 +983,17 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			} else {
 				cleanBase := strings.TrimRight(strings.TrimSpace(body.BaseURL), "/")
 				rawPayload, _ := json.Marshal(payload)
-				req, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, cleanBase+"/chat/completions", bytes.NewReader(rawPayload))
-				req.Header.Set("Content-Type", "application/json")
-				if strings.TrimSpace(body.APIKey) != "" {
-					req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(body.APIKey))
-				}
-				resp, err = s.httpClient.Do(req)
+				resp, err = doRequestWithRetry(r.Context(), s.httpClient, func() (*http.Request, error) {
+					req, reqErr := http.NewRequestWithContext(r.Context(), http.MethodPost, cleanBase+"/chat/completions", bytes.NewReader(rawPayload))
+					if reqErr != nil {
+						return nil, reqErr
+					}
+					req.Header.Set("Content-Type", "application/json")
+					if strings.TrimSpace(body.APIKey) != "" {
+						req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(body.APIKey))
+					}
+					return req, nil
+				}, 3)
 			}
 			if err != nil {
 				emitSSE(w, flusher, map[string]any{
