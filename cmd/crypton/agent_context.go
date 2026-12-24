@@ -30,6 +30,75 @@ func headTailTrim(s string, head, tail int) string {
 	return s[:head] + fmt.Sprintf("\n... [trimmed %d chars from earlier step; re-read if needed] ...\n", omitted) + s[len(s)-tail:]
 }
 
+// extractOutlineStub builds a compact declaration outline with line numbers from a
+// read_file result (Freebuff compaction-working-set pattern) so the model can re-read
+// specific line ranges instead of re-reading entire files after pruning.
+func extractOutlineStub(content string, maxEntries int) string {
+	if maxEntries <= 0 {
+		maxEntries = 14
+	}
+	var entries []string
+	for idx, rawLine := range strings.Split(content, "\n") {
+		lineNum := idx + 1
+		body := rawLine
+		// Strip leading "123: " line prefix from readSourceRange if present.
+		if colon := strings.Index(rawLine, ": "); colon > 0 && colon <= 6 {
+			allDigits := true
+			for k := 0; k < colon; k++ {
+				if rawLine[k] < '0' || rawLine[k] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				n := 0
+				for k := 0; k < colon; k++ {
+					n = n*10 + int(rawLine[k]-'0')
+				}
+				lineNum = n
+				body = rawLine[colon+2:]
+			}
+		}
+		if m := declarations.FindStringSubmatch(body); m != nil {
+			entries = append(entries, fmt.Sprintf("L%d %s %s", lineNum, m[1], m[2]))
+			if len(entries) >= maxEntries {
+				break
+			}
+		}
+	}
+	if len(entries) == 0 {
+		return ""
+	}
+	return "Outline: " + strings.Join(entries, ", ")
+}
+
+// sanitizeStepToolCalls caps runaway responses (Freebuff stream-parser protection) and
+// deduplicates identical consecutive read-only calls before execution.
+func sanitizeStepToolCalls(calls []ollamaToolReq, maxPerStep int) []ollamaToolReq {
+	if maxPerStep <= 0 {
+		maxPerStep = 12
+	}
+	if len(calls) == 0 {
+		return calls
+	}
+	out := make([]ollamaToolReq, 0, min(len(calls), maxPerStep))
+	seenRead := make(map[string]bool)
+	for _, tc := range calls {
+		if len(out) >= maxPerStep {
+			break
+		}
+		if !needsApproval(tc.Function.Name) {
+			key := tc.Function.Name + ":" + fmt.Sprint(tc.Function.Arguments)
+			if seenRead[key] {
+				continue
+			}
+			seenRead[key] = true
+		}
+		out = append(out, tc)
+	}
+	return out
+}
+
 // buildToolCallMeta maps each tool_call_id to (toolName, targetPath).
 func buildToolCallMeta(convo []agentMessage) map[string][2]string {
 	meta := make(map[string][2]string)
@@ -118,7 +187,7 @@ func pruneAndCompactAgentConvo(convo []agentMessage, numCtx int) ([]agentMessage
 		}
 	}
 
-	// Pass 2: Head+tail trim older tool results if over softBudget.
+	// Pass 2: Head+tail trim older tool results if over softBudget, preserving symbol outlines for reads.
 	totalChars := convoCharLen(out)
 	if totalChars > softBudget {
 		for i := 1; i < recentStart && totalChars > softBudget; i++ {
@@ -127,6 +196,11 @@ func pruneAndCompactAgentConvo(convo []agentMessage, numCtx int) ([]agentMessage
 			}
 			origLen := len(out[i].Content)
 			trimmed := headTailTrim(out[i].Content, 340, 260)
+			if info, ok := meta[out[i].ToolCallID]; ok && (info[0] == "read_file" || info[0] == "read_files") {
+				if outline := extractOutlineStub(out[i].Content, 12); outline != "" {
+					trimmed = fmt.Sprintf("[pruned %s (%d chars) — %s]\n%s", info[1], origLen, outline, headTailTrim(out[i].Content, 200, 140))
+				}
+			}
 			if len(trimmed) < origLen {
 				out[i].Content = trimmed
 				totalChars -= origLen - len(trimmed)

@@ -136,3 +136,27 @@ func TestExecuteToolBatchesMixedParallelAndSequential(t *testing.T) {
 		t.Fatalf("expected concurrent execution for read-only batches, maxParallel=%d", maxParallel)
 	}
 }
+
+func TestExtractOutlineStubAndSanitizeStepToolCalls(t *testing.T) {
+	src := "Lines 1-40 of 40\n1: package main\n2: type Server struct{}\n15: func handleAgent() {}\n30: func runLoop() {}\n"
+	outline := extractOutlineStub(src, 10)
+	if !strings.Contains(outline, "L2 type Server") || !strings.Contains(outline, "L15 func handleAgent") || !strings.Contains(outline, "L30 func runLoop") {
+		t.Fatalf("expected line-numbered declaration outline, got %q", outline)
+	}
+
+	// Simulate a runaway response with 20 tool calls including duplicate read_file calls.
+	var calls []ollamaToolReq
+	for i := 0; i < 5; i++ {
+		calls = append(calls, makeTestToolCall("dup", "read_file", map[string]any{"path": "a.go"}))
+	}
+	for i := 0; i < 20; i++ {
+		calls = append(calls, makeTestToolCall("r", "read_file", map[string]any{"path": "f" + string(rune('a'+i)) + ".go"}))
+	}
+	sanitized := sanitizeStepToolCalls(calls, 12)
+	if len(sanitized) != 12 {
+		t.Fatalf("expected runaway tool calls to be capped at 12, got %d", len(sanitized))
+	}
+	if sanitized[0].Function.Arguments["path"] != "a.go" || sanitized[1].Function.Arguments["path"] != "fa.go" {
+		t.Fatalf("expected duplicate read_file(a.go) calls to be deduplicated, got %+v", sanitized[:2])
+	}
+}

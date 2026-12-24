@@ -966,6 +966,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 	loopGuard := newAgentLoopGuard()
 	ledger := newTurnLedger()
 	autoVerifyRan := false
+	streamRecoveries := 0
 	if !body.internal {
 		defaultTurnJournal.begin(turnID, body.ThreadID, workspacePath, body.Model, body.Provider, task)
 	}
@@ -1389,8 +1390,23 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			}
 		}
 
-		// No tool calls -> check if automatic post-edit verification is needed before finishing!
+		if len(stepToolCalls) > 0 {
+			stepToolCalls = sanitizeStepToolCalls(stepToolCalls, 12)
+		}
+
+		// No tool calls -> check for reasoning-overrun recovery or auto-verify before finishing!
 		if len(stepToolCalls) == 0 {
+			// Freebuff stream-recovery pattern: if a reasoning model spent its output solely on
+			// thinking without emitting content or tool calls, nudge once or twice instead of aborting.
+			if strings.TrimSpace(stepContent) == "" && strings.TrimSpace(stepThinking) != "" && streamRecoveries < 2 && step < maxSteps && r.Context().Err() == nil {
+				streamRecoveries++
+				convo, _ = pruneAndCompactAgentConvo(convo, effectiveCtx)
+				convo = append(convo, agentMessage{
+					Role:    "user",
+					Content: "[System recovery: your previous step ended after reasoning with no answer or tool call. Output your concise answer or next real tool call directly now.]",
+				})
+				continue
+			}
 			if body.AutoVerify && !plan && workspacePath != "" && liveApprovalMode == "full" && !autoVerifyRan && step < maxSteps && ledger.needsAutoVerify() {
 				if verifyCmd := selectAutoVerifyCommand(workspacePath, ledger.modifiedFilesCopy()); verifyCmd != "" {
 					autoVerifyRan = true
