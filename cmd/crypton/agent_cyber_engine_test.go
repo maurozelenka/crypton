@@ -204,3 +204,169 @@ func TestTamperEvidentAuditHashChainAndEvidenceBundle(t *testing.T) {
 		t.Fatalf("unexpected evidence bundle: %+v", bundle)
 	}
 }
+
+func TestDFIRLogTriageAndSigmaYARAValidator(t *testing.T) {
+	sampleLogs := strings.Join([]string{
+		`2026-12-24T10:00:01Z 198.51.100.42 "GET /api/files?p=../../etc/passwd HTTP/1.1" 403 128`,
+		`2026-12-24T10:00:04Z 198.51.100.42 "GET /login?u=' OR 1=1-- HTTP/1.1" 401 64 CVE-2024-3094`,
+		`2026-12-24T10:00:09Z 198.51.100.42 "GET /proxy?url=http://169.254.169.254/latest/meta-data/ HTTP/1.1" 500 90`,
+		`2026-12-24T10:00:15Z 10.0.0.5 powershell.exe -enc SQBFAFgA sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`,
+	}, "\n")
+
+	rep := analyzeLogsReader("incident.log", strings.NewReader(sampleLogs), 1000)
+	if rep.LinesAnalyzed != 4 {
+		t.Fatalf("expected 4 lines analyzed, got %d", rep.LinesAnalyzed)
+	}
+	if len(rep.Alerts) < 4 {
+		t.Fatalf("expected >=4 ATT&CK alerts, got %+v", rep.Alerts)
+	}
+	if len(rep.TopIPs) == 0 || rep.TopIPs[0].Defanged != "198[.]51[.]100[.]42" || !rep.TopIPs[0].Public {
+		t.Fatalf("expected top public defanged IP 198[.]51[.]100[.]42, got %+v", rep.TopIPs)
+	}
+	if len(rep.CVEs) != 1 || rep.CVEs[0] != "CVE-2024-3094" {
+		t.Fatalf("expected CVE-2024-3094 extracted, got %+v", rep.CVEs)
+	}
+	if len(rep.Hashes) != 1 {
+		t.Fatalf("expected 1 SHA-256 hash extracted, got %+v", rep.Hashes)
+	}
+
+	sigmaRule := `title: Metadata SSRF Probe
+status: experimental
+logsource:
+  category: webserver
+detection:
+  selection:
+    cs-uri-query|contains:
+      - '169.254.169.254'
+      - 'latest/meta-data'
+  condition: selection
+level: high
+tags:
+  - attack.t1552.005
+falsepositives:
+  - Internal health probes`
+	sRes := validateAndTestDetectionRule("sigma", sigmaRule, sampleLogs)
+	if !sRes.Valid || !sRes.SampleTested || len(sRes.MatchedLines) != 1 || sRes.MatchedLines[0] != 3 {
+		t.Fatalf("unexpected sigma validation result: %+v", sRes)
+	}
+
+	yaraRule := `rule Suspicious_Encoded_PS {
+  meta:
+    author = "Crypton"
+  strings:
+    $a = "powershell.exe -enc"
+  condition:
+    $a
+}`
+	yRes := validateAndTestDetectionRule("yara", yaraRule, sampleLogs)
+	if !yRes.Valid || len(yRes.MatchedLines) != 1 || yRes.MatchedLines[0] != 4 {
+		t.Fatalf("unexpected yara validation result: %+v", yRes)
+	}
+
+	badYara := validateAndTestDetectionRule("yara", "rule Broken { condition: true", "")
+	if badYara.Valid {
+		t.Fatalf("expected unbalanced braces YARA to fail validation")
+	}
+}
+
+func TestAttackSurfaceMapperAndHTTPPostureGrader(t *testing.T) {
+	ws := t.TempDir()
+	goRoutes := `package main
+import "net/http"
+func initRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/api/admin", func(w http.ResponseWriter, r *http.Request) {
+		if !localRequest(r) { return }
+		_ = os.Open(r.URL.Query().Get("f"))
+	})
+	mux.HandleFunc("/api/open", func(w http.ResponseWriter, r *http.Request) {
+		_ = exec.Command("sh", "-c", r.FormValue("x"))
+	})
+}
+`
+	if err := os.WriteFile(filepath.Join(ws, "routes.go"), []byte(goRoutes), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	surf, err := mapWorkspaceAttackSurface(context.Background(), ws, "")
+	if err != nil {
+		t.Fatalf("mapWorkspaceAttackSurface failed: %v", err)
+	}
+	if surf.TotalRoutes != 2 || !strings.Contains(surf.MermaidFlow, "flowchart LR") {
+		t.Fatalf("unexpected attack surface report: %+v", surf)
+	}
+
+	// Spin up a weak loopback server and a hardened loopback server to test passive HTTP posture grading.
+	weakSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Server", "Apache/2.4.49")
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Set-Cookie", "sid=abc123; Path=/")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer weakSrv.Close()
+
+	hardSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "default-src 'self'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Permissions-Policy", "camera=()")
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+		w.Header().Set("Set-Cookie", "sid=abc123; HttpOnly; SameSite=Strict")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hardSrv.Close()
+
+	weakRep, err := inspectHTTPPosture(context.Background(), weakSrv.URL)
+	if err != nil {
+		t.Fatalf("weak inspectHTTPPosture failed: %v", err)
+	}
+	hardRep, err := inspectHTTPPosture(context.Background(), hardSrv.URL)
+	if err != nil {
+		t.Fatalf("hardened inspectHTTPPosture failed: %v", err)
+	}
+	if weakRep.Score >= hardRep.Score || hardRep.Score < 95 || len(weakRep.CookieWarnings) == 0 || len(weakRep.InfoLeaks) == 0 {
+		t.Fatalf("expected hardened score >> weak score: weak=%+v hard=%+v", weakRep, hardRep)
+	}
+
+	// Offline policy must allow loopback posture checks and block external URLs.
+	offline := EngagementPolicy{Enabled: true, AllowNetwork: false}
+	if ok, _ := offline.evaluateTool("inspect_http_posture", map[string]any{"url": weakSrv.URL}); !ok {
+		t.Fatalf("expected loopback inspect_http_posture allowed offline")
+	}
+	if ok, _ := offline.evaluateTool("inspect_http_posture", map[string]any{"url": "https://example.com"}); ok {
+		t.Fatalf("expected external inspect_http_posture blocked offline")
+	}
+}
+
+func TestComplianceAssessmentScorecard(t *testing.T) {
+	ws := t.TempDir()
+	_ = os.WriteFile(filepath.Join(ws, ".gitignore"), []byte("*.env\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(ws, "SECURITY.md"), []byte("# Security Policy\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module clean\n\ngo 1.24\n"), 0o600)
+
+	origFindings := defaultFindings
+	defaultFindings = newFindingsStore(filepath.Join(ws, "findings.json"))
+	defer func() { defaultFindings = origFindings }()
+
+	origAudit := defaultPolicyAudit
+	defaultPolicyAudit = newPolicyAuditStore(filepath.Join(ws, "audit.json"))
+	defaultPolicyAudit.record(auditLogEntry{Workspace: ws, Tool: "compliance_assess", Decision: "allowed"})
+	defer func() { defaultPolicyAudit = origAudit }()
+
+	rep, err := runComplianceAssessment(context.Background(), ws)
+	if err != nil {
+		t.Fatalf("runComplianceAssessment failed: %v", err)
+	}
+	if len(rep.Controls) != 10 || rep.ScorePercent < 80 || rep.FailCount != 0 {
+		t.Fatalf("expected high compliance score on clean repo, got score=%d%% fail=%d controls=%+v", rep.ScorePercent, rep.FailCount, rep.Controls)
+	}
+
+	// Add an exposed AWS key and verify CTRL-SEC-01 immediately fails.
+	_ = os.WriteFile(filepath.Join(ws, "leak.js"), []byte(`const k = "AKIA9988776655443322";`+"\n"), 0o600)
+	rep2, err := runComplianceAssessment(context.Background(), ws)
+	if err != nil {
+		t.Fatalf("second runComplianceAssessment failed: %v", err)
+	}
+	if rep2.FailCount == 0 || rep2.ScorePercent >= rep.ScorePercent {
+		t.Fatalf("expected exposed secret to lower compliance score: before=%d%% after=%d%% fail=%d", rep.ScorePercent, rep2.ScorePercent, rep2.FailCount)
+	}
+}

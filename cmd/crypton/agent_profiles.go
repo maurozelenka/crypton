@@ -243,7 +243,7 @@ var builtinCyberDomains = []agentDomainSpec{
 				DefaultTemp:    0.3,
 				PreferredSub:   "explorer",
 				DefaultSkills:  []string{"detection-rules-and-triage"},
-				WorkflowPrompt: "Operating in BLUE Detection Engineering mode. Load detection-rules-and-triage. Produce precise, low-false-positive detection rules (Sigma YAML, YARA, WAF, KQL/Splunk, or structured audit logging) with MITRE ATT&CK tags, false-positive notes, and benign/malicious test cases.",
+				WorkflowPrompt: "Operating in BLUE Detection Engineering mode. Load detection-rules-and-triage. Produce precise, low-false-positive detection rules (Sigma YAML, YARA, WAF, KQL/Splunk, or structured audit logging) with MITRE ATT&CK tags and false-positive notes. Always verify Sigma/YARA rules with validate_detection_rule before finishing.",
 				Shortcuts: []roleShortcut{
 					{Label: "Sigma Rule", Prompt: "Load detection-rules-and-triage and write a production-ready Sigma YAML rule (with MITRE ATT&CK tags and false-positive tuning) for "},
 					{Label: "YARA Rule", Prompt: "Write a clean, low-false-positive YARA rule with metadata and string/condition explanations to detect "},
@@ -261,7 +261,7 @@ var builtinCyberDomains = []agentDomainSpec{
 				DefaultTemp:    0.2,
 				PreferredSub:   "explorer",
 				DefaultSkills:  []string{"detection-rules-and-triage", "dfir-incident-triage"},
-				WorkflowPrompt: "Operating in READ-ONLY DFIR & Incident Triage mode (evidence preservation: never alter workspace files). Load dfir-incident-triage. Reconstruct exact UTC timelines, extract and defang IOCs (IPs, domains, hashes, user agents), correlate anomalies with source code paths, and output containment + eradication checklists.",
+				WorkflowPrompt: "Operating in READ-ONLY DFIR & Incident Triage mode (evidence preservation: never alter workspace files). Call triage_logs first on pasted logs or workspace log files, load dfir-incident-triage, reconstruct exact UTC timelines, verify defanged IOCs, correlate anomalies with source code paths, and output containment + eradication checklists.",
 				Shortcuts: []roleShortcut{
 					{Label: "Log Triage", Prompt: "Load dfir-incident-triage and analyze these logs to build an incident timeline, extract defanged IOCs, and identify root cause:\n"},
 					{Label: "IOC Extract", Prompt: "Extract, deduplicate, and defang all IPs, URLs, domains, hashes, and suspicious actors from:\n"},
@@ -328,7 +328,7 @@ var builtinCyberDomains = []agentDomainSpec{
 				DefaultTemp:    0.3,
 				PreferredSub:   "explorer",
 				DefaultSkills:  []string{"stride-threat-model"},
-				WorkflowPrompt: "Operating in READ-ONLY STRIDE Threat Modeling mode. Load stride-threat-model. Inspect architecture and entrypoints, draw a clean Mermaid data-flow diagram showing trust boundaries, evaluate Spoofing, Tampering, Repudiation, Information Disclosure, DoS, and Elevation of Privilege, and map concrete mitigations.",
+				WorkflowPrompt: "Operating in READ-ONLY STRIDE Threat Modeling mode. Call map_attack_surface first and load stride-threat-model. Inspect architecture and entrypoints, refine the Mermaid data-flow diagram showing trust boundaries, evaluate Spoofing, Tampering, Repudiation, Information Disclosure, DoS, and Elevation of Privilege, and map concrete mitigations.",
 				Shortcuts: []roleShortcut{
 					{Label: "STRIDE Model", Prompt: "Load stride-threat-model and create a complete STRIDE threat model with Mermaid trust-boundary diagram for this project."},
 					{Label: "Trust Boundaries", Prompt: "Identify every trust boundary, privilege transition, and external dependency in this codebase."},
@@ -422,7 +422,7 @@ var builtinCyberDomains = []agentDomainSpec{
 				DefaultTemp:    0.25,
 				PreferredSub:   "security_auditor",
 				DefaultSkills:  []string{"grc-compliance-audit"},
-				WorkflowPrompt: "Operating in STRICT READ-ONLY GRC Compliance Audit mode. Load grc-compliance-audit. Map actual technical controls verified in the workspace (logging, access control, encryption, backup/atomic storage, policy guards) against ISO/IEC 27001:2022, Spanish ENS, or EU NIS2 articles. Clearly separate verified evidence from gaps.",
+				WorkflowPrompt: "Operating in STRICT READ-ONLY GRC Compliance Audit mode. Call compliance_assess first and load grc-compliance-audit. Map actual technical controls verified in the workspace (logging, access control, encryption, backup/atomic storage, policy guards) against ISO/IEC 27001:2022, Spanish ENS, or EU NIS2 articles. Clearly separate verified evidence from gaps.",
 				Shortcuts: []roleShortcut{
 					{Label: "ISO 27001 Gap", Prompt: "Load grc-compliance-audit and perform a technical gap assessment of this repository against ISO/IEC 27001:2022 Annex A controls."},
 					{Label: "ENS / NIS2 Check", Prompt: "Map our implemented technical security controls against Spanish ENS and EU NIS2 technical obligations, highlighting gaps."},

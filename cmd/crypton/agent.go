@@ -204,6 +204,75 @@ var cryptonAgentTools = []map[string]any{
 			},
 		},
 	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "triage_logs",
+			"description": "Perform fast deterministic DFIR log triage on a workspace log file or pasted log text: extracts timeline, defanged IOCs (IPs, URLs, hashes, CVEs), HTTP status distribution, and MITRE ATT&CK threat signals (read-only).",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path": map[string]any{
+						"type":        "string",
+						"description": "Optional relative path to a log file inside the workspace",
+					},
+					"text": map[string]any{
+						"type":        "string",
+						"description": "Optional raw log text pasted by the user (used when path is empty)",
+					},
+					"max_lines": map[string]any{
+						"type":        "integer",
+						"minimum":     10,
+						"maximum":     20000,
+						"description": "Maximum lines to analyze (default 10000)",
+					},
+				},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "validate_detection_rule",
+			"description": "Validate Sigma YAML or YARA detection rule syntax/metadata offline and optionally test its indicators against sample log lines (read-only).",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"format": map[string]any{
+						"type":        "string",
+						"enum":        []string{"sigma", "yara"},
+						"description": "Detection rule format ('sigma' or 'yara')",
+					},
+					"rule_text": map[string]any{
+						"type":        "string",
+						"description": "Full Sigma YAML or YARA rule text to validate",
+					},
+					"sample_logs": map[string]any{
+						"type":        "string",
+						"description": "Optional sample log lines or text to test the rule indicators against",
+					},
+				},
+				"required": []string{"format", "rule_text"},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "inspect_http_posture",
+			"description": "Passively inspect an authorized local dev server or public HTTP/HTTPS URL (single safe GET) and grade its TLS version, certificate expiry, security headers (CSP, HSTS, XFO, XCTO, CORS), and cookie flags from A+ to F (read-only).",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"url": map[string]any{
+						"type":        "string",
+						"description": "Authorized http:// or https:// target URL (e.g. 'http://127.0.0.1:3000')",
+					},
+				},
+				"required": []string{"url"},
+			},
+		},
+	},
 }
 
 var workspaceAgentTools = []map[string]any{
@@ -659,6 +728,33 @@ var workspaceAgentTools = []map[string]any{
 						"description": "Optional package or module name to verify version and trace codebase import/call reachability",
 					},
 				},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "map_attack_surface",
+			"description": "Discover HTTP/API routes across Go, Node/Express/Next.js, and Python web handlers, evaluate local auth/input/sink signals, and generate a STRIDE Mermaid trust-boundary diagram (read-only).",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"subdir": map[string]any{
+						"type":        "string",
+						"description": "Optional relative subdirectory to scope route discovery",
+					},
+				},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "compliance_assess",
+			"description": "Run an automated technical GRC compliance scorecard mapping verified workspace evidence (SAST, SBOM, route auth cues, SHA-256 audit chain, RoE policy, findings) against ISO/IEC 27001:2022, Spanish ENS, EU NIS2, and OWASP ASVS (read-only).",
+			"parameters": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
 			},
 		},
 	},
@@ -1212,7 +1308,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			for _, tool := range activeTools {
 				name := tool["function"].(map[string]any)["name"].(string)
 				switch name {
-				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "glob_files", "read_tool_output", "git_status", "git_diff", "git_log", "list_findings", "security_scan", "inspect_dependencies":
+				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "glob_files", "read_tool_output", "git_status", "git_diff", "git_log", "list_findings", "security_scan", "inspect_dependencies", "map_attack_surface", "compliance_assess", "triage_logs", "validate_detection_rule":
 					filtered = append(filtered, tool)
 					allowed[name] = true
 				}

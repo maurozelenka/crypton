@@ -140,6 +140,28 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 			pkg = "sbom"
 		}
 		target = pkg
+	} else if name == "inspect_http_posture" {
+		rawURL, _ := args["url"].(string)
+		target = strings.TrimSpace(rawURL)
+	} else if name == "triage_logs" {
+		p, _ := args["path"].(string)
+		if strings.TrimSpace(p) != "" {
+			target = strings.TrimSpace(p)
+		} else {
+			target = "pasted-logs"
+		}
+	} else if name == "validate_detection_rule" {
+		f, _ := args["format"].(string)
+		target = strings.TrimSpace(f)
+	} else if name == "map_attack_surface" {
+		sub, _ := args["subdir"].(string)
+		if strings.TrimSpace(sub) != "" {
+			target = strings.TrimSpace(sub)
+		} else {
+			target = "workspace"
+		}
+	} else if name == "compliance_assess" {
+		target = "ISO27001/ENS/NIS2/ASVS"
 	}
 	canUndo := false
 	finish := func(text, summary string, failed, rejected bool, sources []WebSource) agentMessage {
@@ -413,6 +435,83 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		}
 		summary := fmt.Sprintf("%d deps (%d flagged)", rep.Total, rep.RiskyCount)
 		return finish(formatDependencyAuditText(ctx, rep, checkPkg), summary, false, false, nil)
+	}
+	if name == "triage_logs" {
+		relPath, _ := args["path"].(string)
+		rawText, _ := args["text"].(string)
+		maxLines := anyToInt(args["max_lines"])
+		start(target)
+		var rep dfirTriageReport
+		if strings.TrimSpace(relPath) != "" {
+			if strings.TrimSpace(a.root) == "" {
+				return fail(fmt.Errorf("no local project folder selected to read %s", relPath))
+			}
+			abs, err := safeWorkspacePath(a.root, relPath)
+			if err != nil {
+				return fail(err)
+			}
+			f, err := os.Open(abs)
+			if err != nil {
+				return fail(err)
+			}
+			rep = analyzeLogsReader(relPath, f, maxLines)
+			f.Close()
+		} else if strings.TrimSpace(rawText) != "" {
+			rep = analyzeLogsReader("pasted-logs", strings.NewReader(rawText), maxLines)
+		} else {
+			return fail(fmt.Errorf("triage_logs requires either path or text"))
+		}
+		summary := fmt.Sprintf("%d lines · %d alert(s)", rep.LinesAnalyzed, len(rep.Alerts))
+		return finish(formatDFIRTriageText(rep), summary, false, false, nil)
+	}
+	if name == "validate_detection_rule" {
+		format, _ := args["format"].(string)
+		ruleText, _ := args["rule_text"].(string)
+		sampleLogs, _ := args["sample_logs"].(string)
+		start(target)
+		res := validateAndTestDetectionRule(format, ruleText, sampleLogs)
+		sum := strings.ToUpper(res.Format) + " valid"
+		if !res.Valid {
+			sum = strings.ToUpper(res.Format) + " invalid"
+		} else if res.SampleTested {
+			sum = fmt.Sprintf("%s valid (%d matches)", strings.ToUpper(res.Format), len(res.MatchedLines))
+		}
+		return finish(formatRuleValidationText(res), sum, !res.Valid, false, nil)
+	}
+	if name == "inspect_http_posture" {
+		rawURL, _ := args["url"].(string)
+		start(target)
+		rep, err := inspectHTTPPosture(ctx, rawURL)
+		if err != nil {
+			return fail(err)
+		}
+		summary := fmt.Sprintf("Grade %s (%d/100)", rep.Grade, rep.Score)
+		return finish(formatHTTPPostureText(rep), summary, false, false, nil)
+	}
+	if name == "map_attack_surface" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		subdir, _ := args["subdir"].(string)
+		start(target)
+		rep, err := mapWorkspaceAttackSurface(ctx, a.root, subdir)
+		if err != nil {
+			return fail(err)
+		}
+		summary := fmt.Sprintf("%d routes (%d flagged)", rep.TotalRoutes, rep.FlaggedCount)
+		return finish(formatAttackSurfaceText(rep), summary, false, false, nil)
+	}
+	if name == "compliance_assess" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		start(target)
+		rep, err := runComplianceAssessment(ctx, a.root)
+		if err != nil {
+			return fail(err)
+		}
+		summary := fmt.Sprintf("Score %d%% (%d/%d pass)", rep.ScorePercent, rep.PassCount, len(rep.Controls))
+		return finish(formatComplianceText(rep), summary, false, false, nil)
 	}
 	if name == "spawn_subagent" {
 		role, _ := args["role"].(string)
