@@ -816,6 +816,68 @@ var workspaceAgentTools = []map[string]any{
 	{
 		"type": "function",
 		"function": map[string]any{
+			"name":        "remember_fact",
+			"description": "Persist a verified architectural discovery, security decision, false-positive exclusion, or lab/environment fact into <workspace>/.crypton/memory.json so future sessions inherit it.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"category": map[string]any{
+						"type":        "string",
+						"enum":        []string{"architecture", "security_decision", "false_positive", "environment", "convention"},
+						"description": "Category for this persisted memory fact",
+					},
+					"key": map[string]any{
+						"type":        "string",
+						"description": "Short unique topic key, e.g. 'auth-middleware-path' or 'juice-shop-port'",
+					},
+					"value": map[string]any{
+						"type":        "string",
+						"description": "Concise verified fact (never store raw secrets)",
+					},
+					"evidence": map[string]any{
+						"type":        "string",
+						"description": "Optional file:line or verification reference",
+					},
+				},
+				"required": []string{"category", "key", "value"},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "recall_memory",
+			"description": "Search persisted cross-session facts in <workspace>/.crypton/memory.json (read-only).",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{
+						"type":        "string",
+						"description": "Optional keyword filter",
+					},
+					"category": map[string]any{
+						"type":        "string",
+						"enum":        []string{"all", "architecture", "security_decision", "false_positive", "environment", "convention"},
+						"description": "Optional category filter",
+					},
+				},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "check_staged_secrets",
+			"description": "Scan currently staged Git files (git diff --cached) with Crypton's SAST & Secret detector before committing to prevent credential leaks or high-severity regressions (read-only).",
+			"parameters": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
 			"name":        "run_command",
 			"description": "Run a shell/terminal command inside the user's selected local project folder. Requires explicit user approval before execution.",
 			"parameters": map[string]any{
@@ -1363,7 +1425,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			for _, tool := range activeTools {
 				name := tool["function"].(map[string]any)["name"].(string)
 				switch name {
-				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "read_subtree", "glob_files", "read_tool_output", "git_status", "git_diff", "git_log", "list_findings", "security_scan", "inspect_dependencies", "map_attack_surface", "compliance_assess", "triage_logs", "validate_detection_rule", "crypto_inspect", "scan_cves":
+				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "read_subtree", "glob_files", "read_tool_output", "git_status", "git_diff", "git_log", "list_findings", "security_scan", "inspect_dependencies", "map_attack_surface", "compliance_assess", "triage_logs", "validate_detection_rule", "crypto_inspect", "scan_cves", "recall_memory", "check_staged_secrets":
 					filtered = append(filtered, tool)
 					allowed[name] = true
 				}
@@ -1411,6 +1473,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			if skillsHint := skillCatalogHint(workspacePath); skillsHint != "" {
 				workspaceHint += "\n" + skillsHint
 			}
+		}
+		if memDigest := renderWorkspaceMemoryPromptDigest(workspacePath); memDigest != "" {
+			workspaceHint += "\n" + memDigest
 		}
 		if body.Memory != "" {
 			workspaceHint += "\nUser-maintained project notes:\n" + body.Memory[:min(6000, len(body.Memory))]
@@ -1610,7 +1675,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		}
 		defaultRunRegistry.register(turnID, body.ThreadID, workspacePath, body.Model, body.Provider, cancelRun)
 		defaultTurnJournal.begin(turnID, body.ThreadID, workspacePath, body.Model, body.Provider, task)
-		writeSSE(map[string]any{
+		roleEv := map[string]any{
 			"agent_event":    "role_active",
 			"domain":         activeDomain.ID,
 			"domainLabel":    activeDomain.Label,
@@ -1620,7 +1685,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			"readOnly":       effectiveReadOnly,
 			"autoVerify":     body.AutoVerify && !effectiveReadOnly,
 			"temperature":    temp,
-		})
+		}
+		defaultTurnEventLog.append(turnID, roleEv)
+		writeSSE(roleEv)
 	}
 	defer func() {
 		if !body.internal {
@@ -1645,6 +1712,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		if ev := ledger.summaryEvent(); ev != nil {
 			ev["turnId"] = turnID
 			defaultRunRegistry.recordEvent(turnID, ev)
+			if !body.internal {
+				defaultTurnEventLog.append(turnID, ev)
+			}
 			emitMu.Lock()
 			emitSSE(w, flusher, ev)
 			emitMu.Unlock()

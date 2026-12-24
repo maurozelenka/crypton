@@ -58,7 +58,7 @@ func (j *turnJournalStore) loadLocked() {
 		return
 	}
 	j.loaded = true
-	raw, err := os.ReadFile(j.path)
+	raw, _, err := readJSONWithBackupFallback(j.path)
 	if err != nil {
 		return
 	}
@@ -81,15 +81,11 @@ func (j *turnJournalStore) saveLocked() {
 	if len(j.entries) > j.maxSize {
 		j.entries = j.entries[len(j.entries)-j.maxSize:]
 	}
-	_ = os.MkdirAll(filepath.Dir(j.path), 0o700)
 	raw, err := json.MarshalIndent(j.entries, "", "  ")
 	if err != nil {
 		return
 	}
-	tmp := j.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err == nil {
-		_ = os.Rename(tmp, j.path)
-	}
+	_ = atomicWriteJSONDurable(j.path, raw)
 }
 
 func (j *turnJournalStore) begin(turnID, threadID, workspace, model, provider, goal string) {

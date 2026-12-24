@@ -93,7 +93,7 @@ func (s *findingsStore) loadLocked() {
 		return
 	}
 	s.loaded = true
-	raw, err := os.ReadFile(s.path)
+	raw, _, err := readJSONWithBackupFallback(s.path)
 	if err != nil {
 		return
 	}
@@ -110,15 +110,11 @@ func (s *findingsStore) saveLocked() {
 	if len(s.entries) > s.maxSize {
 		s.entries = s.entries[len(s.entries)-s.maxSize:]
 	}
-	_ = os.MkdirAll(filepath.Dir(s.path), 0o700)
 	raw, err := json.MarshalIndent(s.entries, "", "  ")
 	if err != nil {
 		return
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err == nil {
-		_ = os.Rename(tmp, s.path)
-	}
+	_ = atomicWriteJSONDurable(s.path, raw)
 }
 
 func (s *findingsStore) add(f securityFinding) (securityFinding, error) {

@@ -33,7 +33,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		stateMu.Lock()
-		raw, err := os.ReadFile(statePath)
+		raw, recovered, err := readJSONWithBackupFallback(statePath)
 		stateMu.Unlock()
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -46,6 +46,9 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if recovered {
+			w.Header().Set("X-Crypton-Recovered-Backup", "1")
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(raw)
 
@@ -66,39 +69,9 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Crash-safe atomic write via temp file + fsync + rename so crashes never corrupt chats.
+		// Crash-safe atomic write via unique temp + fsync + rotating .bak backup + retry rename.
 		stateMu.Lock()
-		writeErr := func() error {
-			tmp, err := os.CreateTemp(filepath.Dir(statePath), "state-*.tmp")
-			if err != nil {
-				return err
-			}
-			tmpPath := tmp.Name()
-			if _, err := tmp.Write(raw); err != nil {
-				_ = tmp.Close()
-				_ = os.Remove(tmpPath)
-				return err
-			}
-			if err := tmp.Chmod(0o600); err != nil {
-				_ = tmp.Close()
-				_ = os.Remove(tmpPath)
-				return err
-			}
-			if err := tmp.Sync(); err != nil {
-				_ = tmp.Close()
-				_ = os.Remove(tmpPath)
-				return err
-			}
-			if err := tmp.Close(); err != nil {
-				_ = os.Remove(tmpPath)
-				return err
-			}
-			if err := os.Rename(tmpPath, statePath); err != nil {
-				_ = os.Remove(tmpPath)
-				return err
-			}
-			return nil
-		}()
+		writeErr := atomicWriteJSONDurable(statePath, raw)
 		stateMu.Unlock()
 
 		if writeErr != nil {

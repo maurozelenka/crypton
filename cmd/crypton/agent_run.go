@@ -87,6 +87,7 @@ func (a agentRun) upgradeApprovalMode(level string) {
 func (a agentRun) emit(event map[string]any) {
 	if a.turnID != "" {
 		defaultRunRegistry.recordEvent(a.turnID, event)
+		defaultTurnEventLog.append(a.turnID, event)
 	}
 	if a.emitMu != nil {
 		a.emitMu.Lock()
@@ -178,6 +179,18 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		} else {
 			target = "."
 		}
+	} else if name == "remember_fact" {
+		k, _ := args["key"].(string)
+		target = strings.TrimSpace(k)
+	} else if name == "recall_memory" {
+		q, _ := args["query"].(string)
+		if strings.TrimSpace(q) != "" {
+			target = strings.TrimSpace(q)
+		} else {
+			target = "all"
+		}
+	} else if name == "check_staged_secrets" {
+		target = "git staged"
 	}
 	canUndo := false
 	finish := func(text, summary string, failed, rejected bool, sources []WebSource) agentMessage {
@@ -560,6 +573,51 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 			return fail(err)
 		}
 		return finish(out, sum, false, false, nil)
+	}
+	if name == "remember_fact" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		cat, _ := args["category"].(string)
+		key, _ := args["key"].(string)
+		val, _ := args["value"].(string)
+		ev, _ := args["evidence"].(string)
+		start(key)
+		saved, err := upsertWorkspaceMemoryFact(a.root, memoryFact{
+			Category: cat,
+			Key:      key,
+			Value:    val,
+			Evidence: ev,
+		})
+		if err != nil {
+			return fail(err)
+		}
+		return finish(fmt.Sprintf("Saved persistent workspace memory %s [%s] %s = %s", saved.ID, saved.Category, saved.Key, saved.Value), saved.ID, false, false, nil)
+	}
+	if name == "recall_memory" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		q, _ := args["query"].(string)
+		cat, _ := args["category"].(string)
+		start(target)
+		out, sum := recallWorkspaceMemoryText(a.root, q, cat)
+		return finish(out, sum, false, false, nil)
+	}
+	if name == "check_staged_secrets" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		start(target)
+		rep, err := runStagedPreCommitGuard(ctx, a.root)
+		if err != nil {
+			return fail(err)
+		}
+		sum := "Safe to commit"
+		if !rep.SafeToCommit {
+			sum = fmt.Sprintf("Blocked: %d issue(s)", len(rep.Hits))
+		}
+		return finish(formatPreCommitGuardText(rep), sum, !rep.SafeToCommit, false, nil)
 	}
 	if name == "spawn_subagent" {
 		role, _ := args["role"].(string)
