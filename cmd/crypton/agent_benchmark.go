@@ -154,6 +154,25 @@ func runCyberEngineBenchmark(ctx context.Context) cyberBenchmarkReport {
 		return ok, "Verified intact SHA-256 chain and caught simulated entry #2 tampering"
 	})
 
+	runCase("BENCH-09", "Custom SAST Rules & Diff-Scoped Audit", func() (bool, string) {
+		ruleDir := filepath.Join(tmpDir, ".crypton", "rules")
+		_ = os.MkdirAll(ruleDir, 0o700)
+		_ = os.WriteFile(filepath.Join(ruleDir, "custom.json"), []byte(`{"id":"CUST-DEBUG-TOKEN","category":"custom","title":"Forbidden debug backdoor token","severity":"high","cwe":"CWE-489","pattern":"DEBUG_BYPASS_TOKEN"}`), 0o600)
+		rules, _, _ := loadEffectiveSecurityRules(tmpDir)
+		fakeDiff := "diff --git a/api.go b/api.go\n--- a/api.go\n+++ b/api.go\n@@ -1,0 +1,2 @@\n+const x = \"DEBUG_BYPASS_TOKEN\"\n+mux.HandleFunc(\"/api/open\", openHandler)\n"
+		diffRep := analyzeUnifiedDiffText(tmpDir, "main", false, fakeDiff, rules)
+		ok := diffRep.Verdict == "BLOCK" && len(diffRep.Hits) == 1 && diffRep.Hits[0].RuleID == "CUST-DEBUG-TOKEN" && len(diffRep.NewRoutes) == 1
+		return ok, "Hot-loaded custom .crypton/rules rule and blocked diff regression + flagged unguarded route"
+	})
+
+	runCase("BENCH-10", "Parallel Cyber Pipeline & Cache-Split Router", func() (bool, string) {
+		pipeRep, err := runCyberAuditPipeline(ctx, tmpDir, "full_audit", false, false)
+		sp1 := buildCacheFriendlySystemPrompt([]string{"identity", "role"}, []string{"git: clean"})
+		sp2 := buildCacheFriendlySystemPrompt([]string{"identity", "role"}, []string{"git: modified"})
+		ok := err == nil && len(pipeRep.Stages) >= 5 && sp1.PrefixHash == sp2.PrefixHash && sp1.PrefixHash != ""
+		return ok, "Executed 5+ parallel audit stages and preserved identical static KV cache prefix across dynamic turns"
+	})
+
 	passed := 0
 	for _, c := range cases {
 		if c.Passed {

@@ -17,6 +17,7 @@ func scanEditedFilesSecurityHook(workspaceRoot string, relPaths []string) (strin
 	if strings.TrimSpace(workspaceRoot) == "" || len(relPaths) == 0 {
 		return "", nil
 	}
+	allRules, _, _ := loadEffectiveSecurityRules(workspaceRoot)
 	seen := map[string]bool{}
 	var hits []securityScanHit
 
@@ -35,7 +36,7 @@ func scanEditedFilesSecurityHook(workspaceRoot string, relPaths []string) (strin
 			continue
 		}
 		var applicable []securityScanRule
-		for _, r := range builtinSecurityRules {
+		for _, r := range allRules {
 			if ruleAppliesToFile(r, rel) {
 				applicable = append(applicable, r)
 			}

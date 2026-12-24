@@ -462,10 +462,10 @@ func TestWorkingSetCompactionDriftSyncAndCyberBenchmark(t *testing.T) {
 		t.Fatalf("expected drift on live.go, got %v", drifted)
 	}
 
-	// 3. Quantitative Cyber Engine Self-Benchmark (all 8 cases must pass 100%).
+	// 3. Quantitative Cyber Engine Self-Benchmark (all suites must pass 100%).
 	bench := runCyberEngineBenchmark(context.Background())
-	if bench.TotalCases != 8 || bench.PassedCases != 8 || bench.PassRatePct != 100 {
-		t.Fatalf("expected 8/8 (100%%) self-benchmark pass, got %d/%d (%d%%): %+v", bench.PassedCases, bench.TotalCases, bench.PassRatePct, bench.Cases)
+	if bench.TotalCases < 10 || bench.PassedCases != bench.TotalCases || bench.PassRatePct != 100 {
+		t.Fatalf("expected >=10 suites 100%% self-benchmark pass, got %d/%d (%d%%): %+v", bench.PassedCases, bench.TotalCases, bench.PassRatePct, bench.Cases)
 	}
 }
 

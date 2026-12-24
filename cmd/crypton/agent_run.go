@@ -191,6 +191,20 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		}
 	} else if name == "check_staged_secrets" {
 		target = "git staged"
+	} else if name == "audit_git_diff" {
+		br, _ := args["base_ref"].(string)
+		if strings.TrimSpace(br) != "" {
+			target = strings.TrimSpace(br) + "...HEAD"
+		} else {
+			target = "working tree diff"
+		}
+	} else if name == "run_cyber_pipeline" {
+		m, _ := args["mode"].(string)
+		if strings.TrimSpace(m) != "" {
+			target = strings.TrimSpace(m)
+		} else {
+			target = "full_audit"
+		}
 	}
 	canUndo := false
 	finish := func(text, summary string, failed, rejected bool, sources []WebSource) agentMessage {
@@ -618,6 +632,35 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 			sum = fmt.Sprintf("Blocked: %d issue(s)", len(rep.Hits))
 		}
 		return finish(formatPreCommitGuardText(rep), sum, !rep.SafeToCommit, false, nil)
+	}
+	if name == "audit_git_diff" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		baseRef, _ := args["base_ref"].(string)
+		stagedOnly, _ := args["staged_only"].(bool)
+		start(target)
+		rep, err := runGitDiffSecurityAudit(ctx, a.root, baseRef, stagedOnly)
+		if err != nil {
+			return fail(err)
+		}
+		sum := fmt.Sprintf("%s (%d hit(s), +%dL)", rep.Verdict, len(rep.Hits), rep.AddedLines)
+		return finish(rep.PRReviewMarkdown, sum, rep.Verdict == "BLOCK", false, nil)
+	}
+	if name == "run_cyber_pipeline" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		mode, _ := args["mode"].(string)
+		autoRec, _ := args["auto_record"].(bool)
+		incCVE, _ := args["include_cves"].(bool)
+		start(target)
+		rep, err := runCyberAuditPipeline(ctx, a.root, mode, autoRec, incCVE)
+		if err != nil {
+			return fail(err)
+		}
+		sum := fmt.Sprintf("Grade %s (%d/100 · %dms)", rep.Grade, rep.RiskScore, rep.TotalMs)
+		return finish(rep.ExecutiveBrief, sum, false, false, nil)
 	}
 	if name == "spawn_subagent" {
 		role, _ := args["role"].(string)

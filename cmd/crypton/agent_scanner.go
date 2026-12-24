@@ -380,14 +380,15 @@ func runSecurityScan(ctx context.Context, workspaceRoot, scope, subdir string, m
 		}
 	}
 
-	rules := make([]securityScanRule, 0, len(builtinSecurityRules))
-	for _, r := range builtinSecurityRules {
+	allRules, _, _ := loadEffectiveSecurityRules(root)
+	rules := make([]securityScanRule, 0, len(allRules))
+	for _, r := range allRules {
 		if scope == "all" || r.Category == scope {
 			rules = append(rules, r)
 		}
 	}
 	if len(rules) == 0 {
-		return securityScanReport{}, fmt.Errorf("unknown scan scope %q (valid: all, secrets, injection, crypto, network, infra)", scope)
+		return securityScanReport{}, fmt.Errorf("unknown scan scope %q (valid: all, secrets, injection, crypto, network, infra, custom)", scope)
 	}
 
 	var files []string
