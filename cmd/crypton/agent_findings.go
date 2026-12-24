@@ -323,6 +323,17 @@ func (s *Server) handleAgentReport(w http.ResponseWriter, r *http.Request) {
 	runs := defaultAgentStats.snapshot()
 	audit := defaultPolicyAudit.list(ws, 200)
 
+	if format == "html" {
+		htmlDoc := renderSecurityReportHTML(r.Context(), ws)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if r.URL.Query().Get("download") == "1" {
+			w.Header().Set("Content-Disposition", `attachment; filename="crypton-security-report.html"`)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(htmlDoc))
+		return
+	}
 	if format == "sarif" {
 		w.Header().Set("Content-Disposition", `attachment; filename="crypton-report.sarif.json"`)
 		sendJSON(w, http.StatusOK, renderSARIF210(ws, findings))

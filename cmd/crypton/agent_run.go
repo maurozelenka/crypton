@@ -171,6 +171,13 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		} else {
 			target = "auto"
 		}
+	} else if name == "read_subtree" {
+		sub, _ := args["subdir"].(string)
+		if strings.TrimSpace(sub) != "" {
+			target = strings.TrimSpace(sub)
+		} else {
+			target = "."
+		}
 	}
 	canUndo := false
 	finish := func(text, summary string, failed, rejected bool, sources []WebSource) agentMessage {
@@ -544,6 +551,16 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		}
 		return finish(out, sum, false, false, nil)
 	}
+	if name == "read_subtree" {
+		subdir, _ := args["subdir"].(string)
+		depth := anyToInt(args["max_depth"])
+		start(target)
+		out, sum, err := readSubtreeWithSymbols(ctx, a.root, subdir, depth, 10000)
+		if err != nil {
+			return fail(err)
+		}
+		return finish(out, sum, false, false, nil)
+	}
 	if name == "spawn_subagent" {
 		role, _ := args["role"].(string)
 		taskText, _ := args["task"].(string)
@@ -697,7 +714,9 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 			return finish("Error: "+err.Error(), "Patch not applied", true, false, nil)
 		}
 		var syntaxErrors []string
+		editedPaths := make([]string, 0, len(bundle.proposals))
 		for _, p := range bundle.proposals {
+			editedPaths = append(editedPaths, p.path)
 			if a.fileTracker != nil {
 				a.fileTracker.recordAbs(p.absolute)
 			}
@@ -712,6 +731,10 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 			}
 		}
 		msg := fmt.Sprintf("Applied patch_files to %d file(s): %s.", len(bundle.proposals), bundle.pathsSummary())
+		if secNote, secHits := scanEditedFilesSecurityHook(a.root, editedPaths); secNote != "" {
+			msg += secNote
+			a.emit(map[string]any{"agent_event": "security_hook_alert", "hits": secHits})
+		}
 		if len(syntaxErrors) > 0 {
 			msg += "\n[Post-edit check FAILED: " + strings.Join(syntaxErrors, "; ") + ". Fix these syntax errors immediately.]"
 			return finish(msg, "Patched (syntax error)", true, false, nil)
@@ -733,6 +756,10 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 			canUndo = true
 		}
 		msg := fmt.Sprintf("Applied %s to %s (%d bytes).", name, target, len(proposal.after))
+		if secNote, secHits := scanEditedFilesSecurityHook(a.root, []string{target}); secNote != "" {
+			msg += secNote
+			a.emit(map[string]any{"agent_event": "security_hook_alert", "hits": secHits})
+		}
 		if syntaxErr := quickVerifyEditedContent(target, []byte(proposal.after)); syntaxErr != "" {
 			msg += fmt.Sprintf("\n[Post-edit check FAILED: %s. Fix this syntax error immediately.]", syntaxErr)
 			return finish(msg, "Applied (syntax error)", true, false, nil)

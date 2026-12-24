@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSecurityScannerRedactsSecretsAndExportsSARIF(t *testing.T) {
@@ -465,5 +466,88 @@ func TestWorkingSetCompactionDriftSyncAndCyberBenchmark(t *testing.T) {
 	bench := runCyberEngineBenchmark(context.Background())
 	if bench.TotalCases != 8 || bench.PassedCases != 8 || bench.PassRatePct != 100 {
 		t.Fatalf("expected 8/8 (100%%) self-benchmark pass, got %d/%d (%d%%): %+v", bench.PassedCases, bench.TotalCases, bench.PassRatePct, bench.Cases)
+	}
+}
+
+func TestPostEditSecurityHookContextGuardSubtreeLeaseAndHTMLReport(t *testing.T) {
+	ws := t.TempDir()
+	subDir := filepath.Join(ws, "pkg")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "bad.js"), []byte("const k = \"AKIA7788990011223344\";\nfunction RunUnsafe(x) { return eval(x); }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Post-edit security hook flags secret (redacted!) + eval() in edited file.
+	note, hits := scanEditedFilesSecurityHook(ws, []string{"pkg/bad.js"})
+	if len(hits) < 2 || !strings.Contains(note, "Security Hook Warning") || strings.Contains(note, "AKIA7788990011223344") {
+		t.Fatalf("post-edit security hook failed: hits=%d note=%s", len(hits), note)
+	}
+
+	// 2. Context-size pre-flight guard bounds oversized convo under budget.
+	huge := []agentMessage{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "go"},
+		{Role: "tool", Content: strings.Repeat("A", 12000)},
+		{Role: "tool", Content: strings.Repeat("B", 12000)},
+		{Role: "assistant", Content: "latest"},
+	}
+	guarded, changed := enforceContextSizeGuard(huge, 2048)
+	if !changed || convoCharLen(guarded) >= convoCharLen(huge) {
+		t.Fatalf("expected enforceContextSizeGuard to shrink huge convo")
+	}
+
+	// 3. read_subtree returns directory tree with inline top-level symbol line numbers.
+	tree, _, err := readSubtreeWithSymbols(context.Background(), ws, "", 3, 8000)
+	if err != nil || !strings.Contains(tree, "pkg/") || !strings.Contains(tree, "bad.js") || !strings.Contains(tree, "RunUnsafe:L2") {
+		t.Fatalf("unexpected readSubtreeWithSymbols output (err=%v):\n%s", err, tree)
+	}
+
+	// 4. RW Workspace Lease: multiple readers share concurrently; writer waits until readers release.
+	lm := &workspaceLeaseManager{}
+	relR1, err := lm.acquire(context.Background(), ws, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relR2, err := lm.acquire(context.Background(), ws, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortCtx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	if _, wErr := lm.acquire(shortCtx, ws, true); wErr == nil {
+		t.Fatalf("expected exclusive write lease to block while readers hold shared lease")
+	}
+	relR1()
+	relR2()
+	relW, err := lm.acquire(context.Background(), ws, true)
+	if err != nil {
+		t.Fatalf("expected exclusive write lease to succeed after readers released: %v", err)
+	}
+	relW()
+
+	// 5. Self-contained Executive HTML Report via /api/agent/report?format=html + XSS escaping.
+	origFindings := defaultFindings
+	defaultFindings = newFindingsStore(filepath.Join(ws, "findings.json"))
+	defer func() { defaultFindings = origFindings }()
+	_, _ = defaultFindings.add(securityFinding{
+		Workspace: ws, Title: "<script>alert(1)</script> XSS Test", Severity: "high", CWE: "CWE-79", File: "pkg/bad.js", Lines: "2",
+	})
+	srv := &Server{}
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3005/api/agent/report?format=html&workspace="+ws, nil)
+	req.RemoteAddr = "127.0.0.1:54321"
+	rec := httptest.NewRecorder()
+	srv.handleAgentReport(rec, req)
+	htmlOut := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(htmlOut, "Crypton Cybersecurity Assessment Report") ||
+		!strings.Contains(htmlOut, "&lt;script&gt;") || strings.Contains(htmlOut, "<script>alert(1)</script>") {
+		t.Fatalf("HTML report failed or did not escape XSS: code=%d", rec.Code)
+	}
+
+	// 6. Contextual turn follow-ups per role.
+	fups := computeTurnFollowups("red", "appsec-web-api", ws, newTurnLedger())
+	if len(fups) != 3 || !strings.Contains(fups[0].Label, "Patch") {
+		t.Fatalf("unexpected red follow-ups: %+v", fups)
 	}
 }

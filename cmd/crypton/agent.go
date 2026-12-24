@@ -454,6 +454,28 @@ var workspaceAgentTools = []map[string]any{
 	{
 		"type": "function",
 		"function": map[string]any{
+			"name":        "read_subtree",
+			"description": "Map a directory subtree with inline top-level exported symbols and line numbers (func/type/class/def) in one fast read-only step.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"subdir": map[string]any{
+						"type":        "string",
+						"description": "Optional relative subdirectory path (empty for project root)",
+					},
+					"max_depth": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     6,
+						"description": "Maximum directory nesting depth (default 3)",
+					},
+				},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
 			"name":        "glob_files",
 			"description": "Find project files matching a glob pattern such as '**/*.go', 'src/**/*.{ts,tsx}', or '*_test.go' while respecting .gitignore (read-only).",
 			"parameters": map[string]any{
@@ -1341,7 +1363,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			for _, tool := range activeTools {
 				name := tool["function"].(map[string]any)["name"].(string)
 				switch name {
-				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "glob_files", "read_tool_output", "git_status", "git_diff", "git_log", "list_findings", "security_scan", "inspect_dependencies", "map_attack_surface", "compliance_assess", "triage_logs", "validate_detection_rule", "crypto_inspect", "scan_cves":
+				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "read_subtree", "glob_files", "read_tool_output", "git_status", "git_diff", "git_log", "list_findings", "security_scan", "inspect_dependencies", "map_attack_surface", "compliance_assess", "triage_logs", "validate_detection_rule", "crypto_inspect", "scan_cves":
 					filtered = append(filtered, tool)
 					allowed[name] = true
 				}
@@ -1574,6 +1596,18 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		return true
 	}
 	if !body.internal {
+		if workspacePath != "" {
+			releaseLease, leaseErr := defaultWorkspaceLeases.acquire(runCtx, workspacePath, !effectiveReadOnly)
+			if leaseErr != nil {
+				writeSSE(map[string]any{
+					"message": map[string]string{"content": "Workspace busy: " + leaseErr.Error()},
+					"done":    true,
+				})
+				writeDone()
+				return
+			}
+			defer releaseLease()
+		}
 		defaultRunRegistry.register(turnID, body.ThreadID, workspacePath, body.Model, body.Provider, cancelRun)
 		defaultTurnJournal.begin(turnID, body.ThreadID, workspacePath, body.Model, body.Provider, task)
 		writeSSE(map[string]any{
@@ -1596,6 +1630,16 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				status = "interrupted"
 			}
 			defaultTurnJournal.finish(turnID, status, ledger)
+			if r.Context().Err() == nil {
+				if fups := computeTurnFollowups(activeDomain.ID, activeSpec.ID, workspacePath, ledger); len(fups) > 0 {
+					emitMu.Lock()
+					emitSSE(w, flusher, map[string]any{
+						"agent_event": "followups",
+						"items":       fups,
+					})
+					emitMu.Unlock()
+				}
+			}
 		}
 		defaultAgentStats.record(body.Model, body.Provider, ledger)
 		if ev := ledger.summaryEvent(); ev != nil {
@@ -1637,6 +1681,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				emitMu.Unlock()
 			}
 		}
+		convo, _ = enforceContextSizeGuard(convo, effectiveCtx)
 		var stepContent, stepThinking string
 		var stepToolCalls []ollamaToolReq
 		var stepEvalCount int
