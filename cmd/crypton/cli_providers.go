@@ -1358,6 +1358,9 @@ func (s *Server) streamCLIProvider(
 		sendJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to start CLI: " + err.Error()})
 		return
 	}
+	if closeJob, jerr := supervise(cmd); jerr == nil {
+		defer closeJob()
+	}
 
 	flusher, _ := w.(http.Flusher)
 	if provider == "antigravity-cli" {

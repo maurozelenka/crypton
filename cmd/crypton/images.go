@@ -13,7 +13,13 @@ import (
 	"time"
 )
 
+var sharedImageHTTPClient = &http.Client{Timeout: 2 * time.Minute}
+
 func (s *Server) handleLocalImage(w http.ResponseWriter, r *http.Request) {
+	if !localRequest(r) {
+		http.Error(w, "Local requests only", http.StatusForbidden)
+		return
+	}
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -36,11 +42,12 @@ func (s *Server) handleLocalImage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Only image files are allowed", http.StatusForbidden)
 		return
 	}
-	info, err := os.Stat(p)
-	if err != nil || info.IsDir() {
+	info, err := os.Lstat(p)
+	if err != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		http.Error(w, "Image not found", http.StatusNotFound)
 		return
 	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	http.ServeFile(w, r, p)
 }
@@ -72,6 +79,10 @@ func (s *Server) handleGenerateImage(w http.ResponseWriter, r *http.Request) {
 	if baseURL == "" {
 		// Fall back to 100% local ComfyUI (Wan 2.2 single-frame image) when no Cloud API is configured.
 		s.handleGenerateLocalImage(w, r, prompt)
+		return
+	}
+	if !isValidHTTPURL(baseURL) {
+		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid image API baseUrl"})
 		return
 	}
 	model := strings.TrimSpace(req.Model)
@@ -106,7 +117,7 @@ func (s *Server) handleGenerateImage(w http.ResponseWriter, r *http.Request) {
 		httpReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(req.APIKey))
 	}
 
-	resp, err := (&http.Client{Timeout: 2 * time.Minute}).Do(httpReq)
+	resp, err := sharedImageHTTPClient.Do(httpReq)
 	if err != nil {
 		sendJSON(w, http.StatusBadGateway, map[string]string{"error": "Could not reach image provider: " + err.Error()})
 		return

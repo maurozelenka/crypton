@@ -27,7 +27,18 @@ var (
 	comfyProgressMu sync.Mutex
 	comfyProgress   = map[string]comfyJobProgress{}
 	comfyWatcherOn  = map[string]bool{}
+	comfyHTTPClient = &http.Client{Timeout: 4 * time.Second}
+	comfyWSDialer   = &websocket.Dialer{HandshakeTimeout: 3 * time.Second}
 )
+
+func setComfyProgressLocked(promptID string, p comfyJobProgress) {
+	if len(comfyProgress) >= 64 {
+		if _, exists := comfyProgress[promptID]; !exists {
+			clear(comfyProgress)
+		}
+	}
+	comfyProgress[promptID] = p
+}
 
 func ensureComfyProgressWatcher(base string) {
 	comfyProgressMu.Lock()
@@ -46,10 +57,11 @@ func ensureComfyProgressWatcher(base string) {
 		}()
 		wsURL := strings.Replace(base, "https://", "wss://", 1)
 		wsURL = strings.Replace(wsURL, "http://", "ws://", 1) + "/ws?clientId=crypton-video"
-		conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+		conn, _, err := comfyWSDialer.Dial(wsURL, nil)
 		if err != nil {
 			return
 		}
+		conn.SetReadLimit(1 << 20)
 		defer conn.Close()
 		for {
 			_, raw, err := conn.ReadMessage()
@@ -88,7 +100,7 @@ func ensureComfyProgressWatcher(base string) {
 					comfyProgressMu.Lock()
 					p := comfyProgress[d.PromptID]
 					p.Stage = stage
-					comfyProgress[d.PromptID] = p
+					setComfyProgressLocked(d.PromptID, p)
 					comfyProgressMu.Unlock()
 				}
 			case "progress":
@@ -110,7 +122,7 @@ func ensureComfyProgressWatcher(base string) {
 					if p.Stage == "" {
 						p.Stage = "Sampling frames…"
 					}
-					comfyProgress[d.PromptID] = p
+					setComfyProgressLocked(d.PromptID, p)
 					comfyProgressMu.Unlock()
 				}
 			}
@@ -138,7 +150,7 @@ func comfyListOptions(ctx context.Context, base, node, field string) []string {
 	if err != nil {
 		return nil
 	}
-	resp, err := (&http.Client{Timeout: 4 * time.Second}).Do(req)
+	resp, err := comfyHTTPClient.Do(req)
 	if err != nil {
 		return nil
 	}
@@ -183,9 +195,13 @@ func findFirstMatch(items []string, preferred string, substr string) string {
 }
 
 func detectWan22Models(ctx context.Context, base string) (unet, clip, vae string, missing []string) {
-	unets := comfyListOptions(ctx, base, "UNETLoader", "unet_name")
-	clips := comfyListOptions(ctx, base, "CLIPLoader", "clip_name")
-	vaes := comfyListOptions(ctx, base, "VAELoader", "vae_name")
+	var unets, clips, vaes []string
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() { defer wg.Done(); unets = comfyListOptions(ctx, base, "UNETLoader", "unet_name") }()
+	go func() { defer wg.Done(); clips = comfyListOptions(ctx, base, "CLIPLoader", "clip_name") }()
+	go func() { defer wg.Done(); vaes = comfyListOptions(ctx, base, "VAELoader", "vae_name") }()
+	wg.Wait()
 
 	unet = findFirstMatch(unets, wan22UNETFile, "wan2.2")
 	clip = findFirstMatch(clips, wan22CLIPFile, "umt5")
@@ -212,6 +228,10 @@ func (s *Server) handleVideoStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	base := comfyBaseURL(r.URL.Query().Get("comfyUrl"))
+	if !isValidHTTPURL(base) {
+		sendJSON(w, http.StatusBadRequest, map[string]any{"online": false, "error": "Invalid comfyUrl"})
+		return
+	}
 	ensureComfyProgressWatcher(base)
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
@@ -221,7 +241,7 @@ func (s *Server) handleVideoStatus(w http.ResponseWriter, r *http.Request) {
 		sendJSON(w, http.StatusOK, map[string]any{"online": false, "comfyUrl": base})
 		return
 	}
-	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+	resp, err := comfyHTTPClient.Do(req)
 	if err != nil {
 		sendJSON(w, http.StatusOK, map[string]any{"online": false, "comfyUrl": base})
 		return

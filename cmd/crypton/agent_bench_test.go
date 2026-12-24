@@ -82,3 +82,24 @@ func BenchmarkCheckBalancedDelimitersTSX(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkRenderBudgetedFileTree(b *testing.B) {
+	files := make([]string, 0, 160)
+	for i := 0; i < 120; i++ {
+		files = append(files, "assets/icons/icon_"+string(rune('a'+(i%26)))+".png")
+	}
+	for i := 0; i < 40; i++ {
+		files = append(files, "cmd/crypton/module_"+string(rune('a'+(i%26)))+".go")
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = renderBudgetedFileTree(files, 1800)
+	}
+}
+
+func BenchmarkMatchGlobPattern(b *testing.B) {
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = matchGlobPattern("cmd/**/agent_*.{go,ts}", "cmd/crypton/agent_glob.go")
+	}
+}
