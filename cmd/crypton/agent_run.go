@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -114,6 +116,16 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 	} else if name == "load_skill" {
 		skillName, _ := args["name"].(string)
 		target = strings.TrimSpace(skillName)
+	} else if name == "open_web" {
+		rawURL, _ := args["url"].(string)
+		target = strings.TrimSpace(rawURL)
+	} else if name == "list_findings" {
+		st, _ := args["status"].(string)
+		st = strings.TrimSpace(st)
+		if st == "" {
+			st = "all"
+		}
+		target = st
 	}
 	canUndo := false
 	finish := func(text, summary string, failed, rejected bool, sources []WebSource) agentMessage {
@@ -248,6 +260,113 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		}
 		a.emit(map[string]any{"agent_event": "finding_updated", "finding": updated})
 		return finish(fmt.Sprintf("Updated finding %s status to %s.", updated.ID, updated.Status), updated.ID+" "+updated.Status, false, false, nil)
+	}
+	if name == "list_findings" {
+		statusFilter := strings.ToLower(strings.TrimSpace(fmt.Sprint(args["status"])))
+		if args["status"] == nil || statusFilter == "" || statusFilter == "all" {
+			statusFilter = ""
+		}
+		sevFilter := strings.ToLower(strings.TrimSpace(fmt.Sprint(args["severity"])))
+		if args["severity"] == nil || sevFilter == "" || sevFilter == "all" {
+			sevFilter = ""
+		}
+		start(target)
+		all := defaultFindings.list(a.root)
+		filtered := make([]securityFinding, 0, len(all))
+		for _, f := range all {
+			if statusFilter != "" && !strings.EqualFold(f.Status, statusFilter) {
+				continue
+			}
+			if sevFilter != "" && !strings.EqualFold(f.Severity, sevFilter) {
+				continue
+			}
+			filtered = append(filtered, f)
+		}
+		if len(filtered) == 0 {
+			return finish("No recorded findings match the current filter.", "0 findings", false, false, nil)
+		}
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "Recorded findings (%d):\n", len(filtered))
+		for _, f := range filtered {
+			loc := f.File
+			if f.Lines != "" {
+				loc += ":" + f.Lines
+			}
+			fmt.Fprintf(&sb, "- %s [%s | %s] %s", f.ID, strings.ToUpper(f.Severity), f.Status, f.Title)
+			if f.CWE != "" || f.OWASP != "" {
+				fmt.Fprintf(&sb, " (%s %s)", f.CWE, f.OWASP)
+			}
+			if loc != "" {
+				fmt.Fprintf(&sb, " @ %s", loc)
+			}
+			sb.WriteByte('\n')
+			if f.Evidence != "" {
+				fmt.Fprintf(&sb, "  Evidence: %s\n", f.Evidence)
+			}
+			if f.Remediation != "" {
+				fmt.Fprintf(&sb, "  Remediation: %s\n", f.Remediation)
+			}
+			if f.Note != "" {
+				fmt.Fprintf(&sb, "  Note: %s\n", f.Note)
+			}
+		}
+		return finish(strings.TrimRight(sb.String(), "\n"), fmt.Sprintf("%d finding(s)", len(filtered)), false, false, nil)
+	}
+	if name == "open_code" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		rel, _ := args["path"].(string)
+		rel = filepath.ToSlash(strings.TrimSpace(rel))
+		abs, err := safeWorkspacePath(a.root, rel)
+		if err != nil {
+			return fail(err)
+		}
+		info, err := os.Stat(abs)
+		if err != nil {
+			return fail(fmt.Errorf("file not found: %s", rel))
+		}
+		if info.IsDir() {
+			return fail(fmt.Errorf("%s is a directory, not a file", rel))
+		}
+		line := anyToInt(args["line"])
+		endLine := anyToInt(args["end_line"])
+		if line < 0 {
+			line = 0
+		}
+		if endLine < line {
+			endLine = line
+		}
+		label := rel
+		if line > 0 {
+			label = fmt.Sprintf("%s:%d", rel, line)
+		}
+		start(label)
+		a.emit(map[string]any{
+			"agent_event": "ui_open",
+			"kind":        "code",
+			"path":        rel,
+			"line":        line,
+			"endLine":     endLine,
+		})
+		return finish(fmt.Sprintf("Opened %s in Crypton's side Code editor.", label), "Opened "+label, false, false, nil)
+	}
+	if name == "open_web" {
+		rawURL, _ := args["url"].(string)
+		rawURL = strings.TrimSpace(rawURL)
+		title, _ := args["title"].(string)
+		title = strings.TrimSpace(title)
+		if !isValidHTTPURL(rawURL) {
+			return fail(fmt.Errorf("open_web requires a valid http:// or https:// URL"))
+		}
+		start(rawURL)
+		a.emit(map[string]any{
+			"agent_event": "ui_open",
+			"kind":        "web",
+			"url":         rawURL,
+			"title":       title,
+		})
+		return finish(fmt.Sprintf("Opened %s in Crypton's side Browser preview.", rawURL), "Opened preview", false, false, nil)
 	}
 	if name == "spawn_subagent" {
 		role, _ := args["role"].(string)

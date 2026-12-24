@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,6 +80,16 @@ func matchesAnyGlob(patterns []string, relPath string) bool {
 	return false
 }
 
+func isLoopbackWebURL(args map[string]any) bool {
+	raw, _ := args["url"].(string)
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
 func (p EngagementPolicy) evaluateTool(toolName string, args map[string]any) (allowed bool, reason string) {
 	if !p.Enabled {
 		return true, ""
@@ -86,7 +97,7 @@ func (p EngagementPolicy) evaluateTool(toolName string, args map[string]any) (al
 	if p.ReadOnly && needsApproval(toolName) {
 		return false, fmt.Sprintf("policy %q is read-only: %s is blocked", p.Name, toolName)
 	}
-	if !p.AllowNetwork && (toolName == "web_search" || toolName == "fetch_url") {
+	if !p.AllowNetwork && (toolName == "web_search" || toolName == "fetch_url" || (toolName == "open_web" && !isLoopbackWebURL(args))) {
 		return false, fmt.Sprintf("policy %q disables external network tools (%s)", p.Name, toolName)
 	}
 
