@@ -213,6 +213,56 @@ var workspaceAgentTools = []map[string]any{
 	{
 		"type": "function",
 		"function": map[string]any{
+			"name":        "patch_files",
+			"description": "Atomically edit multiple project files in a single transactional patch with one approval. Rolls back automatically if any file fails.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"changes": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"path":     map[string]any{"type": "string"},
+								"old_text": map[string]any{"type": "string"},
+								"new_text": map[string]any{"type": "string"},
+							},
+							"required": []string{"path", "old_text", "new_text"},
+						},
+						"description": "Up to 10 coordinated file edits to apply atomically",
+					},
+				},
+				"required": []string{"changes"},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "update_plan",
+			"description": "Maintain a concise structured checklist of steps for multi-step coding tasks so progress is preserved across context compaction.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"steps": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"title":  map[string]any{"type": "string"},
+								"status": map[string]any{"type": "string", "enum": []string{"pending", "in_progress", "done", "blocked"}},
+							},
+							"required": []string{"title", "status"},
+						},
+					},
+				},
+				"required": []string{"steps"},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
 			"name":        "list_files",
 			"description": "List files inside the user's selected local project folder (read-only).",
 			"parameters": map[string]any{
@@ -1513,6 +1563,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			external:       enabledMCP,
 			edits:          &s.edits,
 			turnRollbacks:  &s.turnRollbacks,
+			ledger:         ledger,
 			root:           workspacePath,
 			allowed:        allowed,
 			approvalMode:   &liveApprovalMode,

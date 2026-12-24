@@ -76,6 +76,7 @@ type turnLedger struct {
 	startedAt      time.Time
 	filesModified    []string
 	fileSet          map[string]bool
+	plan             []planStep
 	toolsRun         int
 	commandsRun      int
 	failedTools      int
@@ -117,6 +118,32 @@ func (l *turnLedger) recordTool(name string, args map[string]any, output string)
 				l.filesModified = append(l.filesModified, p)
 			}
 		}
+	}
+}
+
+func (l *turnLedger) setPlan(steps []planStep) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.plan = append([]planStep(nil), steps...)
+}
+
+func (l *turnLedger) recordModifiedPath(p string) {
+	if l == nil {
+		return
+	}
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.verifiedAfterEd = false
+	if !l.fileSet[p] {
+		l.fileSet[p] = true
+		l.filesModified = append(l.filesModified, p)
 	}
 }
 

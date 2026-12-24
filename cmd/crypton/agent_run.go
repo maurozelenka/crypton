@@ -12,7 +12,7 @@ import (
 )
 
 func needsApproval(name string) bool {
-	return name == "edit_file" || name == "write_file" || name == "multi_edit" || name == "run_command"
+	return name == "edit_file" || name == "write_file" || name == "multi_edit" || name == "patch_files" || name == "run_command"
 }
 
 func toolsForProject(hasProject, plan bool) ([]map[string]any, map[string]bool) {
@@ -39,6 +39,7 @@ type agentRun struct {
 	external       map[string]string
 	edits          *editHistory
 	turnRollbacks  *turnRollbackStore
+	ledger         *turnLedger
 	root           string
 	allowed        map[string]bool
 	approvalMode   *string
@@ -105,7 +106,7 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 			output = headTailTrim(output, 4000, 8500)
 		}
 		if !failed && !rejected && a.root != "" && a.indexCache != nil &&
-			(name == "write_file" || name == "edit_file" || name == "multi_edit" || name == "run_command") {
+			(name == "write_file" || name == "edit_file" || name == "multi_edit" || name == "patch_files" || name == "run_command") {
 			a.indexCache.invalidate(a.root)
 		}
 		a.emit(map[string]any{
@@ -142,6 +143,21 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 	if !a.allowed[name] {
 		return fail(fmt.Errorf("%s is unavailable in this mode. Do not retry", name))
 	}
+	if name == "update_plan" {
+		steps, err := parsePlanSteps(args)
+		if err != nil {
+			return fail(err)
+		}
+		if a.ledger != nil {
+			a.ledger.setPlan(steps)
+		}
+		a.emit(map[string]any{
+			"agent_event": "plan_updated",
+			"turnId":      a.turnID,
+			"steps":       steps,
+		})
+		return finish(formatPlanDigest(steps), fmt.Sprintf("Plan (%d steps)", len(steps)), false, false, nil)
+	}
 	if name == "find_symbol" {
 		q, _ := args["query"].(string)
 		start(q)
@@ -165,6 +181,7 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		return finish(text, summary, strings.HasPrefix(text, "Error:"), false, sources)
 	}
 	var proposal *fileProposal
+	var bundle *patchBundle
 	preview := target
 	if external != "" {
 		target = external + " @ " + a.mcp
@@ -172,6 +189,17 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		preview = target + "\n" + string(data)
 		if len(preview) > 65536 {
 			return fail(fmt.Errorf("MCP arguments too large to review"))
+		}
+	} else if name == "patch_files" {
+		var err error
+		bundle, err = proposePatchFiles(a.root, args)
+		if err != nil {
+			return fail(err)
+		}
+		target = bundle.pathsSummary()
+		preview, err = bundle.preview()
+		if err != nil {
+			return fail(err)
 		}
 	} else if name != "run_command" {
 		var err error
@@ -188,7 +216,7 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 	}
 	modeNow := a.currentApprovalMode()
 	autoApproved := modeNow == "full" ||
-		(modeNow == "auto_edits" && (name == "edit_file" || name == "write_file" || name == "multi_edit"))
+		(modeNow == "auto_edits" && (name == "edit_file" || name == "write_file" || name == "multi_edit" || name == "patch_files"))
 	if !autoApproved {
 		ch := make(chan approvalDecision, 1)
 		pendingApprovals.Store(id, ch)
@@ -243,6 +271,29 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 			return finish(err.Error(), "MCP failed", true, false, nil)
 		}
 		return finish(text, "MCP completed", false, false, nil)
+	}
+	if bundle != nil {
+		if err := bundle.commit(ctx); err != nil {
+			return finish("Error: "+err.Error(), "Patch not applied", true, false, nil)
+		}
+		var syntaxErrors []string
+		for _, p := range bundle.proposals {
+			if a.turnRollbacks != nil && a.turnID != "" {
+				a.turnRollbacks.record(a.turnID, *p)
+			}
+			if a.ledger != nil {
+				a.ledger.recordModifiedPath(p.path)
+			}
+			if errMsg := quickVerifyEditedContent(p.path, []byte(p.after)); errMsg != "" {
+				syntaxErrors = append(syntaxErrors, errMsg)
+			}
+		}
+		msg := fmt.Sprintf("Applied patch_files to %d file(s): %s.", len(bundle.proposals), bundle.pathsSummary())
+		if len(syntaxErrors) > 0 {
+			msg += "\n[Post-edit check FAILED: " + strings.Join(syntaxErrors, "; ") + ". Fix these syntax errors immediately.]"
+			return finish(msg, "Patched (syntax error)", true, false, nil)
+		}
+		return finish(msg, fmt.Sprintf("Patched %d files", len(bundle.proposals)), false, false, nil)
 	}
 	if proposal != nil {
 		if err := proposal.commit(ctx); err != nil {
