@@ -25,9 +25,10 @@ type recordedAgentEvent struct {
 }
 
 type trackedRun struct {
-	info   activeRunInfo
-	cancel context.CancelFunc
-	events []recordedAgentEvent
+	info         activeRunInfo
+	cancel       context.CancelFunc
+	releaseAwake func()
+	events       []recordedAgentEvent
 }
 
 // activeRunRegistry tracks live agent turns (for server-side cancellation and active-run
@@ -66,7 +67,8 @@ func (r *activeRunRegistry) register(turnID, threadID, workspace, model, provide
 			StartedAt: time.Now().Unix(),
 			Running:   true,
 		},
-		cancel: cancel,
+		cancel:       cancel,
+		releaseAwake: defaultKeepAwake.acquire(),
 	}
 	r.order = append(r.order, turnID)
 	r.pruneLocked()
@@ -134,13 +136,19 @@ func (r *activeRunRegistry) finish(turnID string) {
 	if r == nil || turnID == "" {
 		return
 	}
+	var releaseAwake func()
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if tr, ok := r.byID[turnID]; ok {
 		tr.info.Running = false
 		tr.cancel = nil
+		releaseAwake = tr.releaseAwake
+		tr.releaseAwake = nil
 	}
 	r.pruneLocked()
+	r.mu.Unlock()
+	if releaseAwake != nil {
+		releaseAwake()
+	}
 }
 
 func (r *activeRunRegistry) cancel(turnID string) bool {

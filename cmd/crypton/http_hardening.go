@@ -168,6 +168,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"goroutines":      runtime.NumGoroutine(),
 		"heapAllocMB":     heapMB,
 		"activeRuns":      len(defaultRunRegistry.activeList()),
+		"keepAwakeActive": defaultKeepAwake.isActive(),
 		"spilledOutputs":  defaultToolOutputs.count(),
 		"cachedSources":   defaultSourceCache.len(),
 		"loadedModel":     loadedModel,
@@ -177,6 +178,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func gracefulShutdown(httpServer *http.Server, engine *NativeEngine) {
 	defaultRunRegistry.cancelAll()
+	defaultKeepAwake.reset()
 	defaultToolOutputs.cleanup()
 	if httpServer != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

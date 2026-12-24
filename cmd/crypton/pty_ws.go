@@ -88,7 +88,16 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	const (
+		ptyReadTimeout = 90 * time.Second
+		ptyPingPeriod  = 30 * time.Second
+	)
 	conn.SetReadLimit(1 << 20)
+	_ = conn.SetReadDeadline(time.Now().Add(ptyReadTimeout))
+	conn.SetPongHandler(func(string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(ptyReadTimeout))
+		return nil
+	})
 	defer conn.Close()
 
 	session, err := startPTY(shellID, cwd, cols, rows)
@@ -113,6 +122,30 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 		_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		return conn.WriteMessage(websocket.TextMessage, data)
 	}
+
+	pingStop := make(chan struct{})
+	var pingOnce sync.Once
+	stopPing := func() { pingOnce.Do(func() { close(pingStop) }) }
+	defer stopPing()
+	go func() {
+		ticker := time.NewTicker(ptyPingPeriod)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-pingStop:
+				return
+			case <-ticker.C:
+				wsWriteMu.Lock()
+				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				err := conn.WriteMessage(websocket.PingMessage, nil)
+				wsWriteMu.Unlock()
+				if err != nil {
+					shutdown()
+					return
+				}
+			}
+		}
+	}()
 
 	done := make(chan struct{})
 	go func() {
@@ -158,6 +191,7 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 			shutdown()
 			break
 		}
+		_ = conn.SetReadDeadline(time.Now().Add(ptyReadTimeout))
 		if msgType != websocket.TextMessage && msgType != websocket.BinaryMessage {
 			continue
 		}

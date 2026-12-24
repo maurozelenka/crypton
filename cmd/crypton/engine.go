@@ -611,6 +611,8 @@ func (e *NativeEngine) PullModel(ctx context.Context, modelName string, emit fun
 		return fmt.Errorf("download already in progress for %s", modelName)
 	}
 	defer releasePull()
+	releaseAwake := defaultKeepAwake.acquire()
+	defer releaseAwake()
 
 	if err := e.EnsureEngine(ctx, emit); err != nil {
 		return err
