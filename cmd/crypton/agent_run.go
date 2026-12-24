@@ -41,6 +41,7 @@ type agentRun struct {
 	turnRollbacks  *turnRollbackStore
 	ledger         *turnLedger
 	fileTracker    *turnFileTracker
+	policy         EngagementPolicy
 	root           string
 	allowed        map[string]bool
 	approvalMode   *string
@@ -165,6 +166,26 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 	}
 	if !a.allowed[name] {
 		return fail(fmt.Errorf("%s is unavailable in this mode. Do not retry", name))
+	}
+	if a.policy.Enabled {
+		if ok, reason := a.policy.evaluateTool(name, args); !ok {
+			defaultPolicyAudit.record(auditLogEntry{
+				TurnID:    a.turnID,
+				Workspace: a.root,
+				Tool:      name,
+				Target:    target,
+				Decision:  "blocked",
+				Reason:    reason,
+			})
+			return fail(fmt.Errorf("policy guard blocked %s: %s", name, reason))
+		}
+		defaultPolicyAudit.record(auditLogEntry{
+			TurnID:    a.turnID,
+			Workspace: a.root,
+			Tool:      name,
+			Target:    target,
+			Decision:  "allowed",
+		})
 	}
 	if name == "update_plan" {
 		steps, err := parsePlanSteps(args)

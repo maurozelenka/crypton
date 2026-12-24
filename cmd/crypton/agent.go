@@ -893,6 +893,7 @@ type agentRequest struct {
 	AutoVerify     bool              `json:"autoVerify"`
 	AutoCheckpoint *bool             `json:"autoCheckpoint"`
 	AutoCompact    *bool             `json:"autoCompact"`
+	Policy         *EngagementPolicy `json:"policy,omitempty"`
 }
 
 var reInlineToolCall = regexp.MustCompile(`(?s)<tool_call>\s*(\{.*?\})\s*</tool_call>`)
@@ -1057,6 +1058,13 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		if body.Memory != "" {
 			workspaceHint += "\nUser-maintained project notes:\n" + body.Memory[:min(6000, len(body.Memory))]
 		}
+	}
+	activePolicy := loadWorkspacePolicy(workspacePath)
+	if body.Policy != nil {
+		activePolicy = *body.Policy
+	}
+	if notice := activePolicy.promptNotice(); notice != "" {
+		workspaceHint = strings.TrimSpace(workspaceHint + "\n" + notice)
 	}
 
 	agentSys := strings.TrimSpace(strings.Join([]string{
@@ -1744,6 +1752,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			turnRollbacks:  &s.turnRollbacks,
 			ledger:         ledger,
 			fileTracker:    fileTracker,
+			policy:         activePolicy,
 			root:           workspacePath,
 			allowed:        allowed,
 			approvalMode:   &liveApprovalMode,

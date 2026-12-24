@@ -751,6 +751,8 @@ func main() {
 	mux.HandleFunc("/api/agent/cancel", srv.handleAgentCancel)
 	mux.HandleFunc("/api/agent/events", srv.handleAgentEvents)
 	mux.HandleFunc("/api/agent/stats", srv.handleAgentStats)
+	mux.HandleFunc("/api/agent/policy", srv.handleAgentPolicy)
+	mux.HandleFunc("/api/agent/audit", srv.handleAgentAudit)
 	mux.HandleFunc("/api/agent", srv.handleAgent)
 	mux.HandleFunc("/api/chat", srv.handleChat)
 	mux.HandleFunc("/", srv.handleStatic)
