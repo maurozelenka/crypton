@@ -250,10 +250,10 @@ func TestParallelCyberPipelineAnd10SuiteBenchmark(t *testing.T) {
 		t.Fatalf("unexpected pipeline brief/grade: grade=%q", rep.Grade)
 	}
 
-	// Verify 10-suite self-benchmark passes 10/10 (100%).
+	// Verify >=10-suite self-benchmark passes 100%.
 	bench := runCyberEngineBenchmark(context.Background())
-	if bench.TotalCases != 10 || bench.PassedCases != 10 || bench.PassRatePct != 100 {
-		t.Fatalf("expected 10/10 (100%%) cyber benchmark, got %d/%d (%d%%): %+v",
+	if bench.TotalCases < 10 || bench.PassedCases != bench.TotalCases || bench.PassRatePct != 100 {
+		t.Fatalf("expected >=10 suites 100%% cyber benchmark, got %d/%d (%d%%): %+v",
 			bench.PassedCases, bench.TotalCases, bench.PassRatePct, bench.Cases)
 	}
 }

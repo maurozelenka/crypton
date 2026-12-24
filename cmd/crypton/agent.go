@@ -923,6 +923,74 @@ var workspaceAgentTools = []map[string]any{
 	{
 		"type": "function",
 		"function": map[string]any{
+			"name":        "analyze_impact",
+			"description": "Compute the multi-language (Go, JS/TS, Python) dependency blast radius of modifying one or more files: direct importers, transitive impacted graph, security-sensitive hotspots, recommended tests to run, and a Mermaid dependency diagram (read-only).",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path": map[string]any{
+						"type":        "string",
+						"description": "Relative workspace path of the target file to analyze",
+					},
+					"paths": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Optional list of multiple relative workspace file paths to analyze together",
+					},
+					"max_depth": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     6,
+						"description": "Max transitive BFS hops (default 3)",
+					},
+				},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "manage_worktree",
+			"description": "Manage isolated Git worktree sandboxes under .crypton/worktrees/<name> so experimental patches or security fixes can be tested without polluting the main working tree. Supports list, diff, create, and remove (create/remove disabled in read-only roles).",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action": map[string]any{
+						"type":        "string",
+						"enum":        []string{"list", "create", "diff", "remove"},
+						"description": "Worktree action to execute",
+					},
+					"name": map[string]any{
+						"type":        "string",
+						"description": "Short worktree sandbox name (alphanumeric, '-', '_') required for create, diff, and remove",
+					},
+					"base_ref": map[string]any{
+						"type":        "string",
+						"description": "Optional Git base ref for create (default HEAD)",
+					},
+					"force": map[string]any{
+						"type":        "boolean",
+						"description": "Force-remove dirty worktree on remove action",
+					},
+				},
+				"required": []string{"action"},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "generate_ci_gate",
+			"description": "Inspect the workspace toolchain (Go, Node/TS, Python, Docker) and generate a hardened, least-privilege GitHub Actions security gate workflow YAML (secrets check, dependency audit, SAST, tests) ready for .github/workflows/crypton-security-gate.yml (read-only).",
+			"parameters": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
 			"name":        "run_command",
 			"description": "Run a shell/terminal command inside the user's selected local project folder. Requires explicit user approval before execution.",
 			"parameters": map[string]any{
@@ -1471,7 +1539,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			for _, tool := range activeTools {
 				name := tool["function"].(map[string]any)["name"].(string)
 				switch name {
-				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "read_subtree", "glob_files", "read_tool_output", "git_status", "git_diff", "git_log", "list_findings", "security_scan", "inspect_dependencies", "map_attack_surface", "compliance_assess", "triage_logs", "validate_detection_rule", "crypto_inspect", "scan_cves", "recall_memory", "check_staged_secrets", "audit_git_diff", "run_cyber_pipeline":
+				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "read_subtree", "glob_files", "read_tool_output", "git_status", "git_diff", "git_log", "list_findings", "security_scan", "inspect_dependencies", "map_attack_surface", "compliance_assess", "triage_logs", "validate_detection_rule", "crypto_inspect", "scan_cves", "recall_memory", "check_staged_secrets", "audit_git_diff", "run_cyber_pipeline", "analyze_impact", "generate_ci_gate":
 					filtered = append(filtered, tool)
 					allowed[name] = true
 				}
@@ -1699,7 +1767,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 	streamRecoveries := 0
 	fallbacks := newFallbackChain(body.FallbackModels)
 	tryFallback := func(reason string) bool {
-		fb, ok := fallbacks.next()
+		fb, ok := fallbacks.nextHealthy(defaultCircuitBreaker)
 		if !ok {
 			return false
 		}
@@ -1849,6 +1917,14 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		alreadyStreamed := false
 
 		if useOpenAIStream {
+			if !useNative {
+				if ok, cbReason := defaultCircuitBreaker.allow(body.Provider, body.BaseURL, body.Model); !ok {
+					if r.Context().Err() == nil && tryFallback(cbReason) {
+						step--
+						continue
+					}
+				}
+			}
 			oaiMsgs := make([]map[string]any, 0, len(convo))
 			for _, m := range convo {
 				msg := map[string]any{"role": m.Role, "content": m.Content}
@@ -1913,6 +1989,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				}, 3)
 			}
 			if err != nil {
+				if !useNative {
+					defaultCircuitBreaker.recordFailure(body.Provider, body.BaseURL, body.Model, err.Error())
+				}
 				if r.Context().Err() == nil && tryFallback(err.Error()) {
 					step--
 					continue
@@ -1927,6 +2006,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				errBytes, _ := io.ReadAll(resp.Body)
 				resp.Body.Close()
+				if !useNative && shouldTriggerModelFallback(resp.StatusCode) {
+					defaultCircuitBreaker.recordFailure(body.Provider, body.BaseURL, body.Model, fmt.Sprintf("HTTP %d", resp.StatusCode))
+				}
 				if !useNative && shouldTriggerModelFallback(resp.StatusCode) && r.Context().Err() == nil && tryFallback(fmt.Sprintf("HTTP %d", resp.StatusCode)) {
 					step--
 					continue
@@ -2040,6 +2122,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				}
 			}
 			resp.Body.Close()
+			if !useNative {
+				defaultCircuitBreaker.recordSuccess(body.Provider, body.BaseURL, body.Model)
+			}
 			if err := scanner.Err(); err != nil {
 				writeSSE(map[string]any{"message": map[string]string{"content": "Stream interrupted: " + err.Error()}, "done": true})
 				return
@@ -2075,6 +2160,12 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				stepToolCalls = append(stepToolCalls, item)
 			}
 		} else {
+			if ok, cbReason := defaultCircuitBreaker.allow("ollama", ollamaBase, body.Model); !ok {
+				if r.Context().Err() == nil && tryFallback(cbReason) {
+					step--
+					continue
+				}
+			}
 			ollamaReq := map[string]any{
 				"model":    body.Model,
 				"messages": convo,
@@ -2095,6 +2186,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				return req, nil
 			}, 3)
 			if err != nil {
+				defaultCircuitBreaker.recordFailure("ollama", ollamaBase, body.Model, err.Error())
 				if r.Context().Err() == nil && tryFallback(err.Error()) {
 					step--
 					continue
@@ -2155,6 +2247,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				respBytes, _ := io.ReadAll(resp.Body)
 				resp.Body.Close()
+				if shouldTriggerModelFallback(resp.StatusCode) {
+					defaultCircuitBreaker.recordFailure("ollama", ollamaBase, body.Model, fmt.Sprintf("HTTP %d", resp.StatusCode))
+				}
 				if shouldTriggerModelFallback(resp.StatusCode) && r.Context().Err() == nil && tryFallback(fmt.Sprintf("HTTP %d", resp.StatusCode)) {
 					step--
 					continue
@@ -2210,6 +2305,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				}
 			}
 			resp.Body.Close()
+			defaultCircuitBreaker.recordSuccess("ollama", ollamaBase, body.Model)
 			stepContent = contentBuf.String()
 			stepThinking = thinkBuf.String()
 		}

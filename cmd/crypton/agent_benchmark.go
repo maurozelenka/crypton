@@ -173,6 +173,31 @@ func runCyberEngineBenchmark(ctx context.Context) cyberBenchmarkReport {
 		return ok, "Executed 5+ parallel audit stages and preserved identical static KV cache prefix across dynamic turns"
 	})
 
+	runCase("BENCH-11", "Blast-Radius Impact Graph & Circuit Breaker", func() (bool, string) {
+		_ = os.WriteFile(filepath.Join(tmpDir, "auth.ts"), []byte("export function verifyJwt(){ return true; }\n"), 0o600)
+		_ = os.WriteFile(filepath.Join(tmpDir, "routes.ts"), []byte("import { verifyJwt } from './auth';\nexport const r = verifyJwt();\n"), 0o600)
+		_ = os.WriteFile(filepath.Join(tmpDir, "routes.test.ts"), []byte("import { r } from './routes';\nconsole.log(r);\n"), 0o600)
+		imp, err := analyzeWorkspaceImpact(ctx, tmpDir, []string{"auth.ts"}, 3)
+		cb := newProviderCircuitBreaker(2, 10*time.Second, 60*time.Second)
+		cb.recordFailure("openai", "https://api.example.com", "m1", "429")
+		cb.recordFailure("openai", "https://api.example.com", "m1", "429")
+		allowed, _ := cb.allow("openai", "https://api.example.com", "m1")
+		ok := err == nil && len(imp.DirectImporters) == 1 && len(imp.RecommendedTests) == 1 && !allowed
+		return ok, "Traced auth.ts -> routes.ts -> routes.test.ts blast radius & tripped open circuit breaker on 429s"
+	})
+
+	runCase("BENCH-12", "Signed Engagement Bundle Tamper Verification", func() (bool, string) {
+		bundle, err := buildSignedEngagementBundle(tmpDir)
+		if err != nil {
+			return false, err.Error()
+		}
+		v1 := verifySignedEngagementBundle(bundle)
+		bundle.Policy.ReadOnly = !bundle.Policy.ReadOnly
+		v2 := verifySignedEngagementBundle(bundle)
+		ok := v1.Valid && !v2.Valid && len(v2.TamperedSections) == 1 && v2.TamperedSections[0] == "policy"
+		return ok, "Verified 6-section SHA-256 engagement bundle and detected post-export policy tampering"
+	})
+
 	passed := 0
 	for _, c := range cases {
 		if c.Passed {

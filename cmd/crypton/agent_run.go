@@ -205,6 +205,18 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		} else {
 			target = "full_audit"
 		}
+	} else if name == "analyze_impact" {
+		if p, _ := args["path"].(string); strings.TrimSpace(p) != "" {
+			target = strings.TrimSpace(p)
+		} else {
+			target = "multi-file"
+		}
+	} else if name == "manage_worktree" {
+		act, _ := args["action"].(string)
+		wtName, _ := args["name"].(string)
+		target = strings.TrimSpace(act + " " + wtName)
+	} else if name == "generate_ci_gate" {
+		target = ".github/workflows/crypton-security-gate.yml"
 	}
 	canUndo := false
 	finish := func(text, summary string, failed, rejected bool, sources []WebSource) agentMessage {
@@ -661,6 +673,90 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		}
 		sum := fmt.Sprintf("Grade %s (%d/100 · %dms)", rep.Grade, rep.RiskScore, rep.TotalMs)
 		return finish(rep.ExecutiveBrief, sum, false, false, nil)
+	}
+	if name == "analyze_impact" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		var paths []string
+		if p, _ := args["path"].(string); strings.TrimSpace(p) != "" {
+			paths = append(paths, p)
+		}
+		if rawList, ok := args["paths"].([]any); ok {
+			for _, item := range rawList {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					paths = append(paths, s)
+				}
+			}
+		}
+		depth := anyToInt(args["max_depth"])
+		start(target)
+		rep, err := analyzeWorkspaceImpact(ctx, a.root, paths, depth)
+		if err != nil {
+			return fail(err)
+		}
+		sum := fmt.Sprintf("%s (%d impacted, %d tests)", rep.BlastRadiusScore, len(rep.Impacted), len(rep.RecommendedTests))
+		return finish(formatImpactAnalysisText(rep)+"\n\n```mermaid\n"+rep.MermaidGraph+"\n```", sum, false, false, nil)
+	}
+	if name == "manage_worktree" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		act := strings.ToLower(strings.TrimSpace(fmt.Sprint(args["action"])))
+		wtName, _ := args["name"].(string)
+		baseRef, _ := args["base_ref"].(string)
+		force, _ := args["force"].(bool)
+		if (act == "create" || act == "remove") && (!a.allowed["write_file"] || (a.policy.Enabled && a.policy.ReadOnly)) {
+			return fail(fmt.Errorf("worktree %s is disabled in read-only mode", act))
+		}
+		start(target)
+		switch act {
+		case "list":
+			entries, err := listGitWorktrees(ctx, a.root)
+			if err != nil {
+				return fail(err)
+			}
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "Git Worktrees (%d):\n", len(entries))
+			for _, e := range entries {
+				tag := "user"
+				if e.IsPrimary {
+					tag = "primary"
+				} else if e.IsCrypton {
+					tag = "crypton:" + e.Name
+				}
+				fmt.Fprintf(&sb, "- [%s] branch=%s head=%s path=%s\n", tag, e.Branch, e.Head, e.Path)
+			}
+			return finish(strings.TrimSpace(sb.String()), fmt.Sprintf("%d worktree(s)", len(entries)), false, false, nil)
+		case "create":
+			entry, err := createIsolatedWorktree(ctx, a.root, wtName, baseRef)
+			if err != nil {
+				return fail(err)
+			}
+			return finish(fmt.Sprintf("Created isolated Git worktree %q on branch %s at %s (HEAD %s)", entry.Name, entry.Branch, entry.Path, entry.Head), "Created "+entry.Name, false, false, nil)
+		case "diff":
+			st, patch, err := diffIsolatedWorktree(ctx, a.root, wtName)
+			if err != nil {
+				return fail(err)
+			}
+			if patch == "" {
+				patch = "(clean worktree, no diff against HEAD)"
+			}
+			return finish("Status:\n"+st+"\n\nDiff:\n"+patch, "Diff "+wtName, false, false, nil)
+		case "remove":
+			if err := removeIsolatedWorktree(ctx, a.root, wtName, force); err != nil {
+				return fail(err)
+			}
+			return finish(fmt.Sprintf("Removed isolated Git worktree %q cleanly.", wtName), "Removed "+wtName, false, false, nil)
+		default:
+			return fail(fmt.Errorf("unknown worktree action %q", act))
+		}
+	}
+	if name == "generate_ci_gate" {
+		start(target)
+		yamlText, stacks := generateHardenedCISecurityGate(a.root)
+		out := fmt.Sprintf("Generated least-privilege GitHub Actions security gate for stack [%s] (.github/workflows/crypton-security-gate.yml):\n\n```yaml\n%s```", strings.Join(stacks, ", "), yamlText)
+		return finish(out, "CI gate ("+strings.Join(stacks, "/")+")", false, false, nil)
 	}
 	if name == "spawn_subagent" {
 		role, _ := args["role"].(string)
