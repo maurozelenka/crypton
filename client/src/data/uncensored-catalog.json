@@ -4071,5 +4071,37 @@
         "tools": true,
         "bestPick": false,
         "family": "qwen"
+    },
+    {
+        "name": "hf.co/mradermacher/Llama_3.x_70b_FLDx2-L3.3_abliterated_fusion_norm-GGUF:Q4_K_M",
+        "label": "Llama_3.x_70b_FLDx2-L3.3_abliterated_fusion_norm",
+        "rawName": "Llama_3.x_70b_FLDx2-L3.3_abliterated_fusion_norm-GGUF",
+        "params": "GGUF",
+        "size": 4.8,
+        "ram": 8,
+        "ugi": null,
+        "score": 82,
+        "answers": "",
+        "thinking": false,
+        "vision": false,
+        "tools": false,
+        "bestPick": false,
+        "family": "llama"
+    },
+    {
+        "name": "hf.co/mradermacher/Gemma-4-31B-Heretic-RP-Vore-v1-i1-GGUF:Q4_K_M",
+        "label": "Gemma-4-31B-Heretic-RP-Vore-v1-i1",
+        "rawName": "Gemma-4-31B-Heretic-RP-Vore-v1-i1-GGUF",
+        "params": "31B",
+        "size": 19.2,
+        "ram": 32,
+        "ugi": null,
+        "score": 82,
+        "answers": "",
+        "thinking": false,
+        "vision": false,
+        "tools": true,
+        "bestPick": false,
+        "family": "gemma"
     }
 ]
