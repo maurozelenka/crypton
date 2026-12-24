@@ -1,0 +1,147 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+)
+
+// agentLoopGuard prevents local models from getting stuck repeating identical failing
+// tool calls or spinning in consecutive error loops.
+type agentLoopGuard struct {
+	mu                sync.Mutex
+	failedCallCounts  map[string]int
+	consecutiveErrors int
+}
+
+func newAgentLoopGuard() *agentLoopGuard {
+	return &agentLoopGuard{
+		failedCallCounts: make(map[string]int),
+	}
+}
+
+func isToolFailure(output string) bool {
+	trimmed := strings.TrimSpace(output)
+	return strings.HasPrefix(trimmed, "Error:") ||
+		strings.HasPrefix(trimmed, "Rejected") ||
+		strings.HasPrefix(trimmed, "Approval expired")
+}
+
+// checkBefore short-circuits a tool call if the exact same (tool, args) has already failed twice.
+func (g *agentLoopGuard) checkBefore(toolName, canonArgs string) (string, bool) {
+	if g == nil {
+		return "", false
+	}
+	key := toolName + ":" + canonArgs
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.failedCallCounts[key] >= 2 {
+		return fmt.Sprintf(
+			"Error: blocked repeated failing call to %s with identical arguments (already failed %d times). "+
+				"Do NOT retry the same call; inspect the previous error or try a different approach.",
+			toolName, g.failedCallCounts[key],
+		), true
+	}
+	return "", false
+}
+
+// recordResult updates failure counters and returns an optional steering hint to append to the tool message.
+func (g *agentLoopGuard) recordResult(toolName, canonArgs, output string) string {
+	if g == nil {
+		return ""
+	}
+	key := toolName + ":" + canonArgs
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if isToolFailure(output) {
+		g.failedCallCounts[key]++
+		g.consecutiveErrors++
+		if g.failedCallCounts[key] == 2 {
+			return "\n[Loop guard: this exact tool call failed twice. Change your arguments or approach instead of repeating it.]"
+		}
+		if g.consecutiveErrors >= 4 {
+			return fmt.Sprintf("\n[Loop guard: %d consecutive tool errors. Step back, re-read the relevant code or error output, or explain the blocker to the user.]", g.consecutiveErrors)
+		}
+		return ""
+	}
+	g.consecutiveErrors = 0
+	return ""
+}
+
+// turnLedger tracks structured per-turn state (modified files, tools run, failures, compaction savings)
+// inspired by T3 Code's projection store.
+type turnLedger struct {
+	mu             sync.Mutex
+	startedAt      time.Time
+	filesModified  []string
+	fileSet        map[string]bool
+	toolsRun       int
+	commandsRun    int
+	failedTools    int
+	compactedChars int
+}
+
+func newTurnLedger() *turnLedger {
+	return &turnLedger{
+		startedAt: time.Now(),
+		fileSet:   make(map[string]bool),
+	}
+}
+
+func (l *turnLedger) recordTool(name string, args map[string]any, output string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.toolsRun++
+	if name == "run_command" {
+		l.commandsRun++
+	}
+	failed := isToolFailure(output)
+	if failed {
+		l.failedTools++
+		return
+	}
+	if name == "edit_file" || name == "write_file" || name == "multi_edit" {
+		if p, ok := args["path"].(string); ok {
+			p = strings.TrimSpace(p)
+			if p != "" && !l.fileSet[p] {
+				l.fileSet[p] = true
+				l.filesModified = append(l.filesModified, p)
+			}
+		}
+	}
+}
+
+func (l *turnLedger) recordCompaction(savedChars int) {
+	if l == nil || savedChars <= 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.compactedChars += savedChars
+}
+
+func (l *turnLedger) summaryEvent() map[string]any {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.toolsRun == 0 && l.compactedChars == 0 {
+		return nil
+	}
+	files := make([]string, len(l.filesModified))
+	copy(files, l.filesModified)
+	return map[string]any{
+		"agent_event":    "turn_summary",
+		"filesModified":  files,
+		"toolsRun":       l.toolsRun,
+		"commandsRun":    l.commandsRun,
+		"failedTools":    l.failedTools,
+		"compactedChars": l.compactedChars,
+		"durationMs":     time.Since(l.startedAt).Milliseconds(),
+	}
+}

@@ -101,7 +101,7 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 	finish := func(text, summary string, failed, rejected bool, sources []WebSource) agentMessage {
 		output := text
 		if len(output) > 12500 {
-			output = output[:12500] + "\n... [truncated]"
+			output = headTailTrim(output, 4000, 8500)
 		}
 		if !failed && !rejected && a.root != "" && a.indexCache != nil &&
 			(name == "write_file" || name == "edit_file" || name == "multi_edit" || name == "run_command") {
@@ -120,7 +120,11 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 			"sources":     sources,
 			"durationMs":  time.Since(stepStart).Milliseconds(),
 		})
-		return agentMessage{Role: "tool", ToolCallID: tc.ID, Content: text}
+		modelContent := text
+		if len(modelContent) > 24000 {
+			modelContent = headTailTrim(modelContent, 8000, 15500)
+		}
+		return agentMessage{Role: "tool", ToolCallID: tc.ID, Content: modelContent}
 	}
 	start := func(label string) {
 		ev := map[string]any{"agent_event": "tool_call", "id": id, "tool": name, "target": target, "args": label}
@@ -247,7 +251,12 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 			a.edits.remember(id, *proposal)
 			canUndo = true
 		}
-		return finish(fmt.Sprintf("Applied %s to %s (%d bytes).", name, target, len(proposal.after)), "Applied", false, false, nil)
+		msg := fmt.Sprintf("Applied %s to %s (%d bytes).", name, target, len(proposal.after))
+		if syntaxErr := quickVerifyEditedContent(target, []byte(proposal.after)); syntaxErr != "" {
+			msg += fmt.Sprintf("\n[Post-edit check FAILED: %s. Fix this syntax error immediately.]", syntaxErr)
+			return finish(msg, "Applied (syntax error)", true, false, nil)
+		}
+		return finish(msg, "Applied", false, false, nil)
 	}
 	text, summary := runLiveCommand(ctx, a.root, target, func(chunk string) {
 		a.emit(map[string]any{"agent_event": "tool_output", "id": id, "tool": name, "output": chunk})
