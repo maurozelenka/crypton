@@ -820,6 +820,7 @@ func (s *Server) handleAgentScan(w http.ResponseWriter, r *http.Request) {
 	if autoRecord {
 		recorded = importScanHitsAsFindings(workspace, rep.Hits, 30)
 	}
+	recordScanHistory(ctx, rep)
 	sendJSON(w, http.StatusOK, map[string]any{
 		"report":       rep,
 		"autoRecorded": recorded,

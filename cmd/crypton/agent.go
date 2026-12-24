@@ -991,6 +991,81 @@ var workspaceAgentTools = []map[string]any{
 	{
 		"type": "function",
 		"function": map[string]any{
+			"name":        "triage_findings",
+			"description": "Run contextual false-positive triage across static scan hits by inspecting +/-15 surrounding lines, inline crypton-ignore comments, .crypton/suppressions.json, known sanitizers, env-var loaders, and fixture/test paths to assign calibrated confidence scores (0-100) (read-only).",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"scope": map[string]any{
+						"type":        "string",
+						"description": "Optional scan scope (all, secrets, injection, crypto, network, infra, custom)",
+					},
+				},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "compare_audit_history",
+			"description": "Compare the latest workspace security audit snapshot in .crypton/audit_history.json against the previous or specified baseline snapshot to show NEW, FIXED, and PERSISTENT findings and posture score drift (read-only).",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"baseline_id": map[string]any{
+						"type":        "string",
+						"description": "Optional historical snapshot ID (e.g. AUD-1A2B3C4D) to compare against instead of the immediately previous run",
+					},
+				},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "verify_finding_fix",
+			"description": "Deterministically verify whether a security finding ID has been fixed: re-scans the affected file with all active rules, checks blast-radius tests, optionally runs auto-verify tests, and transitions the finding to 'verified' in the ledger.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"finding_id": map[string]any{
+						"type":        "string",
+						"description": "Finding ID from the ledger (e.g. FND-A1B2C3)",
+					},
+					"run_tests": map[string]any{
+						"type":        "boolean",
+						"description": "If true and workspace RoE permits, run project verification command after confirming static fix",
+					},
+				},
+				"required": []string{"finding_id"},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "import_security_report",
+			"description": "Ingest and normalize an external security report file (SARIF 2.1.0, Trivy JSON, npm audit JSON, govulncheck JSON, Nuclei JSONL, or sanitized ZAP JSON) into Crypton's unified findings ledger with automatic deduplication.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path": map[string]any{
+						"type":        "string",
+						"description": "Relative workspace path to the report file to import",
+					},
+					"format": map[string]any{
+						"type":        "string",
+						"enum":        []string{"auto", "sarif", "trivy", "npm_audit", "govulncheck", "nuclei", "zap"},
+						"description": "Report format (default 'auto')",
+					},
+				},
+				"required": []string{"path"},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
 			"name":        "run_command",
 			"description": "Run a shell/terminal command inside the user's selected local project folder. Requires explicit user approval before execution.",
 			"parameters": map[string]any{
@@ -1539,7 +1614,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			for _, tool := range activeTools {
 				name := tool["function"].(map[string]any)["name"].(string)
 				switch name {
-				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "read_subtree", "glob_files", "read_tool_output", "git_status", "git_diff", "git_log", "list_findings", "security_scan", "inspect_dependencies", "map_attack_surface", "compliance_assess", "triage_logs", "validate_detection_rule", "crypto_inspect", "scan_cves", "recall_memory", "check_staged_secrets", "audit_git_diff", "run_cyber_pipeline", "analyze_impact", "generate_ci_gate":
+				case "explore_codebase", "file_outline", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files", "read_subtree", "glob_files", "read_tool_output", "git_status", "git_diff", "git_log", "list_findings", "security_scan", "inspect_dependencies", "map_attack_surface", "compliance_assess", "triage_logs", "validate_detection_rule", "crypto_inspect", "scan_cves", "recall_memory", "check_staged_secrets", "audit_git_diff", "run_cyber_pipeline", "analyze_impact", "generate_ci_gate", "triage_findings", "compare_audit_history":
 					filtered = append(filtered, tool)
 					allowed[name] = true
 				}

@@ -217,6 +217,26 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		target = strings.TrimSpace(act + " " + wtName)
 	} else if name == "generate_ci_gate" {
 		target = ".github/workflows/crypton-security-gate.yml"
+	} else if name == "triage_findings" {
+		sc, _ := args["scope"].(string)
+		if strings.TrimSpace(sc) != "" {
+			target = strings.TrimSpace(sc)
+		} else {
+			target = "all"
+		}
+	} else if name == "compare_audit_history" {
+		b, _ := args["baseline_id"].(string)
+		if strings.TrimSpace(b) != "" {
+			target = strings.TrimSpace(b)
+		} else {
+			target = "latest vs previous"
+		}
+	} else if name == "verify_finding_fix" {
+		fid, _ := args["finding_id"].(string)
+		target = strings.TrimSpace(fid)
+	} else if name == "import_security_report" {
+		p, _ := args["path"].(string)
+		target = strings.TrimSpace(p)
 	}
 	canUndo := false
 	finish := func(text, summary string, failed, rejected bool, sources []WebSource) agentMessage {
@@ -757,6 +777,78 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		yamlText, stacks := generateHardenedCISecurityGate(a.root)
 		out := fmt.Sprintf("Generated least-privilege GitHub Actions security gate for stack [%s] (.github/workflows/crypton-security-gate.yml):\n\n```yaml\n%s```", strings.Join(stacks, ", "), yamlText)
 		return finish(out, "CI gate ("+strings.Join(stacks, "/")+")", false, false, nil)
+	}
+	if name == "triage_findings" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		sc, _ := args["scope"].(string)
+		start(target)
+		scanRep, err := runSecurityScan(ctx, a.root, sc, "", 100)
+		if err != nil {
+			return fail(err)
+		}
+		tRep := triageSecurityHits(a.root, scanRep.Hits)
+		sum := fmt.Sprintf("%d high / %d med / %d sup", tRep.HighConfidence, tRep.MediumConfidence, tRep.SuppressedCount)
+		return finish(formatTriageReportText(tRep), sum, false, false, nil)
+	}
+	if name == "compare_audit_history" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		baseID, _ := args["baseline_id"].(string)
+		start(target)
+		hist := loadAuditHistory(a.root)
+		delta := computeAuditHistoryDelta(hist, baseID)
+		sum := fmt.Sprintf("%s (%+d pts, +%d/-%d)", strings.ToUpper(delta.Trend), delta.ScoreDelta, len(delta.NewFindings), len(delta.FixedFindings))
+		return finish(formatAuditHistoryText(hist, delta), sum, false, false, nil)
+	}
+	if name == "verify_finding_fix" {
+		fid, _ := args["finding_id"].(string)
+		runTests, _ := args["run_tests"].(bool)
+		if runTests && !a.allowed["run_command"] {
+			runTests = false
+		}
+		start(target)
+		res, err := verifyFindingFix(ctx, a.root, fid, runTests)
+		if err != nil {
+			return fail(err)
+		}
+		sum := "Still open"
+		if res.Verified {
+			sum = "Verified clear"
+		}
+		return finish(formatFindingVerificationText(res), sum, !res.Verified, false, nil)
+	}
+	if name == "import_security_report" {
+		if strings.TrimSpace(a.root) == "" {
+			return fail(fmt.Errorf("no local project folder is currently selected"))
+		}
+		rel, _ := args["path"].(string)
+		fmtArg, _ := args["format"].(string)
+		abs, err := safeWorkspacePath(a.root, rel)
+		if err != nil {
+			return fail(err)
+		}
+		info, serr := os.Stat(abs)
+		if serr != nil {
+			return fail(serr)
+		}
+		if info.Size() > maxIngestReportBytes {
+			return fail(fmt.Errorf("report file exceeds 4 MiB safety limit"))
+		}
+		raw, rerr := os.ReadFile(abs)
+		if rerr != nil {
+			return fail(rerr)
+		}
+		start(target)
+		rep, ierr := ingestExternalSecurityReport(a.root, fmtArg, raw)
+		if ierr != nil {
+			return fail(ierr)
+		}
+		out := fmt.Sprintf("Imported %d new finding(s) from %s (%s format; %d total parsed, %d duplicates skipped, %dms).",
+			rep.Imported, rel, rep.Format, rep.TotalFound, rep.SkippedDup, rep.DurationMs)
+		return finish(out, fmt.Sprintf("%d imported (%s)", rep.Imported, rep.Format), false, false, nil)
 	}
 	if name == "spawn_subagent" {
 		role, _ := args["role"].(string)

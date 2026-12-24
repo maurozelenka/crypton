@@ -435,5 +435,6 @@ func (s *Server) handleAgentPipeline(w http.ResponseWriter, r *http.Request) {
 		sendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	recordPipelineHistory(ctx, rep)
 	sendJSON(w, http.StatusOK, rep)
 }
