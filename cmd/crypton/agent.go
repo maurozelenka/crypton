@@ -166,6 +166,53 @@ var workspaceAgentTools = []map[string]any{
 	{
 		"type": "function",
 		"function": map[string]any{
+			"name":        "read_files",
+			"description": "Read up to 8 source files concurrently in a single step under a shared budget. Prefer this over multiple sequential read_file calls when inspecting related files.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"paths": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Relative workspace file paths to read (max 8)",
+					},
+					"max_lines": map[string]any{
+						"type":        "integer",
+						"minimum":     20,
+						"maximum":     400,
+						"description": "Maximum lines per file (default 160)",
+					},
+				},
+				"required": []string{"paths"},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "find_references",
+			"description": "Find all whole-word call sites and references to a function, type, or symbol across the project in parallel.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"symbol": map[string]any{
+						"type":        "string",
+						"description": "Exact identifier or symbol name to search for",
+					},
+					"max_hits": map[string]any{
+						"type":        "integer",
+						"minimum":     5,
+						"maximum":     100,
+						"description": "Maximum references to return (default 50)",
+					},
+				},
+				"required": []string{"symbol"},
+			},
+		},
+	},
+	{
+		"type": "function",
+		"function": map[string]any{
 			"name":        "list_files",
 			"description": "List files inside the user's selected local project folder (read-only).",
 			"parameters": map[string]any{
@@ -471,6 +518,27 @@ func executeAgentTool(ctx context.Context, workspacePath, name string, args map[
 		txt, sum := readSourceRange(workspacePath, rel, int(start), int(end))
 		return txt, sum, nil
 
+	case "read_files":
+		rawPaths, _ := args["paths"].([]any)
+		paths := make([]string, 0, len(rawPaths))
+		for _, item := range rawPaths {
+			if s, ok := item.(string); ok {
+				paths = append(paths, s)
+			}
+		}
+		maxL, _ := args["max_lines"].(float64)
+		txt, sum := readMultipleFiles(workspacePath, paths, int(maxL))
+		return txt, sum, nil
+
+	case "find_references":
+		sym, _ := args["symbol"].(string)
+		if sym == "" {
+			sym, _ = args["query"].(string)
+		}
+		maxH, _ := args["max_hits"].(float64)
+		txt, sum := findSymbolReferences(ctx, workspacePath, sym, int(maxH))
+		return txt, sum, nil
+
 	case "explore_codebase":
 		q, _ := args["query"].(string)
 		maxF, _ := args["max_files"].(float64)
@@ -739,7 +807,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			for _, tool := range activeTools {
 				name := tool["function"].(map[string]any)["name"].(string)
 				switch name {
-				case "explore_codebase", "find_symbol", "read_file", "search_files", "list_files":
+				case "explore_codebase", "find_references", "read_files", "find_symbol", "read_file", "search_files", "list_files":
 					filtered = append(filtered, tool)
 					allowed[name] = true
 				}
@@ -898,6 +966,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 	loopGuard := newAgentLoopGuard()
 	ledger := newTurnLedger()
 	defer func() {
+		defaultAgentStats.record(body.Model, body.Provider, ledger)
 		if ev := ledger.summaryEvent(); ev != nil {
 			emitMu.Lock()
 			emitSSE(w, flusher, ev)
