@@ -1200,10 +1200,12 @@ func (s *Server) handleAgentOrchestratePresets(w http.ResponseWriter, r *http.Re
 		return
 	}
 	ready := []orchestratorModelSpec{}
+	authedCLIs := []cliProviderInfo{}
 	for _, cli := range cliProviderCatalog() {
 		if !cli.Installed || !cli.Authenticated || len(cli.Models) == 0 {
 			continue
 		}
+		authedCLIs = append(authedCLIs, cli)
 		m := cli.Models[0]
 		ready = append(ready, orchestratorModelSpec{
 			ID:       cli.ID,
@@ -1212,6 +1214,26 @@ func (s *Server) handleAgentOrchestratePresets(w http.ResponseWriter, r *http.Re
 			Model:    m.ID,
 			Role:     "developer",
 		})
+	}
+	// If fewer than 3 authenticated CLI lead models are available, pull a 2nd distinct model from them
+	// before falling back to local GGUF models.
+	if len(ready) < 3 {
+		for _, cli := range authedCLIs {
+			if len(cli.Models) < 2 {
+				continue
+			}
+			m := cli.Models[1]
+			ready = append(ready, orchestratorModelSpec{
+				ID:       cli.ID + "-2",
+				Label:    m.Label,
+				Provider: cli.ID,
+				Model:    m.ID,
+				Role:     "developer",
+			})
+			if len(ready) >= 3 {
+				break
+			}
+		}
 	}
 	if s.engine != nil {
 		if localModels, err := s.engine.ListModels(); err == nil {
