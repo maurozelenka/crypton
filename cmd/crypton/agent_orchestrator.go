@@ -63,6 +63,7 @@ type orchestratorRequest struct {
 	AutoVerify       bool                    `json:"autoVerify"`
 	MaxRounds        int                     `json:"maxRounds,omitempty"`
 	TimeoutSecs      int                     `json:"timeoutSecs,omitempty"`
+	Stages           []orchestratorStageSpec `json:"stages,omitempty"`
 	ApprovalMode     string                  `json:"approvalMode,omitempty"`
 	NumCtx           int                     `json:"numCtx,omitempty"`
 	System           string                  `json:"system,omitempty"`
@@ -111,6 +112,34 @@ type orchestratorConsensus struct {
 	Conflicts    []string       `json:"conflicts,omitempty"`
 }
 
+type orchestratorStageSpec struct {
+	Mode      string `json:"mode"`
+	Label     string `json:"label,omitempty"`
+	MaxRounds int    `json:"maxRounds,omitempty"`
+}
+
+type orchestratorStageState struct {
+	Index      int    `json:"index"`
+	Mode       string `json:"mode"`
+	Label      string `json:"label"`
+	Status     string `json:"status"` // pending | running | done | failed
+	DurationMs int64  `json:"durationMs"`
+	Summary    string `json:"summary,omitempty"`
+}
+
+type orchestratorHardening struct {
+	Rounds        int  `json:"rounds"`
+	AttacksCaught int  `json:"attacksCaught"`
+	Hardened      bool `json:"hardened"`
+}
+
+type orchestratorContractReport struct {
+	Contract       string              `json:"contract"`
+	Ownership      map[string][]string `json:"ownership,omitempty"`
+	ContractPassed bool                `json:"contractPassed"`
+	ConflictCount  int                 `json:"conflictCount"`
+}
+
 type orchestratorBoardMessage struct {
 	ID      string `json:"id"`
 	At      string `json:"at"`
@@ -139,6 +168,9 @@ type orchestratorRunRecord struct {
 	WinnerID         string                      `json:"winnerId,omitempty"`
 	AppliedWorkerID  string                      `json:"appliedWorkerId,omitempty"`
 	Consensus        *orchestratorConsensus      `json:"consensus,omitempty"`
+	Stages           []orchestratorStageState    `json:"stages,omitempty"`
+	Hardening        *orchestratorHardening      `json:"hardening,omitempty"`
+	Contract         *orchestratorContractReport `json:"contract,omitempty"`
 	Error            string                      `json:"error,omitempty"`
 }
 
@@ -166,6 +198,9 @@ func cloneOrchestratorRecord(r orchestratorRunRecord) orchestratorRunRecord {
 	}
 	if r.Board != nil {
 		cp.Board = append([]orchestratorBoardMessage(nil), r.Board...)
+	}
+	if r.Stages != nil {
+		cp.Stages = append([]orchestratorStageState(nil), r.Stages...)
 	}
 	if r.Workers != nil {
 		cp.Workers = make([]orchestratorWorkerOutcome, len(r.Workers))
@@ -702,7 +737,7 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 		req.Mode = "orchestrator"
 	}
 	switch req.Mode {
-	case "orchestrator", "cross_review", "race", "council", "autopilot":
+	case "orchestrator", "cross_review", "race", "council", "red_blue", "spec_swarm", "autopilot", "pipeline":
 	default:
 		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Unsupported mode: " + req.Mode})
 		return
@@ -904,374 +939,578 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 		return wk
 	}
 
-	var synthesis string
-	var finalErr string
-	var winnerID string
-
-	switch req.Mode {
-	case "orchestrator":
-		planPrompt := fmt.Sprintf(
-			"You are the Coordinator. Split this user request into exactly %d focused, parallel subtasks for your worker team.\n"+
-				"Reply ONLY with a JSON array of objects containing keys: title, role, prompt.\n\nUser request:\n%s",
-			len(req.Workers), prompt,
-		)
-		planRaw, _, planErr := s.runOrchestratorAgentStep(runCtx, r, *req.Coordinator, "plan", ws, "Return only valid JSON array.", planPrompt, req, nil, nil)
-		if planErr != nil {
-			addBoard(req.Coordinator.displayName(), "coordinator", "status", "Planner fallback engaged: "+planErr.Error())
-		}
-		subtasks := parseCoordinatorSubtasks(planRaw, req.Workers, prompt)
-		defaultOrchestrator.update(runID, func(rec *orchestratorRunRecord) { rec.Plan = subtasks })
-		sendEvent(map[string]any{"orchestrator_event": "plan", "plan": subtasks})
-		addBoard(req.Coordinator.displayName(), "coordinator", "plan", fmt.Sprintf("Planned %d parallel subtask(s).", len(subtasks)))
-
-		workerMode := "plan"
-		if ws != "" && canIsolate {
-			workerMode = "agent"
-		}
-		results := make([]orchestratorWorkerOutcome, len(subtasks))
-		var wg sync.WaitGroup
-		for i, st := range subtasks {
-			wg.Add(1)
-			go func(idx int, task orchestratorSubtask, spec orchestratorModelSpec) {
-				defer wg.Done()
-				results[idx] = runOneWorker(task, spec, workerMode, canIsolate, 1)
-			}(i, st, req.Workers[i])
-		}
-		wg.Wait()
-
-		var digest strings.Builder
-		digest.WriteString("Synthesize the following parallel worker reports into a single clear, actionable final answer for the user.\n\nOriginal request:\n")
-		digest.WriteString(prompt + "\n\nWorker reports:\n")
-		for _, res := range results {
-			fmt.Fprintf(&digest, "\n--- %s (%s, status=%s) ---\n%s\n", res.Model.displayName(), res.Role, res.Status, headTailTrim(res.Output, 2500, 1200))
-			if res.Error != "" {
-				fmt.Fprintf(&digest, "Error: %s\n", res.Error)
-			}
-			if res.DiffSummary != "" {
-				fmt.Fprintf(&digest, "Diff status: %s\n", res.DiffSummary)
+	var executeMode func(mode, stagePrompt, idPrefix string, maxRounds int, streamSynth bool) (out, winner, errMsg string)
+	executeMode = func(mode, stagePrompt, idPrefix string, maxRounds int, streamSynth bool) (string, string, string) {
+		var outSynth, outWinner, outErr string
+		emitSynth := func(delta string) {
+			if streamSynth && delta != "" {
+				sendEvent(map[string]any{"orchestrator_event": "synthesis_delta", "delta": delta})
 			}
 		}
-		synthText, _, synthErr := s.runOrchestratorAgentStep(runCtx, r, *req.Coordinator, "plan", ws, "You are the Coordinator synthesizing team outputs.", digest.String(), req, func(delta string) {
-			sendEvent(map[string]any{"orchestrator_event": "synthesis_delta", "delta": delta})
-		}, nil)
-		if synthErr != nil {
-			finalErr = synthErr.Error()
-		} else {
-			synthesis = synthText
-			addBoard(req.Coordinator.displayName(), "coordinator", "synthesis", "Final synthesis complete.")
-		}
-
-	case "cross_review":
-		author := req.Workers[0]
-		reviewer := *req.Coordinator
-		if req.Reviewer != nil && strings.TrimSpace(req.Reviewer.Model) != "" {
-			reviewer = *req.Reviewer
-		} else if len(req.Workers) > 1 {
-			reviewer = req.Workers[1]
-		}
-		authorTask := orchestratorSubtask{ID: "author-1", Title: "Initial draft", Role: "author", Prompt: prompt, WorkerID: author.ID}
-		authorOut := runOneWorker(authorTask, author, "plan", false, 1)
-		if authorOut.Status != "done" {
-			finalErr = authorOut.Error
-			break
-		}
-		verdict := "APPROVE"
-		lastReview := ""
-		for round := 1; round <= req.MaxRounds; round++ {
-			revID := fmt.Sprintf("review-r%d", round)
-			revPrompt := fmt.Sprintf(
-				"Review the solution below critically for bugs, security issues, missing edge cases, and clarity.\n"+
-					"Start your reply with EXACTLY either 'VERDICT: APPROVE' or 'VERDICT: REVISE'.\n\nOriginal request:\n%s\n\nCandidate solution:\n%s",
-				prompt, authorOut.Output,
+		switch mode {
+		case "orchestrator":
+			planPrompt := fmt.Sprintf(
+				"You are the Coordinator. Split this user request into exactly %d focused, parallel subtasks for your worker team.\n"+
+					"Reply ONLY with a JSON array of objects containing keys: title, role, prompt.\n\nUser request:\n%s",
+				len(req.Workers), stagePrompt,
 			)
-			revTask := orchestratorSubtask{ID: revID, Title: fmt.Sprintf("Review round %d", round), Role: "reviewer", Prompt: revPrompt, WorkerID: revID}
-			revOut := runOneWorker(revTask, reviewer, "plan", false, round)
-			if revOut.Status != "done" {
-				finalErr = revOut.Error
-				break
+			planRaw, _, planErr := s.runOrchestratorAgentStep(runCtx, r, *req.Coordinator, "plan", ws, "Return only valid JSON array.", planPrompt, req, nil, nil)
+			if planErr != nil {
+				addBoard(req.Coordinator.displayName(), "coordinator", "status", "Planner fallback engaged: "+planErr.Error())
 			}
-			lastReview = revOut.Output
-			verdict = extractVerdict(revOut.Output)
-			addBoard(revOut.Model.displayName(), "reviewer", "verdict", fmt.Sprintf("Round %d verdict: %s", round, verdict))
-			if verdict == "APPROVE" || round >= req.MaxRounds {
-				break
+			subtasks := parseCoordinatorSubtasks(planRaw, req.Workers, stagePrompt)
+			for i := range subtasks {
+				subtasks[i].ID = idPrefix + subtasks[i].ID
+				subtasks[i].WorkerID = idPrefix + subtasks[i].WorkerID
 			}
-			polishID := fmt.Sprintf("author-r%d", round+1)
-			polishPrompt := fmt.Sprintf(
-				"Revise your previous solution addressing every point from the reviewer.\n\nOriginal request:\n%s\n\nPrevious draft:\n%s\n\nReviewer feedback:\n%s",
-				prompt, authorOut.Output, revOut.Output,
-			)
-			polishTask := orchestratorSubtask{ID: polishID, Title: fmt.Sprintf("Revision round %d", round+1), Role: "author", Prompt: polishPrompt, WorkerID: polishID}
-			authorOut = runOneWorker(polishTask, author, "plan", false, round+1)
+			defaultOrchestrator.update(runID, func(rec *orchestratorRunRecord) { rec.Plan = subtasks })
+			sendEvent(map[string]any{"orchestrator_event": "plan", "plan": subtasks})
+			addBoard(req.Coordinator.displayName(), "coordinator", "plan", fmt.Sprintf("Planned %d parallel subtask(s).", len(subtasks)))
+
+			workerMode := "plan"
+			if ws != "" && canIsolate {
+				workerMode = "agent"
+			}
+			results := make([]orchestratorWorkerOutcome, len(subtasks))
+			var wg sync.WaitGroup
+			for i, st := range subtasks {
+				wg.Add(1)
+				go func(idx int, task orchestratorSubtask, spec orchestratorModelSpec) {
+					defer wg.Done()
+					results[idx] = runOneWorker(task, spec, workerMode, canIsolate, 1)
+				}(i, st, req.Workers[i])
+			}
+			wg.Wait()
+
+			var digest strings.Builder
+			digest.WriteString("Synthesize the following parallel worker reports into a single clear, actionable final answer for the user.\n\nOriginal request:\n")
+			digest.WriteString(stagePrompt + "\n\nWorker reports:\n")
+			for _, res := range results {
+				fmt.Fprintf(&digest, "\n--- %s (%s, status=%s) ---\n%s\n", res.Model.displayName(), res.Role, res.Status, headTailTrim(res.Output, 2500, 1200))
+				if res.Error != "" {
+					fmt.Fprintf(&digest, "Error: %s\n", res.Error)
+				}
+				if res.DiffSummary != "" {
+					fmt.Fprintf(&digest, "Diff status: %s\n", res.DiffSummary)
+				}
+			}
+			synthText, _, synthErr := s.runOrchestratorAgentStep(runCtx, r, *req.Coordinator, "plan", ws, "You are the Coordinator synthesizing team outputs.", digest.String(), req, emitSynth, nil)
+			if synthErr != nil {
+				outErr = synthErr.Error()
+			} else {
+				outSynth = synthText
+				addBoard(req.Coordinator.displayName(), "coordinator", "synthesis", "Final synthesis complete.")
+			}
+
+		case "cross_review":
+			author := req.Workers[0]
+			reviewer := *req.Coordinator
+			if req.Reviewer != nil && strings.TrimSpace(req.Reviewer.Model) != "" {
+				reviewer = *req.Reviewer
+			} else if len(req.Workers) > 1 {
+				reviewer = req.Workers[1]
+			}
+			authorTask := orchestratorSubtask{ID: idPrefix + "author-1", Title: "Initial draft", Role: "author", Prompt: stagePrompt, WorkerID: idPrefix + author.ID}
+			authorOut := runOneWorker(authorTask, author, "plan", false, 1)
 			if authorOut.Status != "done" {
-				finalErr = authorOut.Error
+				outErr = authorOut.Error
 				break
 			}
-		}
-		synthesis = authorOut.Output
-		if lastReview != "" {
-			synthesis = authorOut.Output + "\n\n---\n### Peer Review (" + verdict + ")\n" + lastReview
-		}
-		sendEvent(map[string]any{"orchestrator_event": "synthesis_delta", "delta": synthesis})
-		addBoard(reviewer.displayName(), "reviewer", "synthesis", fmt.Sprintf("Cross-review finished with verdict: %s.", verdict))
-
-	case "race":
-		raceMode := "plan"
-		if ws != "" && canIsolate {
-			raceMode = "agent"
-		}
-		results := make([]orchestratorWorkerOutcome, len(req.Workers))
-		var wg sync.WaitGroup
-		for i, spec := range req.Workers {
-			wg.Add(1)
-			go func(idx int, sp orchestratorModelSpec) {
-				defer wg.Done()
-				task := orchestratorSubtask{
-					ID:       fmt.Sprintf("race-%d", idx+1),
-					Title:    "Candidate " + sp.displayName(),
-					Role:     "competitor",
-					Prompt:   prompt,
-					WorkerID: sp.ID,
+			verdict := "APPROVE"
+			lastReview := ""
+			for round := 1; round <= maxRounds; round++ {
+				revID := fmt.Sprintf("%sreview-r%d", idPrefix, round)
+				revPrompt := fmt.Sprintf(
+					"Review the solution below critically for bugs, security issues, missing edge cases, and clarity.\n"+
+						"Start your reply with EXACTLY either 'VERDICT: APPROVE' or 'VERDICT: REVISE'.\n\nOriginal request:\n%s\n\nCandidate solution:\n%s",
+					stagePrompt, authorOut.Output,
+				)
+				revTask := orchestratorSubtask{ID: revID, Title: fmt.Sprintf("Review round %d", round), Role: "reviewer", Prompt: revPrompt, WorkerID: revID}
+				revOut := runOneWorker(revTask, reviewer, "plan", false, round)
+				if revOut.Status != "done" {
+					outErr = revOut.Error
+					break
 				}
-				results[idx] = runOneWorker(task, sp, raceMode, canIsolate, 1)
-			}(i, spec)
-		}
-		wg.Wait()
-
-		winnerID = chooseRaceWinner(results)
-		for i := range results {
-			if results[i].WorkerID == winnerID {
-				results[i].Winner = true
-				setWorker(results[i])
-				synthesis = results[i].Output
-				addBoard(results[i].Model.displayName(), "winner", "synthesis", fmt.Sprintf("Recommended winner: %s (%s).", results[i].Model.displayName(), results[i].WorkerID))
-				break
-			}
-		}
-		if winnerID == "" {
-			finalErr = "all race candidates failed"
-		} else {
-			sendEvent(map[string]any{"orchestrator_event": "synthesis_delta", "delta": synthesis})
-		}
-
-	case "council":
-		// Phase 1: blind parallel drafts so no model anchors on another's answer.
-		results := make([]orchestratorWorkerOutcome, len(req.Workers))
-		var wg sync.WaitGroup
-		for i, spec := range req.Workers {
-			wg.Add(1)
-			go func(idx int, sp orchestratorModelSpec) {
-				defer wg.Done()
-				task := orchestratorSubtask{
-					ID:       fmt.Sprintf("council-%d", idx+1),
-					Title:    "Blind draft " + string(rune('A'+idx)),
-					Role:     "juror",
-					Prompt:   prompt,
-					WorkerID: sp.ID,
+				lastReview = revOut.Output
+				verdict = extractVerdict(revOut.Output)
+				addBoard(revOut.Model.displayName(), "reviewer", "verdict", fmt.Sprintf("Round %d verdict: %s", round, verdict))
+				if verdict == "APPROVE" || round >= maxRounds {
+					break
 				}
-				results[idx] = runOneWorker(task, sp, "plan", false, 1)
-			}(i, spec)
-		}
-		wg.Wait()
-
-		// Collect successful blind candidates labeled Candidate A, B, C...
-		type candRef struct {
-			label    string
-			workerID string
-			output   string
-		}
-		cands := make([]candRef, 0, len(results))
-		for _, res := range results {
-			if res.Status == "done" && strings.TrimSpace(res.Output) != "" {
-				cands = append(cands, candRef{
-					label:    fmt.Sprintf("Candidate %c", 'A'+len(cands)),
-					workerID: res.WorkerID,
-					output:   res.Output,
-				})
-			}
-		}
-		if len(cands) == 0 {
-			finalErr = "all council members failed"
-			break
-		}
-
-		// Phase 2: anonymous peer voting & consensus scoring.
-		var ballotPrompt strings.Builder
-		ballotPrompt.WriteString("You are an impartial peer judge evaluating anonymized answers to the prompt below.\n")
-		ballotPrompt.WriteString("Reply ONLY with JSON in this exact shape:\n")
-		ballotPrompt.WriteString(`{"scores":{"Candidate A":8,"Candidate B":6},"agreements":["shared point"],"conflicts":["disagreement"]}`)
-		ballotPrompt.WriteString("\n\nOriginal prompt:\n" + prompt + "\n\nCandidates:\n")
-		for _, c := range cands {
-			fmt.Fprintf(&ballotPrompt, "\n### %s\n%s\n", c.label, headTailTrim(c.output, 2200, 800))
-		}
-		judges := req.Workers
-		if len(judges) == 0 {
-			judges = []orchestratorModelSpec{*req.Coordinator}
-		}
-		ballots := make([]councilBallot, len(judges))
-		var bwg sync.WaitGroup
-		for i, judge := range judges {
-			bwg.Add(1)
-			go func(idx int, j orchestratorModelSpec) {
-				defer bwg.Done()
-				raw, _, err := s.runOrchestratorAgentStep(runCtx, r, j, "plan", ws, "Return only valid JSON.", ballotPrompt.String(), req, nil, nil)
-				if err == nil {
-					ballots[idx] = parseCouncilBallot(raw)
-				}
-			}(i, judge)
-		}
-		bwg.Wait()
-
-		scoreSums := map[string]int{}
-		scoreCounts := map[string]int{}
-		agreements := []string{}
-		conflicts := []string{}
-		seenAgree := map[string]bool{}
-		seenConflict := map[string]bool{}
-		for _, b := range ballots {
-			for _, c := range cands {
-				if sc, ok := b.Scores[c.label]; ok {
-					scoreSums[c.workerID] += sc
-					scoreCounts[c.workerID]++
-				}
-			}
-			for _, a := range b.Agreements {
-				t := strings.TrimSpace(a)
-				if t != "" && !seenAgree[t] && len(agreements) < 5 {
-					seenAgree[t] = true
-					agreements = append(agreements, t)
-				}
-			}
-			for _, cf := range b.Conflicts {
-				t := strings.TrimSpace(cf)
-				if t != "" && !seenConflict[t] && len(conflicts) < 5 {
-					seenConflict[t] = true
-					conflicts = append(conflicts, t)
-				}
-			}
-		}
-		avgScores := map[string]int{}
-		minScore, maxScore := 10, 0
-		bestID := cands[0].workerID
-		bestScore := -1
-		for _, c := range cands {
-			avg := 7
-			if n := scoreCounts[c.workerID]; n > 0 {
-				avg = int(float64(scoreSums[c.workerID])/float64(n) + 0.5)
-			}
-			if avg < 0 {
-				avg = 0
-			}
-			if avg > 10 {
-				avg = 10
-			}
-			avgScores[c.workerID] = avg
-			if avg < minScore {
-				minScore = avg
-			}
-			if avg > maxScore {
-				maxScore = avg
-			}
-			if avg > bestScore {
-				bestScore = avg
-				bestID = c.workerID
-			}
-		}
-		spread := 0
-		if maxScore >= minScore {
-			spread = maxScore - minScore
-		}
-		agreementPct := 100 - spread*12
-		if agreementPct < 10 {
-			agreementPct = 10
-		}
-		if agreementPct > 100 {
-			agreementPct = 100
-		}
-		winnerID = bestID
-		for i := range results {
-			if sc, ok := avgScores[results[i].WorkerID]; ok {
-				results[i].Score = sc
-			}
-			if results[i].WorkerID == winnerID {
-				results[i].Winner = true
-			}
-			setWorker(results[i])
-		}
-		consensus := &orchestratorConsensus{
-			AgreementPct: agreementPct,
-			Scores:       avgScores,
-			WinnerID:     winnerID,
-			Agreements:   agreements,
-			Conflicts:    conflicts,
-		}
-		defaultOrchestrator.update(runID, func(rec *orchestratorRunRecord) {
-			rec.Consensus = consensus
-		})
-		sendEvent(map[string]any{"orchestrator_event": "consensus", "consensus": consensus})
-		addBoard(req.Coordinator.displayName(), "council", "verdict", fmt.Sprintf("Blind council consensus: %d%% agreement (winner: %s, score %d/10).", agreementPct, winnerID, bestScore))
-
-		// Phase 3: Coordinator synthesis resolving agreements & conflicts.
-		var synthPrompt strings.Builder
-		synthPrompt.WriteString("Synthesize the final answer using the blind council outputs and peer scores below. Highlight consensus and cleanly resolve any conflicts.\n\nOriginal request:\n" + prompt + "\n")
-		for _, res := range results {
-			if res.Status == "done" {
-				fmt.Fprintf(&synthPrompt, "\n--- %s (score=%d/10) ---\n%s\n", res.Model.displayName(), res.Score, headTailTrim(res.Output, 2200, 1000))
-			}
-		}
-		synthText, _, synthErr := s.runOrchestratorAgentStep(runCtx, r, *req.Coordinator, "plan", ws, "You are the Council Chair synthesizing blind juror reports.", synthPrompt.String(), req, func(delta string) {
-			sendEvent(map[string]any{"orchestrator_event": "synthesis_delta", "delta": delta})
-		}, nil)
-		if synthErr != nil {
-			for _, c := range cands {
-				if c.workerID == winnerID {
-					synthesis = c.output
+				polishID := fmt.Sprintf("%sauthor-r%d", idPrefix, round+1)
+				polishPrompt := fmt.Sprintf(
+					"Revise your previous solution addressing every point from the reviewer.\n\nOriginal request:\n%s\n\nPrevious draft:\n%s\n\nReviewer feedback:\n%s",
+					stagePrompt, authorOut.Output, revOut.Output,
+				)
+				polishTask := orchestratorSubtask{ID: polishID, Title: fmt.Sprintf("Revision round %d", round+1), Role: "author", Prompt: polishPrompt, WorkerID: polishID}
+				authorOut = runOneWorker(polishTask, author, "plan", false, round+1)
+				if authorOut.Status != "done" {
+					outErr = authorOut.Error
 					break
 				}
 			}
-		} else {
-			synthesis = synthText
-			addBoard(req.Coordinator.displayName(), "council", "synthesis", "Council synthesis complete.")
-		}
+			outSynth = authorOut.Output
+			if lastReview != "" {
+				outSynth = authorOut.Output + "\n\n---\n### Peer Review (" + verdict + ")\n" + lastReview
+			}
+			emitSynth(outSynth)
+			addBoard(reviewer.displayName(), "reviewer", "synthesis", fmt.Sprintf("Cross-review finished with verdict: %s.", verdict))
 
-	case "autopilot":
-		primary := req.Workers[0]
-		curPrompt := prompt
-		autoMode := "plan"
-		if ws != "" {
-			autoMode = "agent"
-		}
-		var lastOut orchestratorWorkerOutcome
-		for round := 1; round <= req.MaxRounds; round++ {
-			wID := fmt.Sprintf("auto-r%d", round)
-			task := orchestratorSubtask{
-				ID:       wID,
-				Title:    fmt.Sprintf("Autopilot round %d", round),
-				Role:     "autopilot",
-				Prompt:   curPrompt,
-				WorkerID: wID,
+		case "red_blue":
+			builder := req.Workers[0]
+			breaker := *req.Coordinator
+			if req.Reviewer != nil && strings.TrimSpace(req.Reviewer.Model) != "" {
+				breaker = *req.Reviewer
+			} else if len(req.Workers) > 1 {
+				breaker = req.Workers[1]
 			}
-			lastOut = runOneWorker(task, primary, autoMode, false, round)
-			if lastOut.Status != "done" {
-				finalErr = lastOut.Error
+			buildTask := orchestratorSubtask{ID: idPrefix + "blue-r1", Title: "Blue build", Role: "builder", Prompt: stagePrompt, WorkerID: idPrefix + "blue-r1"}
+			blueOut := runOneWorker(buildTask, builder, "plan", false, 1)
+			if blueOut.Status != "done" {
+				outErr = blueOut.Error
 				break
 			}
-			if lastOut.VerifyPassed == nil || *lastOut.VerifyPassed {
-				addBoard(lastOut.Model.displayName(), "autopilot", "synthesis", fmt.Sprintf("Autopilot completed on round %d.", round))
-				break
-			}
-			if round < req.MaxRounds {
-				curPrompt = fmt.Sprintf(
-					"Verification command `%s` failed after your last change.\nFix the issue and keep changes minimal.\n\nOriginal request:\n%s\n\nVerification output:\n%s",
-					lastOut.VerifyCmd, prompt, lastOut.VerifyOutput,
+			attacksCaught := 0
+			hardened := false
+			roundsRun := 0
+			lastRed := ""
+			for round := 1; round <= maxRounds; round++ {
+				roundsRun = round
+				redID := fmt.Sprintf("%sred-r%d", idPrefix, round)
+				redPrompt := fmt.Sprintf(
+					"You are an adversarial QA & reliability breaker testing the solution below for edge cases, race conditions, null/boundary failures, and defensive security flaws.\n"+
+						"If no material flaws remain, start your reply with 'HARDENED: PASS'.\n"+
+						"Otherwise start with 'BREAKS_FOUND: <number>' and list concrete failing cases and exact mitigations.\n\nOriginal request:\n%s\n\nSolution:\n%s",
+					stagePrompt, blueOut.Output,
 				)
-				addBoard(lastOut.Model.displayName(), "autopilot", "verify", fmt.Sprintf("Round %d verification failed; retrying (round %d/%d).", round, round+1, req.MaxRounds))
+				redTask := orchestratorSubtask{ID: redID, Title: fmt.Sprintf("Red attack round %d", round), Role: "breaker", Prompt: redPrompt, WorkerID: redID}
+				redOut := runOneWorker(redTask, breaker, "plan", false, round)
+				if redOut.Status != "done" {
+					outErr = redOut.Error
+					break
+				}
+				lastRed = redOut.Output
+				breaks := parseBreaksCount(redOut.Output)
+				if breaks == 0 && strings.Contains(strings.ToUpper(redOut.Output), "HARDENED: PASS") {
+					hardened = true
+					addBoard(redOut.Model.displayName(), "breaker", "verdict", fmt.Sprintf("Round %d: HARDENED PASS.", round))
+					break
+				}
+				if breaks == 0 {
+					breaks = 1
+				}
+				attacksCaught += breaks
+				addBoard(redOut.Model.displayName(), "breaker", "verdict", fmt.Sprintf("Round %d: %d break(s) found.", round, breaks))
+				if round >= maxRounds {
+					break
+				}
+				fixID := fmt.Sprintf("%sblue-r%d", idPrefix, round+1)
+				fixPrompt := fmt.Sprintf(
+					"Harden your previous solution to eliminate every failure case found by the adversarial breaker.\n\nOriginal request:\n%s\n\nPrevious solution:\n%s\n\nBreaker findings:\n%s",
+					stagePrompt, blueOut.Output, redOut.Output,
+				)
+				fixTask := orchestratorSubtask{ID: fixID, Title: fmt.Sprintf("Blue harden round %d", round+1), Role: "builder", Prompt: fixPrompt, WorkerID: fixID}
+				blueOut = runOneWorker(fixTask, builder, "plan", false, round+1)
+				if blueOut.Status != "done" {
+					outErr = blueOut.Error
+					break
+				}
+			}
+			hReport := &orchestratorHardening{Rounds: roundsRun, AttacksCaught: attacksCaught, Hardened: hardened}
+			defaultOrchestrator.update(runID, func(rec *orchestratorRunRecord) { rec.Hardening = hReport })
+			sendEvent(map[string]any{"orchestrator_event": "hardening", "hardening": hReport})
+			outSynth = blueOut.Output
+			if lastRed != "" {
+				statusLabel := "PARTIAL"
+				if hardened {
+					statusLabel = "HARDENED"
+				}
+				outSynth = blueOut.Output + fmt.Sprintf("\n\n---\n### Red/Blue Hardening (%s · %d issue(s) caught in %d round(s))\n%s", statusLabel, attacksCaught, roundsRun, lastRed)
+			}
+			emitSynth(outSynth)
+
+		case "spec_swarm":
+			specPrompt := fmt.Sprintf(
+				"You are the Architect. Freeze a clean shared contract and split this request into %d strictly DISJOINT file-ownership tasks.\n"+
+					"Reply ONLY with JSON: {\"contract\":\"...\",\"tasks\":[{\"title\":\"...\",\"role\":\"...\",\"files\":[\"path/a.go\"],\"prompt\":\"...\"}]}\n\nUser request:\n%s",
+				len(req.Workers), stagePrompt,
+			)
+			specRaw, _, _ := s.runOrchestratorAgentStep(runCtx, r, *req.Coordinator, "plan", ws, "Return only valid JSON.", specPrompt, req, nil, nil)
+			contractText, tasks, ownership := parseSpecContract(specRaw, req.Workers, stagePrompt, idPrefix)
+			addBoard(req.Coordinator.displayName(), "architect", "plan", fmt.Sprintf("Frozen contract with %d disjoint task(s).", len(tasks)))
+
+			workerMode := "plan"
+			if ws != "" && canIsolate {
+				workerMode = "agent"
+			}
+			results := make([]orchestratorWorkerOutcome, len(tasks))
+			var wg sync.WaitGroup
+			for i, st := range tasks {
+				wg.Add(1)
+				go func(idx int, task orchestratorSubtask, spec orchestratorModelSpec) {
+					defer wg.Done()
+					results[idx] = runOneWorker(task, spec, workerMode, canIsolate, 1)
+				}(i, st, req.Workers[i])
+			}
+			wg.Wait()
+
+			byFile := map[string]int{}
+			for _, res := range results {
+				if strings.TrimSpace(res.DiffPatch) == "" {
+					continue
+				}
+				for p := range parseUnifiedDiffFiles(res.DiffPatch) {
+					byFile[p]++
+				}
+			}
+			conflictCount := 0
+			for _, cnt := range byFile {
+				if cnt >= 2 {
+					conflictCount++
+				}
+			}
+			var verifyPrompt strings.Builder
+			fmt.Fprintf(&verifyPrompt, "Verify whether the worker outputs below satisfy this frozen contract.\nStart your reply with EXACTLY 'CONTRACT: PASS' or 'CONTRACT: FAIL', then provide the unified final answer.\n\nContract:\n%s\n\nOriginal request:\n%s\n", contractText, stagePrompt)
+			for _, res := range results {
+				fmt.Fprintf(&verifyPrompt, "\n--- %s (%s) ---\n%s\n", res.Model.displayName(), res.Role, headTailTrim(res.Output, 2200, 900))
+			}
+			verRaw, _, verErr := s.runOrchestratorAgentStep(runCtx, r, *req.Coordinator, "plan", ws, "Verify contract conformance and synthesize.", verifyPrompt.String(), req, emitSynth, nil)
+			passed := conflictCount == 0 && strings.Contains(strings.ToUpper(verRaw), "CONTRACT: PASS")
+			if verErr != nil {
+				outErr = verErr.Error()
+			} else {
+				outSynth = verRaw
+			}
+			cReport := &orchestratorContractReport{
+				Contract:       contractText,
+				Ownership:      ownership,
+				ContractPassed: passed,
+				ConflictCount:  conflictCount,
+			}
+			defaultOrchestrator.update(runID, func(rec *orchestratorRunRecord) { rec.Contract = cReport })
+			sendEvent(map[string]any{"orchestrator_event": "contract", "contract": cReport})
+			addBoard(req.Coordinator.displayName(), "architect", "verdict", fmt.Sprintf("Contract check: %s (%d file conflict(s)).", map[bool]string{true: "PASS", false: "REVIEW"}[passed], conflictCount))
+
+		case "race":
+			raceMode := "plan"
+			if ws != "" && canIsolate {
+				raceMode = "agent"
+			}
+			results := make([]orchestratorWorkerOutcome, len(req.Workers))
+			var wg sync.WaitGroup
+			for i, spec := range req.Workers {
+				wg.Add(1)
+				go func(idx int, sp orchestratorModelSpec) {
+					defer wg.Done()
+					task := orchestratorSubtask{
+						ID:       fmt.Sprintf("%srace-%d", idPrefix, idx+1),
+						Title:    "Candidate " + sp.displayName(),
+						Role:     "competitor",
+						Prompt:   stagePrompt,
+						WorkerID: idPrefix + sp.ID,
+					}
+					results[idx] = runOneWorker(task, sp, raceMode, canIsolate, 1)
+				}(i, spec)
+			}
+			wg.Wait()
+
+			outWinner = chooseRaceWinner(results)
+			for i := range results {
+				if results[i].WorkerID == outWinner {
+					results[i].Winner = true
+					setWorker(results[i])
+					outSynth = results[i].Output
+					addBoard(results[i].Model.displayName(), "winner", "synthesis", fmt.Sprintf("Recommended winner: %s (%s).", results[i].Model.displayName(), results[i].WorkerID))
+					break
+				}
+			}
+			if outWinner == "" {
+				outErr = "all race candidates failed"
+			} else {
+				emitSynth(outSynth)
+			}
+
+		case "council":
+			results := make([]orchestratorWorkerOutcome, len(req.Workers))
+			var wg sync.WaitGroup
+			for i, spec := range req.Workers {
+				wg.Add(1)
+				go func(idx int, sp orchestratorModelSpec) {
+					defer wg.Done()
+					task := orchestratorSubtask{
+						ID:       fmt.Sprintf("%scouncil-%d", idPrefix, idx+1),
+						Title:    "Blind draft " + string(rune('A'+idx)),
+						Role:     "juror",
+						Prompt:   stagePrompt,
+						WorkerID: idPrefix + sp.ID,
+					}
+					results[idx] = runOneWorker(task, sp, "plan", false, 1)
+				}(i, spec)
+			}
+			wg.Wait()
+
+			type candRef struct {
+				label    string
+				workerID string
+				output   string
+			}
+			cands := make([]candRef, 0, len(results))
+			for _, res := range results {
+				if res.Status == "done" && strings.TrimSpace(res.Output) != "" {
+					cands = append(cands, candRef{
+						label:    fmt.Sprintf("Candidate %c", 'A'+len(cands)),
+						workerID: res.WorkerID,
+						output:   res.Output,
+					})
+				}
+			}
+			if len(cands) == 0 {
+				outErr = "all council members failed"
+				break
+			}
+
+			var ballotPrompt strings.Builder
+			ballotPrompt.WriteString("You are an impartial peer judge evaluating anonymized answers to the prompt below.\n")
+			ballotPrompt.WriteString("Reply ONLY with JSON in this exact shape:\n")
+			ballotPrompt.WriteString(`{"scores":{"Candidate A":8,"Candidate B":6},"agreements":["shared point"],"conflicts":["disagreement"]}`)
+			ballotPrompt.WriteString("\n\nOriginal prompt:\n" + stagePrompt + "\n\nCandidates:\n")
+			for _, c := range cands {
+				fmt.Fprintf(&ballotPrompt, "\n### %s\n%s\n", c.label, headTailTrim(c.output, 2200, 800))
+			}
+			judges := req.Workers
+			if len(judges) == 0 {
+				judges = []orchestratorModelSpec{*req.Coordinator}
+			}
+			ballots := make([]councilBallot, len(judges))
+			var bwg sync.WaitGroup
+			for i, judge := range judges {
+				bwg.Add(1)
+				go func(idx int, j orchestratorModelSpec) {
+					defer bwg.Done()
+					raw, _, err := s.runOrchestratorAgentStep(runCtx, r, j, "plan", ws, "Return only valid JSON.", ballotPrompt.String(), req, nil, nil)
+					if err == nil {
+						ballots[idx] = parseCouncilBallot(raw)
+					}
+				}(i, judge)
+			}
+			bwg.Wait()
+
+			scoreSums := map[string]int{}
+			scoreCounts := map[string]int{}
+			agreements := []string{}
+			conflicts := []string{}
+			seenAgree := map[string]bool{}
+			seenConflict := map[string]bool{}
+			for _, b := range ballots {
+				for _, c := range cands {
+					if sc, ok := b.Scores[c.label]; ok {
+						scoreSums[c.workerID] += sc
+						scoreCounts[c.workerID]++
+					}
+				}
+				for _, a := range b.Agreements {
+					t := strings.TrimSpace(a)
+					if t != "" && !seenAgree[t] && len(agreements) < 5 {
+						seenAgree[t] = true
+						agreements = append(agreements, t)
+					}
+				}
+				for _, cf := range b.Conflicts {
+					t := strings.TrimSpace(cf)
+					if t != "" && !seenConflict[t] && len(conflicts) < 5 {
+						seenConflict[t] = true
+						conflicts = append(conflicts, t)
+					}
+				}
+			}
+			avgScores := map[string]int{}
+			minScore, maxScore := 10, 0
+			bestID := cands[0].workerID
+			bestScore := -1
+			for _, c := range cands {
+				avg := 7
+				if n := scoreCounts[c.workerID]; n > 0 {
+					avg = int(float64(scoreSums[c.workerID])/float64(n) + 0.5)
+				}
+				if avg < 0 {
+					avg = 0
+				}
+				if avg > 10 {
+					avg = 10
+				}
+				avgScores[c.workerID] = avg
+				if avg < minScore {
+					minScore = avg
+				}
+				if avg > maxScore {
+					maxScore = avg
+				}
+				if avg > bestScore {
+					bestScore = avg
+					bestID = c.workerID
+				}
+			}
+			spread := 0
+			if maxScore >= minScore {
+				spread = maxScore - minScore
+			}
+			agreementPct := 100 - spread*12
+			if agreementPct < 10 {
+				agreementPct = 10
+			}
+			if agreementPct > 100 {
+				agreementPct = 100
+			}
+			outWinner = bestID
+			for i := range results {
+				if sc, ok := avgScores[results[i].WorkerID]; ok {
+					results[i].Score = sc
+				}
+				if results[i].WorkerID == outWinner {
+					results[i].Winner = true
+				}
+				setWorker(results[i])
+			}
+			consensus := &orchestratorConsensus{
+				AgreementPct: agreementPct,
+				Scores:       avgScores,
+				WinnerID:     outWinner,
+				Agreements:   agreements,
+				Conflicts:    conflicts,
+			}
+			defaultOrchestrator.update(runID, func(rec *orchestratorRunRecord) { rec.Consensus = consensus })
+			sendEvent(map[string]any{"orchestrator_event": "consensus", "consensus": consensus})
+			addBoard(req.Coordinator.displayName(), "council", "verdict", fmt.Sprintf("Blind council consensus: %d%% agreement (winner: %s, score %d/10).", agreementPct, outWinner, bestScore))
+
+			var synthPrompt strings.Builder
+			synthPrompt.WriteString("Synthesize the final answer using the blind council outputs and peer scores below. Highlight consensus and cleanly resolve any conflicts.\n\nOriginal request:\n" + stagePrompt + "\n")
+			for _, res := range results {
+				if res.Status == "done" {
+					fmt.Fprintf(&synthPrompt, "\n--- %s (score=%d/10) ---\n%s\n", res.Model.displayName(), res.Score, headTailTrim(res.Output, 2200, 1000))
+				}
+			}
+			synthText, _, synthErr := s.runOrchestratorAgentStep(runCtx, r, *req.Coordinator, "plan", ws, "You are the Council Chair synthesizing blind juror reports.", synthPrompt.String(), req, emitSynth, nil)
+			if synthErr != nil {
+				for _, c := range cands {
+					if c.workerID == outWinner {
+						outSynth = c.output
+						break
+					}
+				}
+			} else {
+				outSynth = synthText
+				addBoard(req.Coordinator.displayName(), "council", "synthesis", "Council synthesis complete.")
+			}
+
+		case "autopilot":
+			primary := req.Workers[0]
+			curPrompt := stagePrompt
+			autoMode := "plan"
+			if ws != "" {
+				autoMode = "agent"
+			}
+			var lastOut orchestratorWorkerOutcome
+			for round := 1; round <= maxRounds; round++ {
+				wID := fmt.Sprintf("%sauto-r%d", idPrefix, round)
+				task := orchestratorSubtask{
+					ID:       wID,
+					Title:    fmt.Sprintf("Autopilot round %d", round),
+					Role:     "autopilot",
+					Prompt:   curPrompt,
+					WorkerID: wID,
+				}
+				lastOut = runOneWorker(task, primary, autoMode, false, round)
+				if lastOut.Status != "done" {
+					outErr = lastOut.Error
+					break
+				}
+				if lastOut.VerifyPassed == nil || *lastOut.VerifyPassed {
+					addBoard(lastOut.Model.displayName(), "autopilot", "synthesis", fmt.Sprintf("Autopilot completed on round %d.", round))
+					break
+				}
+				if round < maxRounds {
+					curPrompt = fmt.Sprintf(
+						"Verification command `%s` failed after your last change.\nFix the issue and keep changes minimal.\n\nOriginal request:\n%s\n\nVerification output:\n%s",
+						lastOut.VerifyCmd, stagePrompt, lastOut.VerifyOutput,
+					)
+					addBoard(lastOut.Model.displayName(), "autopilot", "verify", fmt.Sprintf("Round %d verification failed; retrying (round %d/%d).", round, round+1, maxRounds))
+				}
+			}
+			if lastOut.Output != "" {
+				outSynth = lastOut.Output
+				emitSynth(outSynth)
 			}
 		}
-		if lastOut.Output != "" {
-			synthesis = lastOut.Output
-			sendEvent(map[string]any{"orchestrator_event": "synthesis_delta", "delta": synthesis})
+		return outSynth, outWinner, outErr
+	}
+
+	var synthesis, winnerID, finalErr string
+	if req.Mode == "pipeline" {
+		stages := req.Stages
+		if len(stages) == 0 {
+			stages = []orchestratorStageSpec{
+				{Mode: "council", Label: "Blind Council"},
+				{Mode: "red_blue", Label: "Red/Blue Harden"},
+			}
 		}
+		if len(stages) > 4 {
+			stages = stages[:4]
+		}
+		stageStates := make([]orchestratorStageState, len(stages))
+		for i, st := range stages {
+			m := strings.ToLower(strings.TrimSpace(st.Mode))
+			if m == "" || m == "pipeline" || m == "single" {
+				m = "orchestrator"
+			}
+			lbl := strings.TrimSpace(st.Label)
+			if lbl == "" {
+				lbl = strings.ReplaceAll(m, "_", " ")
+			}
+			stageStates[i] = orchestratorStageState{Index: i, Mode: m, Label: lbl, Status: "pending"}
+		}
+		defaultOrchestrator.update(runID, func(rec *orchestratorRunRecord) { rec.Stages = append([]orchestratorStageState(nil), stageStates...) })
+		sendEvent(map[string]any{"orchestrator_event": "stages", "stages": stageStates})
+
+		prevOut := ""
+		prevLabel := ""
+		for i, st := range stageStates {
+			stStart := time.Now()
+			stageStates[i].Status = "running"
+			defaultOrchestrator.update(runID, func(rec *orchestratorRunRecord) { rec.Stages = append([]orchestratorStageState(nil), stageStates...) })
+			sendEvent(map[string]any{"orchestrator_event": "stage_state", "stage": stageStates[i]})
+			addBoard(req.Coordinator.displayName(), "pipeline", "status", fmt.Sprintf("Stage %d/%d started: %s.", i+1, len(stageStates), st.Label))
+
+			stPrompt := prompt
+			if i > 0 && strings.TrimSpace(prevOut) != "" {
+				stPrompt = fmt.Sprintf("Original request:\n%s\n\nOutput from previous stage (%s):\n%s\n\nProceed with the %s stage.", prompt, prevLabel, headTailTrim(prevOut, 4000, 1500), st.Label)
+			}
+			stRounds := req.MaxRounds
+			if stages[i].MaxRounds > 0 && stages[i].MaxRounds <= 5 {
+				stRounds = stages[i].MaxRounds
+			}
+			sOut, sWinner, sErr := executeMode(st.Mode, stPrompt, fmt.Sprintf("s%d-", i+1), stRounds, i == len(stageStates)-1)
+			stageStates[i].DurationMs = time.Since(stStart).Milliseconds()
+			if sErr != "" && sOut == "" {
+				stageStates[i].Status = "failed"
+				stageStates[i].Summary = sErr
+				finalErr = sErr
+				defaultOrchestrator.update(runID, func(rec *orchestratorRunRecord) { rec.Stages = append([]orchestratorStageState(nil), stageStates...) })
+				sendEvent(map[string]any{"orchestrator_event": "stage_state", "stage": stageStates[i]})
+				break
+			}
+			stageStates[i].Status = "done"
+			stageStates[i].Summary = fmt.Sprintf("Completed in %.1fs", float64(stageStates[i].DurationMs)/1000)
+			defaultOrchestrator.update(runID, func(rec *orchestratorRunRecord) { rec.Stages = append([]orchestratorStageState(nil), stageStates...) })
+			sendEvent(map[string]any{"orchestrator_event": "stage_state", "stage": stageStates[i]})
+			prevOut = sOut
+			prevLabel = st.Label
+			synthesis = sOut
+			if sWinner != "" {
+				winnerID = sWinner
+			}
+		}
+	} else {
+		synthesis, winnerID, finalErr = executeMode(req.Mode, prompt, "", req.MaxRounds, true)
 	}
 
 	defaultOrchestrator.update(runID, func(rec *orchestratorRunRecord) {
@@ -1462,9 +1701,84 @@ func (s *Server) handleAgentOrchestratePresets(w http.ResponseWriter, r *http.Re
 		{"id": "cross_review", "label": "Cross-Review", "description": "Author drafts, reviewer verifies with APPROVE/REVISE and auto-polish"},
 		{"id": "race", "label": "Race", "description": "Multiple models solve in parallel; compare diffs and apply the winner"},
 		{"id": "council", "label": "Blind Council", "description": "Anonymous parallel drafts scored by peer jury with consensus matrix"},
+		{"id": "red_blue", "label": "Red / Blue", "description": "Adversarial builder vs breaker hardening loop"},
+		{"id": "spec_swarm", "label": "Spec Swarm", "description": "Frozen shared contract with disjoint file-ownership build"},
 		{"id": "autopilot", "label": "Autopilot", "description": "Edit, auto-verify, and self-heal loop with automatic model failover"},
+		{"id": "pipeline", "label": "Chain Pipeline", "description": "Compose 2 to 4 topologies sequentially"},
 	}
 	sendJSON(w, http.StatusOK, map[string]any{"modes": modes, "ready": ready})
+}
+
+var reBreaksFound = regexp.MustCompile(`(?i)BREAKS_FOUND\s*:\s*(\d+)`)
+
+func parseBreaksCount(text string) int {
+	m := reBreaksFound.FindStringSubmatch(text)
+	if len(m) < 2 {
+		return 0
+	}
+	var n int
+	_, _ = fmt.Sscanf(m[1], "%d", &n)
+	return n
+}
+
+func parseSpecContract(raw string, workers []orchestratorModelSpec, fallbackPrompt, idPrefix string) (string, []orchestratorSubtask, map[string][]string) {
+	type rawSpecTask struct {
+		Title  string   `json:"title"`
+		Role   string   `json:"role"`
+		Files  []string `json:"files"`
+		Prompt string   `json:"prompt"`
+	}
+	type rawSpec struct {
+		Contract string        `json:"contract"`
+		Tasks    []rawSpecTask `json:"tasks"`
+	}
+	var parsed rawSpec
+	if match := reJSONObjectBlock.FindString(raw); match != "" {
+		if err := repairAndUnmarshalJSON(match, &parsed); err != nil {
+			_ = json.Unmarshal([]byte(match), &parsed)
+		}
+	}
+	contract := strings.TrimSpace(parsed.Contract)
+	if contract == "" {
+		contract = "Keep interfaces minimal, backward-compatible, and cleanly scoped per assigned module."
+	}
+	ownership := map[string][]string{}
+	tasks := make([]orchestratorSubtask, 0, len(workers))
+	for i, w := range workers {
+		wID := idPrefix + w.ID
+		var t rawSpecTask
+		if i < len(parsed.Tasks) {
+			t = parsed.Tasks[i]
+		}
+		title := strings.TrimSpace(t.Title)
+		if title == "" {
+			title = fmt.Sprintf("Contract slice %d", i+1)
+		}
+		role := strings.TrimSpace(t.Role)
+		if role == "" {
+			role = w.Role
+		}
+		if role == "" {
+			role = "implementer"
+		}
+		if len(t.Files) > 0 {
+			ownership[wID] = t.Files
+		}
+		p := strings.TrimSpace(t.Prompt)
+		if p == "" {
+			p = fmt.Sprintf("Implement your disjoint slice of this contract:\n%s\n\nRequest:\n%s", contract, fallbackPrompt)
+		} else {
+			p = fmt.Sprintf("Frozen Contract:\n%s\n\nOwned files: %s\n\nTask:\n%s", contract, strings.Join(t.Files, ", "), p)
+		}
+		tasks = append(tasks, orchestratorSubtask{
+			ID:       fmt.Sprintf("%sspec-%d", idPrefix, i+1),
+			Title:    title,
+			Role:     role,
+			Prompt:   p,
+			WorkerID: wID,
+		})
+	}
+	return contract, tasks, ownership
 }
 
 type councilBallot struct {

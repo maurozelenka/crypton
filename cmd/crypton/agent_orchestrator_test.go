@@ -461,3 +461,192 @@ func TestOrchestratorCompareDetectsCrossWorkerDiffConflicts(t *testing.T) {
 		}
 	}
 }
+
+func TestRedBlueAdversarialBuilderBreakerHardeningLoop(t *testing.T) {
+	var mu sync.Mutex
+	redCalls := 0
+	mock := newMockOpenAISSEServer(t, func(model, prompt string) (int, string) {
+		if strings.Contains(prompt, "adversarial QA & reliability breaker") {
+			mu.Lock()
+			redCalls++
+			n := redCalls
+			mu.Unlock()
+			if n == 1 {
+				return 200, "BREAKS_FOUND: 2\n1. Nil slice panic.\n2. Missing context cancel check."
+			}
+			return 200, "HARDENED: PASS\nAll breaks mitigated."
+		}
+		if strings.Contains(prompt, "Harden your previous solution") {
+			return 200, "Hardened Blue solution with nil guard and context check."
+		}
+		return 200, "Initial Blue solution."
+	})
+
+	srv := newTestOrchestratorServer()
+	payload := orchestratorRequest{
+		Mode:      "red_blue",
+		Prompt:    "Implement retry helper",
+		MaxRounds: 3,
+		Workers: []orchestratorModelSpec{
+			{ID: "blue", Label: "Builder", Provider: "openai", Model: "blue-m", BaseURL: mock.URL},
+		},
+		Reviewer: &orchestratorModelSpec{
+			ID: "red", Label: "Breaker", Provider: "openai", Model: "red-m", BaseURL: mock.URL,
+		},
+	}
+	raw, _ := json.Marshal(payload)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3005/api/agent/orchestrate", bytes.NewReader(raw))
+	req.RemoteAddr = "127.0.0.1:54321"
+	rec := httptest.NewRecorder()
+	srv.handleAgentOrchestrate(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	events := parseSSEEvents(t, rec.Body.String())
+	var gotHardening bool
+	for _, ev := range events {
+		if ev["orchestrator_event"] == "hardening" {
+			gotHardening = true
+			h, _ := ev["hardening"].(map[string]any)
+			if h == nil || h["hardened"] != true {
+				t.Fatalf("expected hardened=true, got %+v", h)
+			}
+			if caught, _ := h["attacksCaught"].(float64); caught < 2 {
+				t.Fatalf("expected attacksCaught >= 2, got %v", caught)
+			}
+			if rounds, _ := h["rounds"].(float64); rounds != 2 {
+				t.Fatalf("expected 2 rounds, got %v", rounds)
+			}
+		}
+	}
+	if !gotHardening {
+		t.Fatalf("expected hardening SSE event")
+	}
+}
+
+func TestSpecSwarmContractFirstDisjointExecution(t *testing.T) {
+	mock := newMockOpenAISSEServer(t, func(model, prompt string) (int, string) {
+		if strings.Contains(prompt, "Freeze a clean shared contract") {
+			return 200, `{"contract":"type Health struct{ OK bool }","tasks":[{"title":"Handler","role":"backend","files":["handler.go"],"prompt":"Write handler"},{"title":"Tests","role":"tester","files":["handler_test.go"],"prompt":"Write tests"}]}`
+		}
+		if strings.Contains(prompt, "Verify whether the worker outputs below satisfy") {
+			return 200, "CONTRACT: PASS\nAll disjoint slices match the frozen contract."
+		}
+		if strings.Contains(prompt, "handler.go") {
+			return 200, "Implemented handler.go matching Health contract."
+		}
+		return 200, "Implemented handler_test.go matching Health contract."
+	})
+
+	srv := newTestOrchestratorServer()
+	payload := orchestratorRequest{
+		Mode:   "spec_swarm",
+		Prompt: "Add health endpoint with tests",
+		Coordinator: &orchestratorModelSpec{
+			ID: "arch", Label: "Architect", Provider: "openai", Model: "arch-m", BaseURL: mock.URL,
+		},
+		Workers: []orchestratorModelSpec{
+			{ID: "w1", Label: "Backend", Provider: "openai", Model: "w1-m", BaseURL: mock.URL},
+			{ID: "w2", Label: "Tester", Provider: "openai", Model: "w2-m", BaseURL: mock.URL},
+		},
+	}
+	raw, _ := json.Marshal(payload)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3005/api/agent/orchestrate", bytes.NewReader(raw))
+	req.RemoteAddr = "127.0.0.1:54321"
+	rec := httptest.NewRecorder()
+	srv.handleAgentOrchestrate(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var gotContract bool
+	for _, ev := range parseSSEEvents(t, rec.Body.String()) {
+		if ev["orchestrator_event"] == "contract" {
+			gotContract = true
+			c, _ := ev["contract"].(map[string]any)
+			if c == nil || c["contractPassed"] != true {
+				t.Fatalf("expected contractPassed=true, got %+v", c)
+			}
+			if conflicts, _ := c["conflictCount"].(float64); conflicts != 0 {
+				t.Fatalf("expected 0 conflicts, got %v", conflicts)
+			}
+		}
+	}
+	if !gotContract {
+		t.Fatalf("expected contract SSE event")
+	}
+}
+
+func TestPipelineModeCombinesCouncilAndRedBlueStages(t *testing.T) {
+	sawStage1Out := false
+	var mu sync.Mutex
+	mock := newMockOpenAISSEServer(t, func(model, prompt string) (int, string) {
+		if strings.Contains(prompt, "impartial peer judge") {
+			return 200, `{"scores":{"Candidate A":9,"Candidate B":8},"agreements":["Atomic writes"],"conflicts":[]}`
+		}
+		if strings.Contains(prompt, "Synthesize the final answer using the blind council outputs") {
+			return 200, "COUNCIL_STAGE_OUTPUT: atomic rename protocol."
+		}
+		if strings.Contains(prompt, "COUNCIL_STAGE_OUTPUT") {
+			mu.Lock()
+			sawStage1Out = true
+			mu.Unlock()
+		}
+		if strings.Contains(prompt, "adversarial QA & reliability breaker") {
+			return 200, "HARDENED: PASS\nVerified atomic write design."
+		}
+		return 200, "Draft response from " + model
+	})
+
+	srv := newTestOrchestratorServer()
+	payload := orchestratorRequest{
+		Mode:      "pipeline",
+		Prompt:    "Design crash-safe config writer",
+		MaxRounds: 2,
+		Stages: []orchestratorStageSpec{
+			{Mode: "council", Label: "Blind Council"},
+			{Mode: "red_blue", Label: "Red/Blue Harden"},
+		},
+		Coordinator: &orchestratorModelSpec{
+			ID: "coord", Label: "Coord", Provider: "openai", Model: "coord-m", BaseURL: mock.URL,
+		},
+		Workers: []orchestratorModelSpec{
+			{ID: "w1", Label: "Model A", Provider: "openai", Model: "m-a", BaseURL: mock.URL},
+			{ID: "w2", Label: "Model B", Provider: "openai", Model: "m-b", BaseURL: mock.URL},
+		},
+	}
+	raw, _ := json.Marshal(payload)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3005/api/agent/orchestrate", bytes.NewReader(raw))
+	req.RemoteAddr = "127.0.0.1:54321"
+	rec := httptest.NewRecorder()
+	srv.handleAgentOrchestrate(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var doneStages []any
+	var status string
+	for _, ev := range parseSSEEvents(t, rec.Body.String()) {
+		if ev["orchestrator_event"] == "completed" {
+			run, _ := ev["run"].(map[string]any)
+			status, _ = run["status"].(string)
+			doneStages, _ = run["stages"].([]any)
+		}
+	}
+	if status != "completed" {
+		t.Fatalf("expected completed pipeline, got %q", status)
+	}
+	if len(doneStages) != 2 {
+		t.Fatalf("expected 2 stages, got %d", len(doneStages))
+	}
+	for i, sObj := range doneStages {
+		st, _ := sObj.(map[string]any)
+		if st["status"] != "done" {
+			t.Fatalf("expected stage %d done, got %+v", i, st)
+		}
+	}
+	if !sawStage1Out {
+		t.Fatalf("expected stage 2 prompt to include stage 1 output")
+	}
+}
