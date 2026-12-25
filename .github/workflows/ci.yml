@@ -34,11 +34,13 @@ jobs:
 
       - name: Test & build frontend (TypeScript + Vite)
         run: |
-          npm --prefix client install --legacy-peer-deps
+          (cd client && npm install --legacy-peer-deps)
           node --experimental-strip-types --test client/tests/security.test.mjs
-          npm --prefix client run build
+          (cd client && npm run build)
 
       - name: Vet, race-test & build Go binary (Linux)
+        env:
+          CRYPTON_DISABLE_DESKTOP_NOTIFY: "1"
         run: |
           go vet ./...
           go test -race -count=1 ./cmd/crypton
@@ -63,14 +65,26 @@ jobs:
       - name: Test & build frontend (TypeScript + Vite)
         shell: pwsh
         run: |
-          npm --prefix client install --legacy-peer-deps
+          Push-Location client
+          npm install --legacy-peer-deps
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
           node --experimental-strip-types --test client/tests/security.test.mjs
-          npm --prefix client run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location client
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
 
       - name: Vet, test & build Windows GUI binary
         shell: pwsh
+        env:
+          CRYPTON_DISABLE_DESKTOP_NOTIFY: "1"
         run: |
           go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -count=1 ./cmd/crypton
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go build -ldflags="-s -w -H=windowsgui" -o crypton.exe ./cmd/crypton
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-FileHash crypton.exe -Algorithm SHA256

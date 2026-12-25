@@ -135,6 +135,7 @@ func (m *agentTerminalManager) start(ctx context.Context, workspace, command, na
 			}
 		}
 	}
+	initialInfo := sess.info
 	go copyLoop(stdout)
 	go copyLoop(stderr)
 	go func() {
@@ -158,7 +159,7 @@ func (m *agentTerminalManager) start(ctx context.Context, workspace, command, na
 	m.sessions[id] = sess
 	m.mu.Unlock()
 	_ = ctx
-	return sess.info, nil
+	return initialInfo, nil
 }
 
 func (m *agentTerminalManager) read(sessionID string, waitMs int) (output string, running bool, exitCode int, err error) {
