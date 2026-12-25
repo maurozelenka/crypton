@@ -44,6 +44,12 @@ func canonicalStampPath(p string) string {
 	clean := filepath.Clean(p)
 	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
 		clean = filepath.Clean(resolved)
+	} else {
+		dir := filepath.Dir(clean)
+		base := filepath.Base(clean)
+		if resolvedDir, derr := filepath.EvalSymlinks(dir); derr == nil && resolvedDir != "" {
+			clean = filepath.Join(resolvedDir, base)
+		}
 	}
 	if abs, err := filepath.Abs(clean); err == nil && abs != "" {
 		clean = filepath.Clean(abs)
