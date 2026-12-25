@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 type compactStats struct {
@@ -476,4 +477,22 @@ func executeToolBatches(
 		i = j
 	}
 	return results, true
+}
+
+// pruneAndCompactCacheAware preserves KV prompt-cache hits while the cache window
+// is warm (default 5 min) unless hard context pressure exceeds 85% of the budget.
+func pruneAndCompactCacheAware(convo []agentMessage, numCtx int, planDigest string, lastTurnAt time.Time, cacheTTL time.Duration) ([]agentMessage, compactStats) {
+	if cacheTTL <= 0 {
+		cacheTTL = 5 * time.Minute
+	}
+	hardBudgetChars := numCtx * 3
+	if hardBudgetChars < 12000 {
+		hardBudgetChars = 12000
+	}
+	curChars := convoCharLen(convo)
+	cacheWarm := !lastTurnAt.IsZero() && time.Since(lastTurnAt) < cacheTTL
+	if cacheWarm && curChars < int(float64(hardBudgetChars)*0.85) {
+		return convo, compactStats{}
+	}
+	return pruneAndCompactAgentConvoWithPlan(convo, numCtx, planDigest)
 }

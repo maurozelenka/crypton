@@ -1600,6 +1600,7 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 	}
 	doneRec := defaultOrchestrator.finish(runID, finalStatus, finalErr, started)
 	defaultLeaderboard.recordRun(doneRec, ws)
+	defaultOrchestrator.persist(doneRec)
 	sendEvent(map[string]any{"orchestrator_event": "completed", "run": doneRec})
 	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 	if flusher != nil {
@@ -1617,6 +1618,7 @@ func (s *Server) handleAgentOrchestrateRuns(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	ws := r.URL.Query().Get("workspace")
+	defaultOrchestrator.loadFromDisk(ws)
 	runs := defaultOrchestrator.list(ws, 20)
 	sendJSON(w, http.StatusOK, map[string]any{"runs": runs})
 }
@@ -1703,6 +1705,7 @@ func (s *Server) handleAgentOrchestrateApply(w http.ResponseWriter, r *http.Requ
 	})
 	s.index.invalidate(filepath.Clean(rec.WorkspacePath))
 	updated, _ := defaultOrchestrator.get(rec.RunID)
+	defaultOrchestrator.persist(updated)
 	sendJSON(w, http.StatusOK, map[string]any{"ok": true, "cleanedWorktrees": cleaned, "run": updated})
 }
 

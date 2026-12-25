@@ -455,5 +455,6 @@ func (s *Server) handleAgentOrchestrateFork(w http.ResponseWriter, r *http.Reque
 	})
 	defaultLeaderboard.recordRun(orchestratorRunRecord{Workers: []orchestratorWorkerOutcome{forked}}, rec.WorkspacePath)
 	updated, _ := defaultOrchestrator.get(rec.RunID)
+	defaultOrchestrator.persist(updated)
 	sendJSON(w, http.StatusOK, map[string]any{"ok": true, "worker": forked, "run": updated})
 }

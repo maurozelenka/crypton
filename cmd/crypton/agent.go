@@ -1657,8 +1657,10 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		activeTools = append(activeTools, projectTool("find_symbol", "Find project declarations and paths by name. Read matching lines before editing.", map[string]any{"query": map[string]string{"type": "string"}}, "query"))
 		allowed["find_symbol"] = true
 		if !body.internal {
-			activeTools = append(activeTools, spawnSubagentToolDef())
+			activeTools = append(activeTools, spawnSubagentToolDef(), writeTodosToolDef(), toolSearchToolDef())
 			allowed["spawn_subagent"] = true
+			allowed["write_todos"] = true
+			allowed["tool_search"] = true
 		}
 		if body.internal {
 			filtered := []map[string]any{}
@@ -1686,7 +1688,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		if len(fileMap) > 1800 {
 			fileMap = fileMap[:1800] + "\n... [truncated]"
 		}
-		workflow := "Inspect relevant files first. Prefer edit_file or multi_edit for focused changes and write_file for new files. Review each result, then run relevant project tests with approval. Report changed paths, actual checks, failures and remaining gaps. Never claim an unverified success."
+		workflow := "Inspect relevant files first. Prefer edit_file or multi_edit for focused changes and write_file for new files. Review each result, then run relevant project tests with approval. Report changed paths, actual checks, failures and remaining gaps. Never claim an unverified success. Issue independent read/search tool calls in parallel batches in a single turn; do not stop on a prose plan when edits or checks remain."
 		if body.AutoVerify && !effectiveReadOnly {
 			workflow += " After editing files, run the relevant test or build check with run_command before finishing."
 		}
@@ -2004,6 +2006,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		}
 	}()
 
+	lastStepAt := time.Time{}
 	for step := 1; step <= maxSteps; step++ {
 		stepsTaken = step
 		if !body.internal {
@@ -2019,7 +2022,15 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		}
 		if step > 1 && autoCompact {
 			var cStats compactStats
-			convo, cStats = pruneAndCompactAgentConvoWithPlan(convo, effectiveCtx, ledger.planDigest())
+			combinedDigest := ledger.planDigest()
+			if todoDigest := defaultTodoStore.digest(body.ThreadID, workspacePath); todoDigest != "" {
+				if combinedDigest != "" {
+					combinedDigest += "\n\n" + todoDigest
+				} else {
+					combinedDigest = todoDigest
+				}
+			}
+			convo, cStats = pruneAndCompactCacheAware(convo, effectiveCtx, combinedDigest, lastStepAt, 5*time.Minute)
 			if cStats.SavedChars > 0 {
 				ledger.recordCompaction(cStats.SavedChars)
 			}
@@ -2615,7 +2626,63 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				}
 			}
 			toolStart := time.Now()
-			msg := run.call(r.Context(), call)
+			var msg agentMessage
+			switch call.Function.Name {
+			case "write_todos":
+				if allowed["write_todos"] {
+					savedTodos := defaultTodoStore.set(body.ThreadID, workspacePath, parseTodoArgs(call.Function.Arguments))
+					writeSSE(map[string]any{"agent_event": "todos_updated", "todos": savedTodos})
+					msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: defaultTodoStore.digest(body.ThreadID, workspacePath)}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "tool_search":
+				if allowed["tool_search"] {
+					q, _ := call.Function.Arguments["query"].(string)
+					hits := searchDeferredTools(q, 5)
+					emitMu.Lock()
+					for _, h := range hits {
+						if !allowed[h.Name] {
+							allowed[h.Name] = true
+							activeTools = append(activeTools, h.Def)
+						}
+					}
+					emitMu.Unlock()
+					msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: formatUnlockedToolsSummary(hits)}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "explore_github_repo":
+				if allowed["explore_github_repo"] {
+					repoURL, _ := call.Function.Arguments["repo_url"].(string)
+					question, _ := call.Function.Arguments["question"].(string)
+					res, err := exploreGitHubRepo(r.Context(), repoURL, question)
+					if err != nil {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: " + err.Error()}
+					} else {
+						b, _ := json.MarshalIndent(res, "", "  ")
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: string(b)}
+					}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "schedule_agent_task":
+				if allowed["schedule_agent_task"] {
+					tName, _ := call.Function.Arguments["name"].(string)
+					tPrompt, _ := call.Function.Arguments["prompt"].(string)
+					tMode, _ := call.Function.Arguments["mode"].(string)
+					every := anyToInt(call.Function.Arguments["every_minutes"])
+					saved := defaultScheduler.upsert(scheduledAgentTask{
+						Name: tName, Prompt: tPrompt, Mode: tMode, EveryMinutes: every, WorkspacePath: workspacePath, Enabled: true,
+					})
+					b, _ := json.Marshal(saved)
+					msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Scheduled task: " + string(b)}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			default:
+				msg = run.call(r.Context(), call)
+			}
 			ledger.recordToolTimed(call.Function.Name, call.Function.Arguments, msg.Content, time.Since(toolStart).Milliseconds())
 			if hint := loopGuard.recordResult(call.Function.Name, canonArgs, msg.Content); hint != "" {
 				msg.Content += hint
@@ -2638,6 +2705,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		if !body.internal {
 			defaultTurnJournal.updateStep(turnID, step, ledger)
 		}
+		lastStepAt = time.Now()
 	}
 
 	// If maxSteps hit, stream a final synthesis without tools

@@ -768,6 +768,12 @@ func main() {
 	mux.HandleFunc("/api/agent/orchestrate/leaderboard", srv.handleAgentOrchestrateLeaderboard)
 	mux.HandleFunc("/api/agent/orchestrate/fork", srv.handleAgentOrchestrateFork)
 	mux.HandleFunc("/api/agent/orchestrate/presets", srv.handleAgentOrchestratePresets)
+	mux.HandleFunc("/api/agent/todos", srv.handleAgentTodos)
+	mux.HandleFunc("/api/agent/librarian", srv.handleAgentLibrarian)
+	mux.HandleFunc("/api/agent/schedules", srv.handleAgentSchedules)
+	mux.HandleFunc("/api/agent/schedules/run", srv.handleAgentSchedulesRun)
+	mux.HandleFunc("/api/mcp", srv.handleNativeMCP)
+	mux.HandleFunc("/api/mcp/config", srv.handleNativeMCPConfig)
 	mux.HandleFunc("/api/agent/rules/custom", srv.handleAgentCustomRuleCRUD)
 	mux.HandleFunc("/api/agent/rules/test", srv.handleAgentCustomRuleTest)
 	mux.HandleFunc("/api/agent/rules", srv.handleAgentRules)
@@ -827,6 +833,8 @@ func main() {
 	fmt.Printf("\n  Crypton Desktop (Go) -> %s\n", url)
 	fmt.Printf("  Ollama target        -> %s (local only)\n", ollamaBase)
 	fmt.Printf("  Security             -> Loopback only. Project commands run with your account permissions.\n\n")
+
+	defaultScheduler.start(context.Background(), srv)
 
 	if !*noOpen {
 		go func() {
