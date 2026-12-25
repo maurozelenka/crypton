@@ -16,11 +16,11 @@ import type { AgentStep } from "@/chat/types";
 type Undo = (step: AgentStep) => Promise<void>;
 
 function toolIcon(name: string) {
-  if (name === "read_file" || name === "view_file" || name === "list_files" || name === "list_dir") return FileCode;
-  if (name === "edit_file" || name === "write_file" || name === "multi_edit" || name === "write_to_file" || name === "replace_file_content") return FilePen;
-  if (name === "search_files" || name === "find_symbol" || name === "grep_search" || name === "find_by_name") return FileSearch;
+  if (name === "read_file" || name === "read_files" || name === "view_file" || name === "list_files" || name === "list_dir" || name === "read_subtree" || name === "open_code" || name === "file_outline") return FileCode;
+  if (name === "edit_file" || name === "write_file" || name === "multi_edit" || name === "patch_files" || name === "write_to_file" || name === "replace_file_content") return FilePen;
+  if (name === "search_files" || name === "find_symbol" || name === "find_references" || name === "explore_codebase" || name === "glob_files" || name === "grep_search" || name === "find_by_name" || name === "security_scan" || name === "inspect_dependencies" || name === "map_attack_surface" || name === "compliance_assess" || name === "triage_logs" || name === "validate_detection_rule" || name === "crypto_inspect" || name === "recall_memory" || name === "remember_fact" || name === "check_staged_secrets") return FileSearch;
   if (name === "run_command") return Terminal;
-  if (name === "web_search" || name === "fetch_url" || name === "search_web") return Globe;
+  if (name === "web_search" || name === "fetch_url" || name === "search_web" || name === "open_web" || name === "inspect_http_posture" || name === "scan_cves") return Globe;
   if (name.startsWith("git_")) return GitBranch;
   return Sparkles;
 }
@@ -32,20 +32,65 @@ function toolVerb(name: string): string {
       return "Wrote";
     case "edit_file":
     case "multi_edit":
+    case "patch_files":
     case "replace_file_content":
     case "multi_replace_file_content":
       return "Edited";
     case "read_file":
+    case "read_files":
     case "view_file":
       return "Read";
+    case "open_code":
+      return "Opened code";
+    case "open_web":
+      return "Opened web";
     case "list_files":
     case "list_dir":
       return "Listed";
+    case "read_subtree":
+      return "Mapped subtree";
     case "search_files":
     case "grep_search":
     case "find_by_name":
     case "find_symbol":
+    case "find_references":
+    case "explore_codebase":
+    case "glob_files":
       return "Searched";
+    case "record_finding":
+      return "Recorded finding";
+    case "update_finding":
+      return "Updated finding";
+    case "list_findings":
+      return "Listed findings";
+    case "security_scan":
+      return "Security scan";
+    case "inspect_dependencies":
+      return "Audited SBOM";
+    case "triage_logs":
+      return "Triaged logs";
+    case "validate_detection_rule":
+      return "Validated rule";
+    case "inspect_http_posture":
+      return "Graded HTTP posture";
+    case "map_attack_surface":
+      return "Mapped surface";
+    case "compliance_assess":
+      return "Assessed compliance";
+    case "scan_cves":
+      return "Scanned CVEs";
+    case "crypto_inspect":
+      return "Crypto lab";
+    case "remember_fact":
+      return "Saved memory";
+    case "recall_memory":
+      return "Recalled memory";
+    case "check_staged_secrets":
+      return "Pre-commit check";
+    case "load_skill":
+      return "Loaded playbook";
+    case "spawn_subagent":
+      return "Delegated";
     case "run_command":
       return "Ran command";
     case "web_search":
@@ -246,11 +291,15 @@ const Step = memo(function Step({
   live,
   undo,
   onAutoApproveSession,
+  onOpenFile,
+  onOpenWeb,
 }: {
   step: AgentStep;
   live: boolean;
   undo?: Undo;
   onAutoApproveSession?: (tool: string) => void;
+  onOpenFile?: (path: string, line?: number) => void;
+  onOpenWeb?: (url: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
   const pending = step.status === "pending_approval" && live;
@@ -260,13 +309,21 @@ const Step = memo(function Step({
   const label = cleanStepTarget(step);
   const Icon = toolIcon(step.tool);
   const verb = toolVerb(step.tool);
-  const looksLikePath = Boolean(label) && !command && (/[\\/]/.test(label) || /\.[a-z0-9]{1,6}$/i.test(label));
+  const looksLikeUrl = Boolean(label) && /^https?:\/\//i.test(label);
+  const looksLikePath = Boolean(label) && !command && !looksLikeUrl && (/[\\/]/.test(label) || /\.[a-z0-9]{1,6}(?::\d+)?$/i.test(label));
   const durationText =
     !pending && step.status === "done" && typeof step.durationMs === "number" && step.durationMs > 0
       ? step.durationMs >= 1000
         ? `${(step.durationMs / 1000).toFixed(1)}s`
         : `${step.durationMs}ms`
       : "";
+
+  const openPathTarget = () => {
+    if (!onOpenFile || !looksLikePath) return;
+    const match = label.match(/^(.+?):(\d+)$/);
+    if (match) onOpenFile(match[1], Number(match[2]));
+    else onOpenFile(label);
+  };
 
   return (
     <div
@@ -286,11 +343,29 @@ const Step = memo(function Step({
           }
         />
         <span className="shrink-0 font-medium text-zinc-300">{verb}</span>
-        {label && (
+        {label && looksLikeUrl && onOpenWeb ? (
+          <button
+            type="button"
+            onClick={() => onOpenWeb(label)}
+            className="min-w-0 flex-1 truncate text-left font-mono text-[11.5px] text-zinc-300 underline-offset-2 hover:text-white hover:underline cursor-pointer"
+            title={`Open in side browser: ${label}`}
+          >
+            {label}
+          </button>
+        ) : label && looksLikePath && onOpenFile ? (
+          <button
+            type="button"
+            onClick={openPathTarget}
+            className="min-w-0 flex-1 truncate text-left font-mono text-[11.5px] text-zinc-300 underline-offset-2 hover:text-white hover:underline cursor-pointer"
+            title={`Open in side editor: ${label}`}
+          >
+            {label}
+          </button>
+        ) : label ? (
           <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-zinc-400" title={label}>
             {label}
           </span>
-        )}
+        ) : null}
         {!label && <span className="flex-1" />}
         {looksLikePath && (
           <button
@@ -356,6 +431,8 @@ export const AgentActivity = memo(function AgentActivity({
   onAutoApproveSession,
   onViewDiff,
   onRunTests,
+  onOpenFile,
+  onOpenWeb,
 }: {
   steps: AgentStep[];
   live: boolean;
@@ -366,6 +443,8 @@ export const AgentActivity = memo(function AgentActivity({
   onAutoApproveSession?: (tool: string) => void;
   onViewDiff?: () => void;
   onRunTests?: () => void;
+  onOpenFile?: (path: string, line?: number) => void;
+  onOpenWeb?: (url: string) => void;
 }) {
   const [confirmRestore, setConfirmRestore] = useState(false);
   const [restoring, setRestoring] = useState(false);
@@ -432,6 +511,8 @@ export const AgentActivity = memo(function AgentActivity({
             live={live}
             undo={step.workspace === workspace ? undo : undefined}
             onAutoApproveSession={onAutoApproveSession}
+            onOpenFile={onOpenFile}
+            onOpenWeb={onOpenWeb}
           />
         ))}
       </div>

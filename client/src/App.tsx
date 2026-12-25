@@ -2,7 +2,21 @@ import "@fontsource-variable/geist";
 import { Preferences, type SettingsPageId } from "@/components/Preferences";
 import { buildSettingsPages } from "@/components/SettingsPages";
 import { ConnectProviderModal } from "@/components/ConnectProviderModal";
+import { cyberGuide } from "@/project/cyber";
+import { useScopedDraft } from "@/project/useScopedDraft";
 import { Welcome, accents } from "@/components/Welcome";
+import {
+  BUILTIN_CYBER_DOMAINS,
+  isStudioProfile,
+  mergeServerDomains,
+  resolveDomainAndSpec,
+  type CyberDomain,
+  type StudioProfile,
+} from "@/components/cyberRoles";
+import WebPreviewPane, { type WebPreviewTarget } from "@/project/WebPreviewPane";
+import SwarmPanel, { type SwarmRun } from "@/project/SwarmPanel";
+import OrchestratorSelector, { type OrchestratorConfig } from "@/components/OrchestratorSelector";
+import type { CodeRevealTarget } from "@/project/ProjectPanel";
 import "./app/studio.css";
 import { Conversation } from "@/components/Conversation";
 import FeedbackWidget from "@/components/FeedbackWidget";
@@ -13,10 +27,13 @@ import {
   FileText,
   GitBranch,
   GitPullRequest,
+  Globe,
+  Layers,
   Lock,
   MessageSquare,
   PanelBottom,
   PanelRight,
+  Radar,
   Shield,
   ShieldAlert,
 } from "lucide-react";
@@ -64,6 +81,9 @@ import { ImageGenLoader } from "@/components/uimaxxing/image-gen-loader";
 import { VideoGenCard } from "@/components/VideoGenCard";
 import SnowCap from "@/components/SnowCap";
 import ThoughtLine from "@/components/ThoughtLine";
+import LatticeLoader from "@/components/LatticeLoader";
+import WorkspaceActivityDock from "@/components/WorkspaceActivityDock";
+import InlineAgentWidget, { type InlineWidgetPayload } from "@/components/InlineAgentWidget";
 import VoicePill from "@/components/VoicePill";
 import { PromptBarEffort, PromptBarSpark, SendGlyph } from "@/components/PromptBarEnhancements";
 import {
@@ -126,6 +146,7 @@ type WebSource = {
 };
 
 type Thread = {
+  cyberRoot?: string;
   id: string;
   pinned?: boolean;
   archived?: boolean;
@@ -337,17 +358,63 @@ export default function App() {
   useEffect(()=>{const screen=window.matchMedia("(max-width:760px)");const resize=()=>setShowSidebar(!screen.matches);screen.addEventListener("change",resize);return ()=>screen.removeEventListener("change",resize)},[]);
   const [showSearch, setShowSearch] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [input, setInput] = useState("");
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const activeThread = threads.find((t) => t.id === activeThreadId) ?? null;
+  const cyber = Boolean(activeThread?.cyberRoot);
+  const draftKey = cyber ? activeThread.id : "chat";
+  const [input, setInput, drafts] = useScopedDraft(draftKey, "");
+  const [attachments, setAttachments] = useScopedDraft<Attachment[]>(draftKey, []);
   const [promptFocused, setPromptFocused] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [projectMode, setProjectMode] = useState<"agent" | "plan">("agent");
+  const [cyberDomains, setCyberDomains] = useState<CyberDomain[]>(BUILTIN_CYBER_DOMAINS);
+  const [studioProfile, setStudioProfile] = useState<StudioProfile>(() => {
+    try {
+      const saved = localStorage.getItem("crypton.profile");
+      if (isStudioProfile(saved)) return saved;
+    } catch {
+      /* ignore */
+    }
+    return "code";
+  });
+  const [studioSpec, setStudioSpec] = useState<string>(() => {
+    try {
+      return localStorage.getItem("crypton.spec") || "";
+    } catch {
+      return "";
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem("crypton.profile", studioProfile);
+    } catch {
+      /* ignore */
+    }
+  }, [studioProfile]);
+  useEffect(() => {
+    try {
+      localStorage.setItem("crypton.spec", studioSpec);
+    } catch {
+      /* ignore */
+    }
+  }, [studioSpec]);
+  const { domain: activeCyberDomain, spec: activeCyberSpec } = resolveDomainAndSpec(
+    cyberDomains,
+    studioProfile,
+    studioSpec,
+  );
+  const handleProfileChange = (next: StudioProfile) => {
+    setStudioProfile(next);
+    const nextDom = cyberDomains.find((d) => d.id === next) ?? BUILTIN_CYBER_DOMAINS[0];
+    setStudioSpec(nextDom.defaultSpecialization);
+  };
   const [streamingId, setStreamingId] = useState<string | null>(null);
   const isStreaming = streamingId !== null;
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [compareMode, setCompareMode] = useState(false);
+  const [arenaEnabled, setCompareMode] = useState(false);
+  const compareMode = !cyber && arenaEnabled;
   const [compareModelB, setCompareModelB] = useState("");
-  const [webSearch, setWebSearch] = useState(false);
+  const [webEnabled, setWebSearch] = useState(false);
+  const webSearch = !cyber && webEnabled;
   const [workspaces, setWorkspaces] = useState<WorkspaceItem[]>(() =>
     loadJson<WorkspaceItem[]>(STORAGE_WORKSPACES, []),
   );
@@ -358,6 +425,109 @@ export default function App() {
   const [panelOpen, setPanelOpen] = useState(false);
   const [panelLoaded, setPanelLoaded] = useState(false);
   const [panelTab, setPanelTab] = useState<string>("Code");
+  const [roleMenuOpen, setRoleMenuOpen] = useState(false);
+  const roleMenuRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!roleMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (roleMenuRef.current && !roleMenuRef.current.contains(e.target as Node)) {
+        setRoleMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [roleMenuOpen]);
+  const [revealCode, setRevealCode] = useState<CodeRevealTarget | null>(null);
+  const [webTarget, setWebTarget] = useState<WebPreviewTarget | null>(null);
+  const [webDrawerOpen, setWebDrawerOpen] = useState(false);
+  const [webDrawerWidth, setWebDrawerWidth] = useState(520);
+  const [swarmDrawerOpen, setSwarmDrawerOpen] = useState(false);
+  const [activeSwarmRun, setActiveSwarmRun] = useState<SwarmRun | null>(null);
+  const [liveTodos, setLiveTodos] = useState<{ id: string; title: string; status: string }[]>([]);
+  const [pendingAskUser, setPendingAskUser] = useState<{
+    questionId: string;
+    question: string;
+    options?: string[];
+    allowFreeText?: boolean;
+  } | null>(null);
+  const [askUserDraft, setAskUserDraft] = useState("");
+  const [liveWidgets, setLiveWidgets] = useState<InlineWidgetPayload[]>([]);
+  const [orchConfig, setOrchConfig] = useState<OrchestratorConfig>(() => {
+    try {
+      const raw = localStorage.getItem("crypton.orchestrator");
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<OrchestratorConfig>;
+        return {
+          mode: parsed.mode || "single",
+          coordinator: parsed.coordinator,
+          workers: Array.isArray(parsed.workers) ? parsed.workers : [],
+          reviewer: parsed.reviewer,
+          fallbacks: Array.isArray(parsed.fallbacks) ? parsed.fallbacks : [],
+          isolateWorktrees: parsed.isolateWorktrees ?? true,
+          autoVerify: parsed.autoVerify ?? true,
+          maxRounds: typeof parsed.maxRounds === "number" ? parsed.maxRounds : 3,
+          timeoutSecs: typeof parsed.timeoutSecs === "number" ? parsed.timeoutSecs : 0,
+          stages: Array.isArray(parsed.stages) ? parsed.stages : undefined,
+        };
+      }
+    } catch { /* ignore */ }
+    return {
+      mode: "single",
+      workers: [],
+      fallbacks: [],
+      isolateWorktrees: true,
+      autoVerify: true,
+      maxRounds: 3,
+    };
+  });
+  useEffect(() => {
+    try { localStorage.setItem("crypton.orchestrator", JSON.stringify(orchConfig)); } catch { /* ignore */ }
+  }, [orchConfig]);
+  const uiOpenSeqRef = useRef(1);
+
+  const openSwarmPane = () => {
+    if (activeWorkspace) {
+      setPanelTab("Swarm");
+      setPanelLoaded(true);
+      setPanelOpen(true);
+      setWebDrawerOpen(false);
+      setSwarmDrawerOpen(false);
+    } else {
+      setWebDrawerOpen(false);
+      setSwarmDrawerOpen(true);
+    }
+  };
+
+  const openCodeInPane = (path: string, line?: number, endLine?: number) => {
+    if (!activeWorkspace) return;
+    setPanelTab("Code");
+    setPanelLoaded(true);
+    setPanelOpen(true);
+    setWebDrawerOpen(false);
+    setRevealCode({ path, line, endLine, nonce: uiOpenSeqRef.current++ });
+  };
+
+  const openWebInPane = (url: string, title?: string) => {
+    setWebTarget({ url, title, nonce: uiOpenSeqRef.current++ });
+    if (activeWorkspace) {
+      setPanelTab("Browser");
+      setPanelLoaded(true);
+      setPanelOpen(true);
+      setWebDrawerOpen(false);
+    } else {
+      setWebDrawerOpen(true);
+    }
+  };
+
+  useEffect(() => {
+    const qs = activeWorkspace?.path ? `?workspace=${encodeURIComponent(activeWorkspace.path)}` : "";
+    fetch(`/api/agent/profiles${qs}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.domains) setCyberDomains(mergeServerDomains(d.domains));
+      })
+      .catch(() => {});
+  }, [activeWorkspace?.path]);
   const [gitSubTab, setGitSubTab] = useState<"changes" | "prs" | "history">("changes");
   const [bottomTerminalOpen, setBottomTerminalOpen] = useState(false);
   const [pendingTermCmd, setPendingTermCmd] = useState<PendingTerminalCommand | null>(null);
@@ -455,6 +625,9 @@ export default function App() {
   const [autoVerify, setAutoVerify] = useState<boolean>(
     () => localStorage.getItem("crypton.autoVerify") === "1",
   );
+  const [showCyberSuite, setShowCyberSuite] = useState<boolean>(
+    () => localStorage.getItem("crypton.showCyberSuite") === "1",
+  );
   const [autoCompact, setAutoCompact] = useState<boolean>(
     () => localStorage.getItem("crypton.autoCompact") !== "0",
   );
@@ -529,6 +702,13 @@ export default function App() {
     try { localStorage.setItem("crypton.autoVerify", autoVerify ? "1" : "0"); } catch { /* ignore */ }
   }, [autoVerify]);
   useEffect(() => {
+    try { localStorage.setItem("crypton.showCyberSuite", showCyberSuite ? "1" : "0"); } catch { /* ignore */ }
+    if (!showCyberSuite && studioProfile !== "code") {
+      setStudioProfile("code");
+      setStudioSpec("code-general");
+    }
+  }, [showCyberSuite, studioProfile]);
+  useEffect(() => {
     try { localStorage.setItem("crypton.autoCompact", autoCompact ? "1" : "0"); } catch { /* ignore */ }
   }, [autoCompact]);
   useEffect(() => {
@@ -589,13 +769,13 @@ export default function App() {
     wasStreamingRef.current = isStreaming;
   }, [isStreaming, soundOnDone]);
 
-  const [queuedMessages, setQueuedMessages] = useState<string[]>([]);
+  const [queuedMessages, setQueuedMessages] = useScopedDraft<string[]>(draftKey, []);
   // Auto-send queued follow-up messages as soon as streaming finishes
   useEffect(() => {
     if (!isStreaming && queuedMessages.length > 0) {
       const [nextPrompt, ...rest] = queuedMessages;
-      setQueuedMessages(rest);
       const timer = setTimeout(() => {
+        setQueuedMessages(rest);
         void sendMessage(nextPrompt);
       }, 120);
       return () => clearTimeout(timer);
@@ -630,6 +810,7 @@ export default function App() {
   }, [savedPrompts]);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState("");
+  const [cmdRemoteHits, setCmdRemoteHits] = useState<{ threadId: string; title: string; snippet: string }[]>([]);
   const [cmdIdx, setCmdIdx] = useState(0);
   const [toasts, setToasts] = useState<{ id: number; text: string }[]>([]);
 
@@ -811,21 +992,39 @@ export default function App() {
     rec.interimResults = true;
     rec.continuous = false;
     const baseText = input;
+    let latestTranscript = "";
     rec.onresult = (event: any) => {
       let transcript = "";
       for (let i = 0; i < event.results.length; i++) {
         transcript += event.results[i][0].transcript;
       }
-      setInput((baseText ? baseText + " " : "") + transcript.trim());
+      latestTranscript = transcript.trim();
+      setInput((baseText ? baseText + " " : "") + latestTranscript);
     };
     rec.onerror = () => setIsListening(false);
-    rec.onend = () => setIsListening(false);
+    rec.onend = () => {
+      setIsListening(false);
+      if (latestTranscript) {
+        fetch("/api/voice/cleanup", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: latestTranscript, workspace: activeWorkspace?.path || "" }),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => {
+            if (d && typeof d.cleaned === "string" && d.cleaned.trim()) {
+              setInput((baseText ? baseText + " " : "") + d.cleaned.trim());
+            }
+          })
+          .catch(() => {});
+      }
+    };
     recognitionRef.current = rec;
     setIsListening(true);
     rec.start();
   };
 
-  const activeThread = threads.find((t) => t.id === activeThreadId) ?? null;
+
 
   useEffect(() => {
     let cancelled = false;
@@ -1060,7 +1259,8 @@ export default function App() {
       if (!data.cancelled && data.path) {
         const item: WorkspaceItem = { name: data.name || data.path, path: data.path };
         if (nextGitSubTab) setGitSubTab(nextGitSubTab);
-        openProject(item, targetTab);
+        if (targetTab === "Security" && !activeWorkspace) startCyber(item);
+        else openProject(item, targetTab);
         setWorkspaces((prev) => [item, ...prev.filter((w) => w.path !== item.path)].slice(0, 8));
         showToast(`Workspace connected: ${item.name}`);
       }
@@ -1240,10 +1440,10 @@ export default function App() {
     }).catch(() => {});
   }, [settings.provider, settings.autoModel, settings.selectedModel, settings.numCtx]);
 
-  const createNewThread = (initialTitle = "New chat") => {
+  const createNewThread = (initialTitle = "New chat", cyberRoot?: string) => {
     const t: Thread = {
       id: `t-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      title: initialTitle,
+      title: initialTitle, cyberRoot,
       messages: [],
       updatedAt: Date.now(),
     };
@@ -1251,6 +1451,32 @@ export default function App() {
     setActiveThreadId(t.id);
     return t;
   };
+
+  function startCyber(item: WorkspaceItem, prompt?: string) {
+    const current = cyber && activeThread.cyberRoot === item.path ? activeThread : threads.find(t => !t.archived && t.cyberRoot === item.path);
+    const thread = current ?? createNewThread("Cyber · " + item.name, item.path);
+    if (prompt && drafts.get(thread.id)?.trim()) {
+      showToast("Finish or clear the existing Cyber draft first");
+    } else if (prompt) {
+      setInput(prompt, thread.id);
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    }
+    setActiveThreadId(thread.id);
+    setCompareMode(false);
+    setWebSearch(false);
+    openProject(item, "Security");
+  }
+
+  function toggleCyber() {
+    setPlusMenuOpen(false);
+    if (cyber) {
+      if (panelTab === "Security") setPanelOpen(false);
+      createNewThread();
+      return;
+    }
+    if (activeWorkspace) startCyber(activeWorkspace);
+    else void pickLocalFolder("Security");
+  }
 
   const togglePin = (id: string) => {
     setThreads((prev) => prev.map((t) => (t.id === id ? { ...t, pinned: !t.pinned } : t)));
@@ -1526,6 +1752,14 @@ export default function App() {
     const trimmed = (overrideText ?? input).trim();
     const pendingAttachments = overrideText ? [] : attachments;
     if ((!trimmed && pendingAttachments.length === 0) || isStreaming) return;
+    if (cyber && !["native", "ollama", "openai"].includes(settings.provider)) {
+      showToast("Cyber requires Native, Ollama or an API model. Switch providers first.");
+      return;
+    }
+    if (cyber && activeThread.cyberRoot !== activeWorkspace?.path) {
+      showToast("Reopen the original Cyber project before sending");
+      return;
+    }
     const model = opts.overrideModel || settings.selectedModel || models[0]?.name;
     if (!model) return;
 
@@ -1552,7 +1786,7 @@ export default function App() {
 
     // Built-in /video <prompt> command (local unlimited Wan 2.2 5B via ComfyUI)
     const vidMatch = trimmed.match(/^\/(?:video|vid)\s+([\s\S]+)$/i);
-    if (vidMatch && !opts.replaceFromIndex) {
+    if (!cyber && vidMatch && !opts.replaceFromIndex) {
       const vidPrompt = vidMatch[1].trim();
       const nowVid = Date.now();
       const nowIso = new Date(nowVid).toISOString();
@@ -1649,7 +1883,7 @@ export default function App() {
 
     // Built-in /image <prompt> command with Dot Field ImageGenLoader
     const imgMatch = trimmed.match(/^\/(?:image|img)\s+([\s\S]+)$/i);
-    if (imgMatch && !opts.replaceFromIndex) {
+    if (!cyber && imgMatch && !opts.replaceFromIndex) {
       const imgPrompt = imgMatch[1].trim();
       const nowImg = Date.now();
       const nowIso = new Date(nowImg).toISOString();
@@ -1752,7 +1986,7 @@ export default function App() {
     const isArena = compareMode && models.length >= 2;
     const modelB = compareModelB || models.find((m) => m.name !== model)?.name || model;
     const assistantId = `a-${Date.now() + 1}`;
-    const useAgent = !isArena;
+    const useAgent = !isArena && !cyber;
     const resolveRuntimeModelName = (m: string) => {
       if (settings.provider !== "antigravity-cli") return m;
       const base = m.replace(/-(xhigh|high|medium|low)$/, "");
@@ -1804,7 +2038,7 @@ export default function App() {
         t.id === threadId
           ? {
               ...t,
-              title: baseMessages.length === 0 ? displayContent.slice(0, 42) : t.title,
+              title: !cyber && baseMessages.length === 0 ? displayContent.slice(0, 42) : t.title,
               workspaceName: activeWorkspace?.name || t.workspaceName,
               updatedAt: Date.now(),
               messages: isReplacing
@@ -1912,28 +2146,28 @@ export default function App() {
           body: JSON.stringify({
             model: settings.provider==="native" && settings.autoModel && !isArena && !opts.overrideModel ? "@auto" : targetModel,
             messages: historyForApi,
-            temperature: settings.temperature,
+            ...(studioProfile === "code" || settings.temperature !== 0.7 ? { temperature: settings.temperature } : {}),
             numCtx: settings.numCtx,
-            maxSteps: maxAgentSteps,
-            workspacePath: activeWorkspace?.path || "",
-            approvalMode,
-            autoVerify,
-            autoCheckpoint,
-            autoCompact,
-            cliPaths,
-            mode: activeWorkspace ? projectMode : "agent",
+            ...(!cyber && {
+              maxSteps: maxAgentSteps,
+              workspacePath: activeWorkspace?.path || "",
+              approvalMode, autoVerify, autoCheckpoint, autoCompact, cliPaths,
+              mode: activeWorkspace ? projectMode : "agent",
+              profile: studioProfile,
+              specialization: activeCyberSpec.id,
+              cliSessionId: targetThread.cliSessions?.[settings.provider] || "",
+            }),
             ...(useAgent && activeWorkspace ? {
               projectMemory: getMemory(activeWorkspace.path),
               specialists: options.specialists,
               mcpEndpoint: projectMode === "agent" ? options.endpoint : "",
               mcpTools: projectMode === "agent" ? options.tools : [],
             } : {}),
-            system: combinedSystem,
+            system: cyber ? cyberGuide : combinedSystem,
             provider: settings.provider,
             baseUrl: settings.baseUrl,
             apiKey: settings.apiKey,
             thinkingLevel: settings.thinkingLevel,
-            cliSessionId: targetThread.cliSessions?.[settings.provider] || "",
           }),
           signal: controller.signal,
         });
@@ -1946,6 +2180,7 @@ export default function App() {
         const actualModel = resp.headers.get("X-Crypton-Model");
         if(actualModel && (settings.provider==="native" || settings.provider==="antigravity-cli") && !isArena) updateAssistant(message=>({...message,model:decodeURIComponent(actualModel),contextSize:Number(resp.headers.get("X-Crypton-Context")) || undefined}));
         for await (const json of readChatEvents(resp.body)) {
+          if (cyber && (json.agent_event || json.cli_session_id)) continue;
           if (json.cli_session_id && json.cli_provider) {
             const sid = json.cli_session_id;
             const prov = json.cli_provider;
@@ -1960,6 +2195,57 @@ export default function App() {
           }
           if (json.agent_event) {
             batch.flush();
+            if (json.agent_event === "ui_open") {
+              if (json.kind === "code" && json.path && activeWorkspace) {
+                openCodeInPane(json.path, json.line, json.endLine);
+                showToast(`Opened ${json.path}${json.line ? `:${json.line}` : ""}`);
+              } else if (json.kind === "web" && json.url) {
+                openWebInPane(json.url, json.title);
+                showToast(`Opened preview: ${json.title || json.url}`);
+              }
+              continue;
+            }
+            if (json.agent_event === "todos_updated") {
+              if (Array.isArray(json.todos)) {
+                setLiveTodos(
+                  json.todos
+                    .filter((t: any) => t && typeof t.title === "string")
+                    .map((t: any, idx: number) => ({
+                      id: String(t.id || `t${idx + 1}`),
+                      title: String(t.title),
+                      status: String(t.status || "pending"),
+                    })),
+                );
+              }
+              continue;
+            }
+            if (json.agent_event === "ask_user" && json.questionId && json.question) {
+              setPendingAskUser({
+                questionId: json.questionId,
+                question: json.question,
+                options: Array.isArray(json.options) ? json.options : undefined,
+                allowFreeText: json.allowFreeText !== false,
+              });
+              setAskUserDraft("");
+              notifyDesktop("Crypton · Input needed", json.question);
+              continue;
+            }
+            if (json.agent_event === "render_ui" && json.kind && json.title && json.data) {
+              setLiveWidgets((prev) => [...prev.slice(-4), { kind: json.kind!, title: json.title!, data: json.data as Record<string, any> }]);
+              continue;
+            }
+            if (json.agent_event === "file_hook") {
+              showToast(`File hooks ran on ${json.path || "edited file"}`);
+              continue;
+            }
+            if (json.agent_event === "role_active") {
+              continue;
+            }
+            if (json.agent_event === "security_hook_alert") {
+              const count = Array.isArray(json.hits) ? json.hits.length : 1;
+              showToast(`Security Hook flagged ${count} issue(s) in edited file`);
+              continue;
+            }
             if (json.agent_event === "approval_request") {
               notifyDesktop("Crypton · Approval needed", `${json.tool || "Action"}: ${json.target || ""}`);
             }
@@ -2011,9 +2297,149 @@ export default function App() {
       }
     };
 
+    const streamOrchestrator = async () => {
+      const updateAssistant = (update: (message: Message) => Message) => {
+        setThreads((threads) => threads.map((thread) =>
+          thread.id !== threadId ? thread : {
+            ...thread,
+            messages: thread.messages.map((m) => m.id === assistantId ? update(m) : m),
+          },
+        ));
+      };
+      openSwarmPane();
+      let synthAccum = "";
+      const fallbackMember = {
+        id: "cur",
+        label: resolvedModel,
+        provider: settings.provider,
+        model: resolvedModel,
+        baseUrl: settings.provider === "openai" ? settings.baseUrl : undefined,
+        apiKey: settings.provider === "openai" ? settings.apiKey : undefined,
+        thinkingLevel: settings.thinkingLevel,
+      };
+      const coord = orchConfig.coordinator || fallbackMember;
+      const workers = orchConfig.workers.length > 0 ? orchConfig.workers : [coord];
+      try {
+        const resp = await fetch("/api/agent/orchestrate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: orchConfig.mode,
+            prompt: displayContent,
+            messages: historyForApi,
+            workspacePath: activeWorkspace?.path || "",
+            coordinator: coord,
+            workers,
+            reviewer: orchConfig.reviewer,
+            fallbacks: orchConfig.fallbacks,
+            isolateWorktrees: orchConfig.isolateWorktrees,
+            autoVerify: orchConfig.autoVerify,
+            maxRounds: orchConfig.maxRounds,
+            timeoutSecs: orchConfig.timeoutSecs || 0,
+            ...(orchConfig.mode === "pipeline" && orchConfig.stages?.length ? { stages: orchConfig.stages } : {}),
+            approvalMode,
+            numCtx: settings.numCtx,
+            system: combinedSystem,
+            projectMemory: activeWorkspace ? getMemory(activeWorkspace.path) : "",
+            cliPaths,
+          }),
+          signal: controller.signal,
+        });
+        if (!resp.ok) {
+          const err = await resp.json().catch(() => ({ error: resp.statusText }));
+          throw new Error(err.error || "Orchestrator failed");
+        }
+        for await (const rawEv of readChatEvents(resp.body)) {
+          const ev = rawEv as Record<string, any>;
+          const kind = ev.orchestrator_event;
+          if (!kind) continue;
+          if (kind === "started" && ev.run) {
+            setActiveSwarmRun(ev.run as SwarmRun);
+          } else if (kind === "board" && ev.message) {
+            setActiveSwarmRun((prev) =>
+              prev && prev.runId === ev.runId
+                ? { ...prev, board: [...prev.board, ev.message] }
+                : prev,
+            );
+          } else if (kind === "plan" && Array.isArray(ev.plan)) {
+            setActiveSwarmRun((prev) =>
+              prev && prev.runId === ev.runId ? { ...prev, plan: ev.plan } : prev,
+            );
+          } else if (kind === "worker_state" && ev.worker) {
+            setActiveSwarmRun((prev) => {
+              if (!prev || prev.runId !== ev.runId) return prev;
+              const nextWorkers = [...prev.workers];
+              const idx = nextWorkers.findIndex((w) => w.workerId === ev.worker.workerId);
+              if (idx >= 0) nextWorkers[idx] = ev.worker;
+              else nextWorkers.push(ev.worker);
+              return { ...prev, workers: nextWorkers };
+            });
+          } else if (kind === "worker_delta" && ev.workerId && ev.delta) {
+            setActiveSwarmRun((prev) => {
+              if (!prev || prev.runId !== ev.runId) return prev;
+              const nextWorkers = prev.workers.map((w) =>
+                w.workerId === ev.workerId ? { ...w, output: (w.output || "") + ev.delta } : w,
+              );
+              return { ...prev, workers: nextWorkers };
+            });
+          } else if (kind === "routing_decision" && ev.routing) {
+            setActiveSwarmRun((prev) =>
+              prev && prev.runId === ev.runId ? { ...prev, routing: ev.routing } : prev,
+            );
+          } else if (kind === "consensus" && ev.consensus) {
+            setActiveSwarmRun((prev) =>
+              prev && prev.runId === ev.runId ? { ...prev, consensus: ev.consensus } : prev,
+            );
+          } else if (kind === "stages" && Array.isArray(ev.stages)) {
+            setActiveSwarmRun((prev) =>
+              prev && prev.runId === ev.runId ? { ...prev, stages: ev.stages } : prev,
+            );
+          } else if (kind === "stage_state" && ev.stage) {
+            setActiveSwarmRun((prev) => {
+              if (!prev || prev.runId !== ev.runId) return prev;
+              const next = [...(prev.stages || [])];
+              const idx = next.findIndex((s) => s.index === ev.stage.index);
+              if (idx >= 0) next[idx] = ev.stage;
+              else next.push(ev.stage);
+              return { ...prev, stages: next };
+            });
+          } else if (kind === "hardening" && ev.hardening) {
+            setActiveSwarmRun((prev) =>
+              prev && prev.runId === ev.runId ? { ...prev, hardening: ev.hardening } : prev,
+            );
+          } else if (kind === "contract" && ev.contract) {
+            setActiveSwarmRun((prev) =>
+              prev && prev.runId === ev.runId ? { ...prev, contract: ev.contract } : prev,
+            );
+          } else if (kind === "evolution" && ev.evolution) {
+            setActiveSwarmRun((prev) =>
+              prev && prev.runId === ev.runId ? { ...prev, evolution: ev.evolution } : prev,
+            );
+          } else if (kind === "synthesis_delta" && ev.delta) {
+            synthAccum += ev.delta;
+            updateAssistant((m) => ({ ...m, content: synthAccum, model: `${orchConfig.mode} · ${workers.length} models` }));
+          } else if (kind === "completed" && ev.run) {
+            const doneRun = ev.run as SwarmRun;
+            setActiveSwarmRun(doneRun);
+            const finalText = doneRun.synthesis || synthAccum || (doneRun.error ? `Error: ${doneRun.error}` : "Swarm completed.");
+            updateAssistant((m) => ({
+              ...m,
+              content: finalText,
+              model: `${doneRun.mode} · ${doneRun.workers.length} models`,
+            }));
+          }
+        }
+      } catch (err: any) {
+        const msg = err?.name === "AbortError" ? (synthAccum || "") + "\n\n*[Swarm stopped]*" : `Error: ${err?.message || "Orchestrator failed"}`;
+        updateAssistant((m) => ({ ...m, content: msg }));
+      }
+    };
+
     try {
       if (isArena) {
         await Promise.all([streamOneModel(model, 0), streamOneModel(modelB, 1)]);
+      } else if (!cyber && orchConfig.mode !== "single") {
+        await streamOrchestrator();
       } else {
         await streamOneModel(model);
       }
@@ -2224,8 +2650,11 @@ export default function App() {
   const commandItems = (() => {
     const actions: { id: string; group: string; label: string; hint?: string; run: () => void }[] = [
       { id: "new-chat", group: "Actions", label: "New chat", hint: "Thread", run: () => createNewThread() },
-      { id: "toggle-arena", group: "Actions", label: compareMode ? "Disable Arena Mode" : "Enable Arena Mode (Side-by-side)", hint: "Arena", run: () => { setCompareMode((v) => !v); showToast(compareMode ? "Arena mode off" : "Arena mode on"); } },
-      { id: "toggle-web", group: "Actions", label: webSearch ? "Disable Live Web Search" : "Enable Live Web Search", hint: "Web", run: () => { setWebSearch((v) => !v); showToast(webSearch ? "Web search off" : "Web search on"); } },
+      ...(showCyberSuite
+        ? [{ id: "toggle-cyber", group: "Actions", label: cyber ? "Leave Crypton Cyber" : "Open Crypton Cyber", hint: "Security", run: toggleCyber }]
+        : []),
+      { id: "toggle-arena", group: "Actions", label: compareMode ? "Disable Arena Mode" : "Enable Arena Mode (Side-by-side)", hint: "Arena", run: () => { if (cyber) createNewThread(); setCompareMode(cyber || !compareMode); showToast(compareMode ? "Arena mode off" : "Arena mode on"); } },
+      { id: "toggle-web", group: "Actions", label: webSearch ? "Disable Live Web Search" : "Enable Live Web Search", hint: "Web", run: () => { if (cyber) return showToast("Web search is off in Cyber"); setWebSearch((v) => !v); showToast(webSearch ? "Web search off" : "Web search on"); } },
       { id: "pick-folder", group: "Actions", label: "Open local project folder...", hint: "Workspace", run: () => pickLocalFolder() },
       { id: "effort-fast", group: "Effort", label: "Set Effort: Fast (4K ctx · 4 steps)", run: () => applyEffort("fast") },
       { id: "effort-balanced", group: "Effort", label: "Set Effort: Balanced (8K ctx · 10 steps)", run: () => applyEffort("balanced") },
@@ -2252,11 +2681,37 @@ export default function App() {
       hint: t.archived ? "Archived" : t.pinned ? "Pinned" : undefined,
       run: () => setActiveThreadId(t.id),
     }));
-    const all = [...actions, ...modelItems, ...chatItems];
+    const remoteItems = cmdRemoteHits
+      .filter((h) => !chatItems.some((c) => c.id === `chat-${h.threadId}`))
+      .slice(0, 6)
+      .map((h) => ({
+        id: `search-${h.threadId}`,
+        group: "Search Hits",
+        label: h.title || h.threadId,
+        hint: h.snippet?.slice(0, 48) || "Match",
+        run: () => setActiveThreadId(h.threadId),
+      }));
+    const all = [...actions, ...modelItems, ...chatItems, ...remoteItems];
     const q = cmdQuery.trim().toLowerCase();
     if (!q) return all.slice(0, 14);
     return all.filter((it) => `${it.label} ${it.group} ${it.hint || ""}`.toLowerCase().includes(q)).slice(0, 14);
   })();
+
+  useEffect(() => {
+    if (!cmdOpen || cmdQuery.trim().length < 2) {
+      setCmdRemoteHits([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void fetch(`/api/threads/search?q=${encodeURIComponent(cmdQuery.trim())}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (Array.isArray(d?.hits)) setCmdRemoteHits(d.hits);
+        })
+        .catch(() => {});
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [cmdOpen, cmdQuery]);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -2356,12 +2811,17 @@ export default function App() {
       )}
       style={
         {
-          "--accent": accents[settings.accent],
+          "--accent":
+            studioProfile === "code"
+              ? accents[settings.accent]
+              : activeCyberDomain.accent,
           "--chat-size": fontSize === "compact" ? "13px" : fontSize === "large" ? "17px" : "14.5px",
           "--hue":
-            ({ Ember: 0, Jade: 155, Iris: 252, Rose: 320, Ocean: 202 } as Record<string, number>)[
-              settings.accent
-            ] + "deg",
+            (studioProfile === "code"
+              ? ({ Ember: 0, Jade: 155, Iris: 252, Rose: 320, Ocean: 202 } as Record<string, number>)[
+                  settings.accent
+                ]
+              : activeCyberDomain.hue) + "deg",
         } as React.CSSProperties
       }
     >
@@ -2848,6 +3308,74 @@ export default function App() {
                 )}
               </button>
             )}
+            {showCyberSuite && !cyber && activeThread && activeThread.messages.length > 0 && (
+              <div ref={roleMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setRoleMenuOpen((v) => !v)}
+                  title={`${activeCyberDomain.label} · ${activeCyberSpec.label} (${activeCyberSpec.frameworkRef})`}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-full border border-white/[0.1] bg-white/[0.04] px-2.5 text-[11px] text-zinc-200 hover:border-white/25 hover:bg-white/[0.08] cursor-pointer"
+                >
+                  <span
+                    className="size-1.5 rounded-full"
+                    style={{ background: "var(--accent, #ff5b50)" }}
+                  />
+                  <span className="font-semibold text-white">{activeCyberDomain.label}</span>
+                  <span className="hidden text-zinc-400 sm:inline">· {activeCyberSpec.label}</span>
+                  {activeCyberSpec.readOnly && <Lock size={10} className="text-zinc-400" />}
+                </button>
+                {roleMenuOpen && (
+                  <div className="absolute left-0 top-full z-50 mt-2 w-[310px] rounded-2xl border border-white/[0.1] bg-[#141418] p-2 shadow-[0_24px_60px_-12px_rgba(0,0,0,0.95)]">
+                    <div className="mb-1.5 flex flex-wrap gap-1 px-1">
+                      {cyberDomains.map((d) => (
+                        <button
+                          key={d.id}
+                          type="button"
+                          onClick={() => handleProfileChange(d.id)}
+                          className={cn(
+                            "rounded-full border px-2 py-0.5 text-[11px] font-medium cursor-pointer",
+                            studioProfile === d.id
+                              ? "border-white/25 bg-white/[0.12] text-white"
+                              : "border-transparent text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200",
+                          )}
+                        >
+                          {d.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex flex-col gap-0.5 border-t border-white/[0.07] pt-1.5">
+                      {activeCyberDomain.specializations.map((sp) => (
+                        <button
+                          key={sp.id}
+                          type="button"
+                          onClick={() => {
+                            setStudioSpec(sp.id);
+                            setRoleMenuOpen(false);
+                            showToast(`Switched to ${activeCyberDomain.label} · ${sp.label}`);
+                          }}
+                          className={cn(
+                            "flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left transition-colors cursor-pointer",
+                            activeCyberSpec.id === sp.id
+                              ? "bg-white/[0.09] text-white"
+                              : "text-zinc-300 hover:bg-white/[0.05]",
+                          )}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-[12px] font-medium">{sp.label}</div>
+                            <div className="truncate text-[10.5px] text-zinc-400">{sp.shortDesc}</div>
+                          </div>
+                          {sp.readOnly && (
+                            <span className="mt-0.5 shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[9.5px] text-zinc-400">
+                              RO
+                            </span>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
             {!showSidebar && (
               <button
                 type="button"
@@ -2959,6 +3487,72 @@ export default function App() {
 
             {/* Top-right workspace layout toggles */}
             <div className="ml-1 flex items-center gap-0.5">
+              <Tooltip label="Live browser preview" side="bottom">
+                <button
+                  type="button"
+                  aria-label="Toggle live browser preview"
+                  onClick={() => {
+                    if (activeWorkspace) {
+                      if (panelOpen && panelTab === "Browser") setPanelOpen(false);
+                      else openProject(activeWorkspace, "Browser");
+                    } else {
+                      setWebDrawerOpen((v) => !v);
+                    }
+                  }}
+                  className={cn(
+                    "flex size-8 items-center justify-center rounded-lg transition-colors cursor-pointer",
+                    (activeWorkspace ? panelOpen && panelTab === "Browser" : webDrawerOpen)
+                      ? "bg-white/[0.1] text-white"
+                      : "text-zinc-400 hover:bg-white/[0.06] hover:text-white",
+                  )}
+                >
+                  <Globe size={16} strokeWidth={1.75} />
+                </button>
+              </Tooltip>
+              <Tooltip label="Swarm Studio (multi-model orchestrator)" side="bottom">
+                <button
+                  type="button"
+                  aria-label="Toggle Swarm Studio"
+                  onClick={() => {
+                    if (activeWorkspace) {
+                      if (panelOpen && panelTab === "Swarm") setPanelOpen(false);
+                      else openProject(activeWorkspace, "Swarm");
+                    } else {
+                      setWebDrawerOpen(false);
+                      setSwarmDrawerOpen((v) => !v);
+                    }
+                  }}
+                  className={cn(
+                    "flex size-8 items-center justify-center rounded-lg transition-colors cursor-pointer",
+                    (activeWorkspace ? panelOpen && panelTab === "Swarm" : swarmDrawerOpen) || orchConfig.mode !== "single"
+                      ? "bg-white/[0.1] text-white"
+                      : "text-zinc-400 hover:bg-white/[0.06] hover:text-white",
+                  )}
+                >
+                  <Layers size={16} strokeWidth={1.75} className={orchConfig.mode !== "single" ? "text-red-400" : undefined} />
+                </button>
+              </Tooltip>
+              {showCyberSuite && (
+                <Tooltip label="Cyber Ops (SAST, SBOM, RoE & Audit)" side="bottom">
+                  <button
+                    type="button"
+                    aria-label="Toggle Cyber Ops panel"
+                    onClick={() => {
+                      if (!activeWorkspace) return void pickLocalFolder("Ops");
+                      if (panelOpen && panelTab === "Ops") setPanelOpen(false);
+                      else openProject(activeWorkspace, "Ops");
+                    }}
+                    className={cn(
+                      "flex size-8 items-center justify-center rounded-lg transition-colors cursor-pointer",
+                      panelOpen && panelTab === "Ops"
+                        ? "bg-white/[0.1] text-white"
+                        : "text-zinc-400 hover:bg-white/[0.06] hover:text-white",
+                    )}
+                  >
+                    <Radar size={16} strokeWidth={1.75} />
+                  </button>
+                </Tooltip>
+              )}
               <Tooltip label="Project files" side="bottom">
                 <button
                   type="button"
@@ -2993,6 +3587,22 @@ export default function App() {
                   <PanelBottom size={16} strokeWidth={1.75} />
                 </button>
               </Tooltip>
+              {activeWorkspace && (
+                <Tooltip label="Security findings" side="bottom" align="end">
+                  <button
+                    type="button"
+                    aria-label="Security findings"
+                    aria-pressed={panelOpen && panelTab === "Security"}
+                    onClick={() => {
+                      if (panelOpen && panelTab === "Security") setPanelOpen(false);
+                      else openProject(activeWorkspace, "Security");
+                    }}
+                    className="rounded-lg p-2 text-zinc-400 hover:bg-white/[0.06] aria-pressed:text-white"
+                  >
+                    <Shield size={16} strokeWidth={1.75} />
+                  </button>
+                </Tooltip>
+              )}
               <Tooltip label="Git & Diffs" shortcut="Ctrl+Shift+G" side="bottom" align="end">
                 <button
                   type="button"
@@ -3025,8 +3635,95 @@ export default function App() {
         {/* Main area: centered Gemini/Claude style when empty, split thread + bottom footer when chatting */}
         {(() => {
           const isEmpty = !activeThread || activeThread.messages.length === 0;
+          const latestAssistantMsg = activeThread
+            ? [...activeThread.messages].reverse().find((m) => m.role === "assistant")
+            : undefined;
+          const showDock = !isEmpty || Boolean(activeWorkspace);
           const promptBar = (
             <div className="relative mx-auto w-full max-w-[740px]">
+              {liveWidgets.length > 0 && (
+                <div className="mb-2 space-y-1.5">
+                  {liveWidgets.map((w, i) => (
+                    <InlineAgentWidget key={`${w.title}-${i}`} widget={w} />
+                  ))}
+                </div>
+              )}
+              {pendingAskUser && (
+                <div className="mb-2 border-l-2 border-amber-400/70 bg-white/[0.03] px-3.5 py-2.5 text-[12px] backdrop-blur-md">
+                  <div className="text-[11px] font-medium text-amber-200">{pendingAskUser.question}</div>
+                  {pendingAskUser.options && pendingAskUser.options.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {pendingAskUser.options.map((opt) => (
+                        <button
+                          key={opt}
+                          type="button"
+                          onClick={async () => {
+                            const qid = pendingAskUser.questionId;
+                            setPendingAskUser(null);
+                            await fetch("/api/agent/ask-user/answer", {
+                              method: "POST",
+                              headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify({ questionId: qid, answer: opt }),
+                            }).catch(() => {});
+                          }}
+                          className="rounded-md border border-white/[0.12] bg-white/[0.06] px-2.5 py-1 text-[11px] text-zinc-100 hover:bg-white/[0.14] cursor-pointer"
+                        >
+                          {opt}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {pendingAskUser.allowFreeText !== false && (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        const ans = askUserDraft.trim();
+                        if (!ans) return;
+                        const qid = pendingAskUser.questionId;
+                        setPendingAskUser(null);
+                        setAskUserDraft("");
+                        await fetch("/api/agent/ask-user/answer", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({ questionId: qid, answer: ans }),
+                        }).catch(() => {});
+                      }}
+                      className="mt-2 flex items-center gap-2"
+                    >
+                      <input
+                        value={askUserDraft}
+                        onChange={(e) => setAskUserDraft(e.target.value)}
+                        placeholder="Type your answer…"
+                        className="min-w-0 flex-1 rounded-md border border-white/[0.1] bg-black/30 px-2.5 py-1 text-[11.5px] text-zinc-100 placeholder:text-zinc-500 outline-none"
+                      />
+                      <button
+                        type="submit"
+                        className="rounded-md bg-white/[0.1] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-white/[0.18] cursor-pointer"
+                      >
+                        Reply
+                      </button>
+                    </form>
+                  )}
+                </div>
+              )}
+              {showDock && (
+                <WorkspaceActivityDock
+                  workspacePath={activeWorkspace?.path}
+                  projectVersion={projectVersion}
+                  isStreaming={isStreaming}
+                  latestSteps={latestAssistantMsg?.agentSteps}
+                  todos={liveTodos}
+                  activeSwarmRun={activeSwarmRun}
+                  onOpenFile={(p) => openCodeInPane(p)}
+                  onReviewDiff={() => {
+                    if (activeWorkspace) {
+                      setGitSubTab("changes");
+                      openProject(activeWorkspace, "Git");
+                    }
+                  }}
+                  onOpenSwarm={openSwarmPane}
+                />
+              )}
               {/* Animated crimson glow aura */}
               <div
                 aria-hidden="true"
@@ -3035,9 +3732,21 @@ export default function App() {
                   promptFocused || input.trim() ? "opacity-100" : "opacity-25",
                 )}
               >
-                <div className="absolute -bottom-4 left-[12%] h-14 w-[52%] rounded-full bg-[#ff2e4c] opacity-30 blur-2xl" />
-                <div className="absolute -bottom-5 right-2 h-16 w-[50%] rounded-full bg-[#dc2626] opacity-45 blur-2xl" />
-                <div className="absolute -inset-[2px] rounded-[25px] bg-[linear-gradient(115deg,rgba(239,68,68,0.75),rgba(255,46,76,0.5)_38%,rgba(220,38,38,0.7)_72%,rgba(185,28,28,0.45)_98%)] blur-[9px]" />
+                <div
+                  className="absolute -bottom-4 left-[12%] h-14 w-[52%] rounded-full opacity-30 blur-2xl"
+                  style={{ background: "var(--accent, #ff4545)" }}
+                />
+                <div
+                  className="absolute -bottom-5 right-2 h-16 w-[50%] rounded-full opacity-40 blur-2xl"
+                  style={{ background: "color-mix(in srgb, var(--accent, #dc2626) 85%, #000)" }}
+                />
+                <div
+                  className="absolute -inset-[2px] rounded-[25px] blur-[9px]"
+                  style={{
+                    background:
+                      "linear-gradient(115deg, color-mix(in srgb, var(--accent, #ef4444) 75%, transparent), color-mix(in srgb, var(--accent, #ff2e4c) 48%, transparent) 38%, color-mix(in srgb, var(--accent, #dc2626) 68%, transparent) 72%, color-mix(in srgb, var(--accent, #b91c1c) 42%, transparent) 98%)",
+                  }}
+                />
               </div>
 
               <SnowCap block theme="dark" radius={22} className="w-full">
@@ -3045,9 +3754,18 @@ export default function App() {
                   className={cn(
                     "relative isolate w-full rounded-[22px] border bg-[linear-gradient(180deg,var(--color-frame)_0%,var(--color-stage-2)_45%,var(--color-well)_100%)] px-4 pb-3 pt-3.5 transition-[border-color,box-shadow] duration-250",
                     promptFocused || input.trim() || attachments.length > 0
-                      ? "border-red-500/70 shadow-[0_0_32px_-6px_rgba(239,68,68,0.6),0_24px_60px_-24px_rgba(0,0,0,0.95)]"
+                      ? "shadow-[0_24px_60px_-24px_rgba(0,0,0,0.95)]"
                       : "border-white/[0.1] shadow-[0_24px_60px_-24px_rgba(0,0,0,0.95)]",
                   )}
+                  style={
+                    promptFocused || input.trim() || attachments.length > 0
+                      ? {
+                          borderColor: "color-mix(in srgb, var(--accent, #ef4444) 70%, transparent)",
+                          boxShadow:
+                            "0 0 32px -6px color-mix(in srgb, var(--accent, #ef4444) 55%, transparent), 0 24px 60px -24px rgba(0,0,0,0.95)",
+                        }
+                      : undefined
+                  }
                 >
                 <div className="pointer-events-none absolute inset-0 -z-10 overflow-hidden rounded-[22px]" aria-hidden="true">
                   <PromptBarSpark
@@ -3066,6 +3784,15 @@ export default function App() {
                   className="hidden"
                 />
 
+                {cyber && (
+                  <div className="mb-2 flex items-center gap-2 text-xs text-zinc-400">
+                    <button type="button" className="flex items-center gap-1 text-red-400" onClick={() => activeWorkspace?.path === activeThread.cyberRoot ? openProject(activeWorkspace, "Security") : void pickLocalFolder("Security")}>
+                      <Shield size={14}/> Cyber
+                    </button>
+                    <span className="truncate">{activeThread.cyberRoot !== activeWorkspace?.path ? "Reopen original project" : settings.provider === "openai" ? "External API · Check for secrets" : ["native","ollama"].includes(settings.provider) ? "Text review · Tools off" : "Switch to Native, Ollama or API"}</span>
+                    <button type="button" className="ml-auto" onClick={toggleCyber} aria-label="Leave Cyber"><XIcon className="size-4"/></button>
+                  </div>
+                )}
                 {queuedMessages.length > 0 && (
                   <div className="mb-2 flex flex-col gap-1 rounded-xl border border-white/[0.08] bg-white/[0.03] px-2.5 py-2">
                     <span className="text-[10px] font-medium uppercase tracking-wider text-fg-muted">
@@ -3292,7 +4019,7 @@ export default function App() {
                       }
                     }
                   }}
-                  placeholder={isStreaming ? "Type next message to queue…" : "Ask anything, or type / for shortcuts…"}
+                  placeholder={isStreaming ? "Type next message to queue…" : cyber ? "Review evidence or plan remediation…" : "Ask anything, or type / for shortcuts…"}
                   className="max-h-[160px] w-full resize-none bg-transparent px-1 text-[14px] leading-relaxed text-fg outline-none placeholder:text-fg-muted"
                 />
 
@@ -3380,6 +4107,10 @@ export default function App() {
                           </div>
                         )}
 
+                        <button type="button" onClick={toggleCyber} aria-pressed={cyber}
+                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[12.5px] font-medium text-zinc-100 hover:bg-white/[0.07] cursor-pointer">
+                          <Shield className="size-4 text-red-400" /> {cyber ? "Leave Crypton Cyber" : "Crypton Cyber"}
+                        </button>
                         <button
                           type="button"
                           onClick={() => {
@@ -3388,7 +4119,7 @@ export default function App() {
                               setPlusMenuOpen(false);
                               return;
                             }
-                            setCompareMode((v) => !v);
+                            if (cyber) createNewThread(); setCompareMode(cyber || !compareMode);
                             setPlusMenuOpen(false);
                           }}
                           className="flex w-full items-center justify-between gap-2.5 rounded-xl px-2.5 py-2 text-left text-[12.5px] font-medium text-zinc-100 hover:bg-white/[0.07] cursor-pointer"
@@ -3404,7 +4135,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => {
-                            setWebSearch((v) => !v);
+                            if (cyber) return showToast("Web search is off in Cyber"); setWebSearch((v) => !v);
                             setPlusMenuOpen(false);
                           }}
                           className="flex w-full items-center justify-between gap-2.5 rounded-xl px-2.5 py-2 text-left text-[12.5px] font-medium text-zinc-100 hover:bg-white/[0.07] cursor-pointer"
@@ -3512,6 +4243,21 @@ export default function App() {
                     }
                     onRefresh={() => void fetchModels()}
                   />
+
+                  {!cyber && !compareMode && (
+                    <OrchestratorSelector
+                      config={orchConfig}
+                      onChange={setOrchConfig}
+                      cliProviders={cliProviders}
+                      savedProfiles={savedProfiles}
+                      localModels={models}
+                      currentProvider={settings.provider}
+                      currentModel={settings.selectedModel}
+                      currentBaseUrl={settings.baseUrl}
+                      currentApiKey={settings.apiKey}
+                      onOpenSwarm={openSwarmPane}
+                    />
+                  )}
 
                   {compareMode && (
                     <>
@@ -3720,6 +4466,13 @@ export default function App() {
           if (isEmpty) {
             return (
               <Welcome
+                cyber={cyber}
+                showCyberSuite={showCyberSuite}
+                domains={cyberDomains}
+                profile={showCyberSuite ? studioProfile : "code"}
+                specialization={showCyberSuite ? activeCyberSpec.id : "code-general"}
+                onChangeProfile={handleProfileChange}
+                onChangeSpecialization={setStudioSpec}
                 prompt={promptBar}
                 onPrompt={(value) => {
                   setInput(value);
@@ -3891,6 +4644,33 @@ export default function App() {
                           />
                         )}
 
+                        {!msg.reasoning && msg.agentSteps && msg.agentSteps.length > 0 && (
+                          <ThoughtLine
+                            working={isGeneratingThis}
+                            steps={msg.agentSteps.slice(-10).map((s) =>
+                              `${s.tool.replaceAll("_", " ")}${s.target ? ` ${s.target}` : ""}`,
+                            )}
+                            label={
+                              msg.agentSteps.some((step) => step.status === "pending_approval")
+                                ? "Waiting for approval…"
+                                : `Working · ${msg.agentSteps.length} step${msg.agentSteps.length === 1 ? "" : "s"}`
+                            }
+                            doneLabel="Worked for"
+                            glyph="dot"
+                            color="rgba(228, 228, 231, 0.85)"
+                            glyphColor="var(--accent, #ff4d42)"
+                            fontSize={12.5}
+                            elapsed={
+                              !isGeneratingThis && msg.thoughtTime
+                                ? parseFloat(msg.thoughtTime)
+                                : undefined
+                            }
+                            collapsible
+                            collapseOnSettle
+                            showTimer
+                          />
+                        )}
+
                         {msg.agentSteps && msg.agentSteps.length > 0 && (
                           <TraceCollapsible defaultOpen={true}>
                             <TraceCollapsibleTrigger>
@@ -3946,6 +4726,12 @@ export default function App() {
                                         )
                                     : undefined
                                 }
+                                onOpenFile={
+                                  activeWorkspace
+                                    ? (path, line) => openCodeInPane(path, line)
+                                    : undefined
+                                }
+                                onOpenWeb={(url) => openWebInPane(url)}
                               />
                             </TraceCollapsibleContent>
                           </TraceCollapsible>
@@ -4029,15 +4815,27 @@ export default function App() {
                             )}
                           {isGeneratingThis && !msg.content ? (
                         <div className="py-1">
-                          <DotRingLoader
+                          <LatticeLoader
+                            status="working"
+                            pattern="orbit"
+                            grid={3}
+                            shape="round"
+                            cellSize={5}
+                            gap={2}
+                            fontSize={13}
+                            color="rgba(244, 244, 245, 0.9)"
+                            doneColor="#22c55e"
+                            errorColor="#ef4444"
+                            glow
+                            showTimer
                             label={
                               msg.searchingWeb
-                                ? "Searching the web..."
+                                ? "Searching the web"
                                 : msg.agentSteps && msg.agentSteps.length > 0
                                   ? msg.agentSteps.some((step) => step.status === "pending_approval")
-                                    ? "Waiting for your approval"
-                                    : "Working on your request…"
-                                  : "Generating local response..."
+                                    ? "Waiting for approval"
+                                    : "Working on your request"
+                                  : "Generating response"
                             }
                           />
                         </div>
@@ -4082,6 +4880,28 @@ export default function App() {
                           >
                             Approve &amp; Build →
                           </button>
+                        )}
+
+                      {isLastAssistant &&
+                        !isStreaming &&
+                        msg.followups &&
+                        msg.followups.length > 0 && (
+                          <div className="mt-1.5 flex flex-wrap gap-1.5">
+                            {msg.followups.map((fu) => (
+                              <button
+                                key={fu.label}
+                                type="button"
+                                onClick={() => void sendMessage(fu.prompt)}
+                                className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.1] bg-white/[0.03] px-3 py-1 text-[11.5px] text-zinc-300 transition-colors hover:border-white/25 hover:bg-white/[0.08] hover:text-white cursor-pointer"
+                              >
+                                <span
+                                  className="size-1.5 rounded-full"
+                                  style={{ background: "var(--accent, #ff5b50)" }}
+                                />
+                                {fu.label}
+                              </button>
+                            ))}
+                          </div>
                         )}
 
                       {/* Clean T3-inspired message action bar */}
@@ -4274,6 +5094,7 @@ export default function App() {
             close={() => setPanelOpen(false)}
             activeTab={panelTab}
             onTabChange={setPanelTab}
+            showCyberSuite={showCyberSuite}
             initialGitSubTab={gitSubTab}
             defaultDiffLayout={diffLayout}
             onDockTerminal={() => {
@@ -4285,10 +5106,12 @@ export default function App() {
               setWorkspaces((prev) => [item, ...prev.filter((w) => w.path !== item.path)].slice(0, 8));
               showToast(`Opened worktree: ${item.name}`);
             }}
+            onCyberDraft={(text) => startCyber(activeWorkspace, text)}
             onPromptChat={(text) => {
               setInput(text);
               textareaRef.current?.focus();
             }}
+            onOpenWeb={(url, title) => openWebInPane(url, title)}
             model={
               settings.provider === "native" && settings.autoModel
                 ? { ...settings, selectedModel: "@auto" }
@@ -4299,8 +5122,67 @@ export default function App() {
             configure={setProjectOptions}
             dirtyRef={projectDirty}
             attach={attachProjectText}
+            revealCode={revealCode}
+            webTarget={webTarget}
+            activeSwarmRun={activeSwarmRun}
+            onSelectSwarmRun={setActiveSwarmRun}
           />
         </Suspense>
+      )}
+
+      {!activeWorkspace && webDrawerOpen && (
+        <aside
+          aria-label="Live browser preview"
+          className="work-panel"
+          style={{ width: webDrawerWidth, display: "flex" }}
+        >
+          <div
+            role="separator"
+            aria-label="Resize preview panel"
+            className="work-grip"
+            onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
+            onPointerMove={(e) => {
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                setWebDrawerWidth(
+                  Math.max(360, Math.min(window.innerWidth * 0.65, window.innerWidth - e.clientX)),
+                );
+              }
+            }}
+          />
+          <WebPreviewPane
+            standalone
+            incoming={webTarget}
+            onClose={() => setWebDrawerOpen(false)}
+          />
+        </aside>
+      )}
+
+      {!activeWorkspace && swarmDrawerOpen && (
+        <aside
+          aria-label="Swarm Studio"
+          className="work-panel"
+          style={{ width: webDrawerWidth, display: "flex" }}
+        >
+          <div
+            role="separator"
+            aria-label="Resize swarm panel"
+            className="work-grip"
+            onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
+            onPointerMove={(e) => {
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                setWebDrawerWidth(
+                  Math.max(360, Math.min(window.innerWidth * 0.65, window.innerWidth - e.clientX)),
+                );
+              }
+            }}
+          />
+          <SwarmPanel
+            standalone
+            activeRun={activeSwarmRun}
+            onSelectRun={setActiveSwarmRun}
+            onClose={() => setSwarmDrawerOpen(false)}
+          />
+        </aside>
       )}
 
       {settingsOpen && (
@@ -4445,6 +5327,8 @@ export default function App() {
             onToggleAutoVerify: setAutoVerify,
             autoCompact,
             onToggleAutoCompact: setAutoCompact,
+            showCyberSuite,
+            onToggleCyberSuite: setShowCyberSuite,
             onOpenProjectTab: (tab) => {
               setSettingsOpen(false);
               if (activeWorkspace) openProject(activeWorkspace, tab);
@@ -4899,7 +5783,7 @@ export default function App() {
         intro={false}
         requestedOpen={feedbackOpen}
         onOpenChange={setFeedbackOpen}
-        side={panelOpen ? "left" : "right"}
+        side={panelOpen || webDrawerOpen ? "left" : "right"}
         theme="dark"
         accent={accents[settings.accent]}
         askEmail={false}

@@ -223,6 +223,95 @@
     animation: none;
   }
 }
+.role-workbench {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  max-width: min(760px, 100%);
+}
+.profile-switcher {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--line);
+  backdrop-filter: blur(8px);
+}
+.profile-switcher button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #a4a4b0;
+  font-size: 12px;
+  font-weight: 500;
+  transition: color 0.16s, background 0.16s, border-color 0.16s;
+}
+.profile-switcher button:hover {
+  color: #f4f4f6;
+}
+.profile-switcher button[data-active="true"] {
+  color: #ffffff;
+  background: color-mix(in srgb, var(--accent) 18%, #18181c);
+  border-color: color-mix(in srgb, var(--accent) 52%, transparent);
+}
+.spec-strip {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 5px;
+}
+.spec-strip button {
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.02);
+  color: #9e9eaa;
+  font-size: 11px;
+  font-weight: 500;
+  transition: color 0.15s, background 0.15s, border-color 0.15s;
+}
+.spec-strip button:hover {
+  color: #f4f4f6;
+  border-color: rgba(255, 255, 255, 0.18);
+}
+.spec-strip button[data-active="true"] {
+  color: #ffffff;
+  background: color-mix(in srgb, var(--accent) 14%, rgba(255, 255, 255, 0.04));
+  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+}
+.spec-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 10.5px;
+  color: #848494;
+}
+.spec-meta-ref {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  letter-spacing: -0.01em;
+}
+.spec-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, rgba(255, 255, 255, 0.12));
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: #e4e4ea;
+  font-size: 10px;
+  font-weight: 500;
+}
 .welcome h1 {
   font-size: clamp(30px, 3.2vw, 48px);
   font-weight: 520;
@@ -230,7 +319,7 @@
   line-height: 1.16;
   color: #fcfafb;
   text-align: center;
-  margin: 0 0 34px;
+  margin: 0 0 28px;
   text-wrap: balance;
 }
 .welcome h1 span {

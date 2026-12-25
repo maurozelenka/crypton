@@ -7,7 +7,40 @@ type ChatEvent = {
   eval_duration?: number;
   cli_session_id?: string;
   cli_provider?: string;
-  agent_event?: "approval_request" | "tool_approved" | "tool_call" | "tool_result" | "tool_output" | "checkpoint";
+  agent_event?:
+    | "approval_request"
+    | "tool_approved"
+    | "tool_call"
+    | "tool_result"
+    | "tool_output"
+    | "checkpoint"
+    | "ui_open"
+    | "role_active"
+    | "followups"
+    | "security_hook_alert"
+    | "todos_updated"
+    | "ask_user"
+    | "render_ui"
+    | "file_hook";
+  todos?: { id?: string; title?: string; status?: string }[];
+  questionId?: string;
+  question?: string;
+  options?: string[];
+  allowFreeText?: boolean;
+  data?: unknown;
+  results?: unknown[];
+  items?: { label: string; prompt: string }[];
+  hits?: unknown[];
+  kind?: "code" | "web";
+  path?: string;
+  line?: number;
+  endLine?: number;
+  url?: string;
+  title?: string;
+  domain?: string;
+  specialization?: string;
+  label?: string;
+  readOnly?: boolean;
   id?: string;
   tool?: string;
   args?: string;
@@ -124,6 +157,16 @@ export function applyAgentEvent(message: Message, event: ChatEvent): Message {
           ...message,
           checkpointId: String(event.id),
           checkpointWorkspace: event.workspace,
+        };
+      }
+      return message;
+    case "followups":
+      if (Array.isArray(event.items) && event.items.length > 0) {
+        return {
+          ...message,
+          followups: event.items
+            .filter((it) => it && typeof it.label === "string" && typeof it.prompt === "string")
+            .slice(0, 3),
         };
       }
       return message;

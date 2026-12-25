@@ -26,6 +26,7 @@ import { GlassSlider } from "@/components/ui/glass-controls";
 import { accents } from "@/components/Welcome";
 import { cn } from "@/lib/utils";
 import KeyReveal from "@/components/KeyReveal";
+import { MCPGatewaySection, RemoteSSHSection, SecretVaultAndImportSection } from "@/components/SettingsIntegrations";
 
 function Switch({
   checked,
@@ -139,6 +140,8 @@ export type SettingsPagesProps = {
   onToggleAutoVerify: (v: boolean) => void;
   autoCompact: boolean;
   onToggleAutoCompact: (v: boolean) => void;
+  showCyberSuite: boolean;
+  onToggleCyberSuite: (v: boolean) => void;
   onOpenProjectTab: (tab: string) => void;
   // Prompts
   systemPrompt: string;
@@ -172,12 +175,27 @@ export function buildSettingsPages(p: SettingsPagesProps): Record<SettingsPageId
     general: <GeneralPage {...p} />,
     appearance: <AppearancePage {...p} />,
     voice: <VoicePage {...p} />,
-    providers: <ProvidersPage {...p} />,
+    providers: (
+      <>
+        <ProvidersPage {...p} />
+        <RemoteSSHSection onToast={p.onToast} />
+      </>
+    ),
     models: <ModelsPage {...p} />,
-    agents: <AgentsPage {...p} />,
+    agents: (
+      <>
+        <AgentsPage {...p} />
+        <MCPGatewaySection onToast={p.onToast} />
+      </>
+    ),
     prompts: <PromptsPage {...p} />,
     git: <GitPage {...p} />,
-    storage: <StoragePage {...p} />,
+    storage: (
+      <>
+        <StoragePage {...p} />
+        <SecretVaultAndImportSection onToast={p.onToast} />
+      </>
+    ),
   };
 }
 
@@ -951,6 +969,15 @@ function AgentsPage(p: SettingsPagesProps) {
         </div>
         <div className="setting-control">
           <Switch checked={p.autoCompact} onChange={p.onToggleAutoCompact} label="Auto-compact tool outputs" />
+        </div>
+      </div>
+      <div className="setting-row">
+        <div>
+          <div className="setting-label">Cybersecurity / TFM Suite</div>
+          <div className="setting-desc">Show optional security domain roles, Cyber Ops panel (SAST, SBOM, GRC, DFIR, TFM eval), and Security Review tab.</div>
+        </div>
+        <div className="setting-control">
+          <Switch checked={p.showCyberSuite} onChange={p.onToggleCyberSuite} label="Cybersecurity / TFM Suite" />
         </div>
       </div>
 

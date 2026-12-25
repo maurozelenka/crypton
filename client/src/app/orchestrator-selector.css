@@ -1,0 +1,443 @@
+dialog.orch-picker {
+  --orch-edge: rgba(255, 255, 255, 0.065);
+  --orch-subtle: #8b8b96;
+  position: fixed;
+  inset: 0;
+  margin: 0;
+  padding: 0;
+  width: min(650px, calc(100vw - 24px));
+  max-width: none;
+  max-height: calc(100dvh - 24px);
+  background: #0c0c0f;
+  color: #eeeef1;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 16px;
+  box-shadow:
+    0 28px 90px rgba(0, 0, 0, 0.94),
+    inset 0 1px rgba(255, 255, 255, 0.04);
+  font-size: 13px;
+  line-height: 1.4;
+  overflow: hidden;
+  color-scheme: dark;
+}
+
+dialog.orch-picker::backdrop {
+  background: rgba(0, 0, 0, 0.45);
+}
+
+dialog.orch-picker.is-floating::backdrop {
+  background: transparent;
+}
+
+dialog.orch-picker.is-floating {
+  inset: var(--orch-top) auto var(--orch-bottom) var(--orch-x);
+}
+
+.orch-layout {
+  display: flex;
+  flex-direction: column;
+  max-height: min(var(--orch-height, 480px), calc(100dvh - 26px));
+}
+
+.orch-grid {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 320px;
+  max-height: 410px;
+  overflow: hidden;
+}
+
+/* Left modes rail - flat, zero boxes */
+.orch-modes {
+  width: 205px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 10px 8px;
+  background: #09090c;
+  border-right: 1px solid var(--orch-edge);
+  overflow-y: auto;
+}
+
+.orch-modes-heading {
+  padding: 4px 10px 8px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #6b6b76;
+}
+
+.orch-mode-btn {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: 100%;
+  padding: 7.5px 10px;
+  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  color: #b5b5bf;
+  text-align: left;
+  transition: background 0.12s, color 0.12s;
+  cursor: pointer;
+}
+
+.orch-mode-btn:hover {
+  background: rgba(255, 255, 255, 0.04);
+  color: #f4f4f6;
+}
+
+.orch-mode-btn.is-active {
+  background: rgba(255, 255, 255, 0.065);
+  color: #fff;
+}
+
+.orch-mode-btn.is-active::before {
+  content: "";
+  position: absolute;
+  left: -8px;
+  top: 8px;
+  bottom: 8px;
+  width: 2px;
+  border-radius: 0 2px 2px 0;
+  background: var(--accent, #ff5b50);
+}
+
+.orch-mode-icon {
+  margin-top: 2px;
+  color: #7c7c88;
+  flex: none;
+}
+
+.orch-mode-btn.is-active .orch-mode-icon {
+  color: var(--accent, #ff5b50);
+}
+
+.orch-mode-title {
+  font-size: 12px;
+  font-weight: 560;
+  line-height: 1.25;
+}
+
+.orch-mode-desc {
+  margin-top: 1px;
+  font-size: 10.5px;
+  line-height: 1.25;
+  color: #757580;
+}
+
+/* Right stage - borderless hairline studio */
+.orch-stage {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: #0c0c0f;
+  overflow: hidden;
+}
+
+.orch-recipes {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--orch-edge);
+  overflow-x: auto;
+  flex: none;
+  scrollbar-width: none;
+}
+
+.orch-recipes::-webkit-scrollbar {
+  display: none;
+}
+
+.orch-recipe-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: #82828e;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.12s;
+}
+
+.orch-recipe-tab:hover {
+  color: #f4f4f6;
+}
+
+.orch-recipe-tab.is-active {
+  color: #fff;
+}
+
+.orch-recipe-tab.is-active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -9px;
+  height: 1.5px;
+  background: var(--accent, #ff5b50);
+}
+
+/* Live interactive SVG topology strip */
+.orch-topo {
+  position: relative;
+  padding: 10px 16px 8px;
+  border-bottom: 1px solid var(--orch-edge);
+  background: radial-gradient(ellipse at 50% 0%, rgba(255, 91, 80, 0.055), transparent 72%);
+  flex: none;
+}
+
+.orch-topo-caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 4px;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #6b6b76;
+}
+
+.orch-topo-node {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  border: 0;
+  background: transparent;
+  color: #d4d4dc;
+  cursor: pointer;
+  padding: 2px;
+}
+
+.orch-topo-dot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  background: #141418;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14);
+  transition: transform 0.12s, box-shadow 0.12s;
+}
+
+.orch-topo-node:hover .orch-topo-dot {
+  transform: scale(1.08);
+  box-shadow: 0 0 0 1.5px var(--accent, #ff5b50);
+}
+
+.orch-topo-tag {
+  font-size: 9px;
+  font-weight: 500;
+  color: #82828e;
+  white-space: nowrap;
+  max-width: 78px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@keyframes orch-pulse-dot {
+  0% { offset-distance: 0%; opacity: 0; }
+  15% { opacity: 0.95; }
+  85% { opacity: 0.95; }
+  100% { offset-distance: 100%; opacity: 0; }
+}
+
+.orch-stage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 16px 8px;
+  border-bottom: 1px solid var(--orch-edge);
+  flex: none;
+}
+
+.orch-stage-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 0 10px;
+}
+
+.orch-section-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 16px 4px;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #6b6b76;
+}
+
+/* Zero-card flat hairline rows */
+.orch-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 7.5px 16px;
+  border: 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+  background: transparent;
+  transition: background 0.1s;
+}
+
+.orch-row:hover {
+  background: rgba(255, 255, 255, 0.032);
+}
+
+.orch-row-main {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 auto;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.orch-row-action {
+  flex: none;
+  border: 0;
+  background: transparent;
+  padding: 2px 5px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: #8b8b96;
+  cursor: pointer;
+  transition: color 0.1s, background 0.1s;
+}
+
+.orch-row-action:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.orch-row-del {
+  flex: none;
+  border: 0;
+  background: transparent;
+  padding: 3px;
+  border-radius: 5px;
+  color: #5e5e69;
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 0.12s, color 0.12s;
+}
+
+.orch-row:hover .orch-row-del,
+.orch-row-del:focus-visible {
+  opacity: 1;
+}
+
+.orch-row-del:hover {
+  color: #f87171;
+}
+
+/* Search inline */
+.orch-search-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--orch-edge);
+  background: transparent;
+}
+
+.orch-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: #f4f4f6;
+  font-size: 12px;
+}
+
+/* Flat footer */
+.orch-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px;
+  background: #09090c;
+  border-top: 1px solid var(--orch-edge);
+  flex: none;
+}
+
+.orch-foot-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #82828e;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.12s, background 0.12s;
+}
+
+.orch-foot-btn:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.orch-foot-btn.is-green {
+  color: #6ee7b7;
+}
+
+.orch-foot-btn.is-sky {
+  color: #7dd3fc;
+}
+
+.orch-foot-btn.is-amber {
+  color: #fcd34d;
+}
+
+@media (max-width: 620px) {
+  dialog.orch-picker {
+    inset: 0;
+    margin: auto;
+    width: calc(100vw - 16px);
+  }
+  .orch-grid {
+    flex-direction: column;
+    max-height: 74dvh;
+  }
+  .orch-modes {
+    width: 100%;
+    border-right: 0;
+    border-bottom: 1px solid var(--orch-edge);
+    max-height: 140px;
+  }
+  .orch-mode-btn.is-active::before {
+    display: none;
+  }
+}

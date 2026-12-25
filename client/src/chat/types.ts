@@ -71,6 +71,7 @@ export type Message = {
   attachments?: { name: string; kind: "image" | "text"; previewUrl?: string }[];
   sources?: WebSource[];
   agentSteps?: AgentStep[];
+  followups?: { label: string; prompt: string }[];
   planWorkspace?: string;
   checkpointId?: string;
   checkpointWorkspace?: string;

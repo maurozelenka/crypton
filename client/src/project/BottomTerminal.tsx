@@ -50,6 +50,7 @@ const XTERM_THEME = {
 export function TerminalPane({
   tab,
   active,
+  selectionRef,
   onRegisterBuffer,
   onRegisterSender,
   onReady,
@@ -57,6 +58,7 @@ export function TerminalPane({
 }: {
   tab: TermTab;
   active: boolean;
+  selectionRef?: { current: (() => string) | null };
   onRegisterBuffer: (id: string, getter: (() => string) | null, clearer: (() => void) | null) => void;
   onRegisterSender?: (id: string, sender: ((data: string) => boolean) | null) => void;
   onReady?: (id: string) => void;
@@ -80,7 +82,7 @@ export function TerminalPane({
       fontFamily: "'Cascadia Code', 'JetBrains Mono', Consolas, monospace",
       fontSize: 12.5,
       lineHeight: 1.32,
-      scrollback: 4000,
+      scrollback: 10000,
       theme: XTERM_THEME,
       convertEol: false,
       allowProposedApi: true,
@@ -91,6 +93,7 @@ export function TerminalPane({
     term.loadAddon(links);
     term.open(el);
     termRef.current = term;
+    if (selectionRef) selectionRef.current = () => term.getSelection();
     fitRef.current = fit;
 
     try {
@@ -127,14 +130,29 @@ export function TerminalPane({
       onReadyRef.current?.(tab.id);
     };
 
+    let pendingWrite = "";
+    let writeRaf = 0;
+    const flushWrites = () => {
+      writeRaf = 0;
+      if (pendingWrite) {
+        const chunk = pendingWrite;
+        pendingWrite = "";
+        term.write(chunk);
+      }
+    };
+
     ws.onmessage = (ev) => {
       if (typeof ev.data !== "string") return;
       if (ev.data.startsWith('{"type":"exit"}')) {
+        flushWrites();
         term.writeln("\r\n\x1b[90m[Shell exited]\x1b[0m");
         onChangedRef.current();
         return;
       }
-      term.write(ev.data);
+      pendingWrite += ev.data;
+      if (!writeRaf) {
+        writeRaf = requestAnimationFrame(flushWrites);
+      }
     };
 
     ws.onerror = () => {
@@ -201,13 +219,15 @@ export function TerminalPane({
       onRegisterBuffer(tab.id, null, null);
       onRegisterSender?.(tab.id, null);
       ro.disconnect();
+      if (writeRaf) cancelAnimationFrame(writeRaf);
       ws.close();
       term.dispose();
       wsRef.current = null;
+      if (selectionRef) selectionRef.current = null;
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [tab.id, tab.shell, tab.cwd, onRegisterBuffer, onRegisterSender]);
+  }, [tab.id, tab.shell, tab.cwd, selectionRef, onRegisterBuffer, onRegisterSender]);
 
   useEffect(() => {
     if (!active) return;

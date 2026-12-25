@@ -1,0 +1,128 @@
+.security-review {
+  overflow-wrap: anywhere;
+  color: #eee;
+}
+.security-review > :first-child strong {
+  font-size: 17px;
+  letter-spacing: -0.03em;
+}
+.security-review .security-line {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+}
+.security-review .security-line select {
+  width: auto;
+}
+.security-review .security-line > label {
+  flex: 1;
+}
+.security-review .security-line button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.security-review > .security-line,
+.security-review form > * {
+  margin-block: 12px;
+}
+.security-review select option {
+  background: #151518;
+}
+.work-panel .security-review label {
+  display: grid;
+  gap: 7px;
+  color: #bbb;
+}
+.work-panel .security-review :is(.scope, .finding) {
+  display: grid;
+  width: 100%;
+  text-align: left;
+  white-space: normal;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  border-bottom: 1px solid #ffffff19;
+  padding: 14px 4px;
+  gap: 6px;
+  font-size: 13px;
+}
+.work-panel .security-review :is(.scope, .finding):hover {
+  background: #ffffff08;
+}
+.security-review .finding > span {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.security-review small {
+  color: #a0a0aa;
+  font-size: 12px;
+}
+.security-review [data-severity] {
+  font-size: 12px;
+  color: #aaa;
+}
+.security-review [data-severity="Medium"] {
+  color: #efbd76;
+}
+.security-review :is([data-severity="High"], [data-severity="Critical"]) {
+  color: #ff766e;
+}
+.security-review details {
+  border-bottom: 1px solid #ffffff19;
+  padding: 12px 0;
+}
+.security-review summary {
+  cursor: pointer;
+  font-size: 13px;
+}
+.security-review summary::marker {
+  color: #ff655b;
+}
+.security-review pre {
+  white-space: pre-wrap;
+  color: #ddd;
+  font-size: 12px;
+}
+.security-review > label {
+  margin: 14px 0;
+}
+.security-review .security-line {
+  flex-wrap: wrap;
+}
+.security-review .security-line > input[type="search"] {
+  flex: 1;
+  min-width: 120px;
+}
+.security-review .review-plan progress {
+  width: 100%;
+  height: 4px;
+  accent-color: #ff594e;
+  margin: 12px 0;
+}
+.security-review .review-plan form input {
+  flex: 1;
+  min-width: 90px;
+}
+.security-review .review-plan button[aria-pressed] {
+  flex: 1;
+  text-align: left;
+  background: transparent;
+  border: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.security-review .review-plan button[aria-pressed="true"] {
+  text-decoration: line-through;
+  color: #999;
+}
+.security-review .review-plan small {
+  display: block;
+  margin-top: 10px;
+}
+.security-review .review-plan summary {
+  font-weight: 600;
+}
