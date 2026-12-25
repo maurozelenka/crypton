@@ -62,6 +62,7 @@ type orchestratorRequest struct {
 	IsolateWorktrees bool                    `json:"isolateWorktrees"`
 	AutoVerify       bool                    `json:"autoVerify"`
 	MaxRounds        int                     `json:"maxRounds,omitempty"`
+	TimeoutSecs      int                     `json:"timeoutSecs,omitempty"`
 	ApprovalMode     string                  `json:"approvalMode,omitempty"`
 	NumCtx           int                     `json:"numCtx,omitempty"`
 	System           string                  `json:"system,omitempty"`
@@ -99,6 +100,15 @@ type orchestratorWorkerOutcome struct {
 	FailoverFrom string                `json:"failoverFrom,omitempty"`
 	Winner       bool                  `json:"winner,omitempty"`
 	Applied      bool                  `json:"applied,omitempty"`
+	Score        int                   `json:"score,omitempty"`
+}
+
+type orchestratorConsensus struct {
+	AgreementPct int            `json:"agreementPct"`
+	Scores       map[string]int `json:"scores"`
+	WinnerID     string         `json:"winnerId,omitempty"`
+	Agreements   []string       `json:"agreements,omitempty"`
+	Conflicts    []string       `json:"conflicts,omitempty"`
 }
 
 type orchestratorBoardMessage struct {
@@ -128,6 +138,7 @@ type orchestratorRunRecord struct {
 	Synthesis        string                      `json:"synthesis"`
 	WinnerID         string                      `json:"winnerId,omitempty"`
 	AppliedWorkerID  string                      `json:"appliedWorkerId,omitempty"`
+	Consensus        *orchestratorConsensus      `json:"consensus,omitempty"`
 	Error            string                      `json:"error,omitempty"`
 }
 
@@ -691,7 +702,7 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 		req.Mode = "orchestrator"
 	}
 	switch req.Mode {
-	case "orchestrator", "cross_review", "race", "autopilot":
+	case "orchestrator", "cross_review", "race", "council", "autopilot":
 	default:
 		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Unsupported mode: " + req.Mode})
 		return
@@ -733,6 +744,16 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 	runID := fmt.Sprintf("run-%d", time.Now().UnixNano()/1e6)
 	started := time.Now()
 	runCtx, cancel := context.WithCancel(r.Context())
+	if req.TimeoutSecs > 0 {
+		secs := req.TimeoutSecs
+		if secs < 15 {
+			secs = 15
+		}
+		if secs > 600 {
+			secs = 600
+		}
+		runCtx, cancel = context.WithTimeout(r.Context(), time.Duration(secs)*time.Second)
+	}
 	defer cancel()
 
 	record := orchestratorRunRecord{
@@ -1033,6 +1054,186 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 			sendEvent(map[string]any{"orchestrator_event": "synthesis_delta", "delta": synthesis})
 		}
 
+	case "council":
+		// Phase 1: blind parallel drafts so no model anchors on another's answer.
+		results := make([]orchestratorWorkerOutcome, len(req.Workers))
+		var wg sync.WaitGroup
+		for i, spec := range req.Workers {
+			wg.Add(1)
+			go func(idx int, sp orchestratorModelSpec) {
+				defer wg.Done()
+				task := orchestratorSubtask{
+					ID:       fmt.Sprintf("council-%d", idx+1),
+					Title:    "Blind draft " + string(rune('A'+idx)),
+					Role:     "juror",
+					Prompt:   prompt,
+					WorkerID: sp.ID,
+				}
+				results[idx] = runOneWorker(task, sp, "plan", false, 1)
+			}(i, spec)
+		}
+		wg.Wait()
+
+		// Collect successful blind candidates labeled Candidate A, B, C...
+		type candRef struct {
+			label    string
+			workerID string
+			output   string
+		}
+		cands := make([]candRef, 0, len(results))
+		for _, res := range results {
+			if res.Status == "done" && strings.TrimSpace(res.Output) != "" {
+				cands = append(cands, candRef{
+					label:    fmt.Sprintf("Candidate %c", 'A'+len(cands)),
+					workerID: res.WorkerID,
+					output:   res.Output,
+				})
+			}
+		}
+		if len(cands) == 0 {
+			finalErr = "all council members failed"
+			break
+		}
+
+		// Phase 2: anonymous peer voting & consensus scoring.
+		var ballotPrompt strings.Builder
+		ballotPrompt.WriteString("You are an impartial peer judge evaluating anonymized answers to the prompt below.\n")
+		ballotPrompt.WriteString("Reply ONLY with JSON in this exact shape:\n")
+		ballotPrompt.WriteString(`{"scores":{"Candidate A":8,"Candidate B":6},"agreements":["shared point"],"conflicts":["disagreement"]}`)
+		ballotPrompt.WriteString("\n\nOriginal prompt:\n" + prompt + "\n\nCandidates:\n")
+		for _, c := range cands {
+			fmt.Fprintf(&ballotPrompt, "\n### %s\n%s\n", c.label, headTailTrim(c.output, 2200, 800))
+		}
+		judges := req.Workers
+		if len(judges) == 0 {
+			judges = []orchestratorModelSpec{*req.Coordinator}
+		}
+		ballots := make([]councilBallot, len(judges))
+		var bwg sync.WaitGroup
+		for i, judge := range judges {
+			bwg.Add(1)
+			go func(idx int, j orchestratorModelSpec) {
+				defer bwg.Done()
+				raw, _, err := s.runOrchestratorAgentStep(runCtx, r, j, "plan", ws, "Return only valid JSON.", ballotPrompt.String(), req, nil, nil)
+				if err == nil {
+					ballots[idx] = parseCouncilBallot(raw)
+				}
+			}(i, judge)
+		}
+		bwg.Wait()
+
+		scoreSums := map[string]int{}
+		scoreCounts := map[string]int{}
+		agreements := []string{}
+		conflicts := []string{}
+		seenAgree := map[string]bool{}
+		seenConflict := map[string]bool{}
+		for _, b := range ballots {
+			for _, c := range cands {
+				if sc, ok := b.Scores[c.label]; ok {
+					scoreSums[c.workerID] += sc
+					scoreCounts[c.workerID]++
+				}
+			}
+			for _, a := range b.Agreements {
+				t := strings.TrimSpace(a)
+				if t != "" && !seenAgree[t] && len(agreements) < 5 {
+					seenAgree[t] = true
+					agreements = append(agreements, t)
+				}
+			}
+			for _, cf := range b.Conflicts {
+				t := strings.TrimSpace(cf)
+				if t != "" && !seenConflict[t] && len(conflicts) < 5 {
+					seenConflict[t] = true
+					conflicts = append(conflicts, t)
+				}
+			}
+		}
+		avgScores := map[string]int{}
+		minScore, maxScore := 10, 0
+		bestID := cands[0].workerID
+		bestScore := -1
+		for _, c := range cands {
+			avg := 7
+			if n := scoreCounts[c.workerID]; n > 0 {
+				avg = int(float64(scoreSums[c.workerID])/float64(n) + 0.5)
+			}
+			if avg < 0 {
+				avg = 0
+			}
+			if avg > 10 {
+				avg = 10
+			}
+			avgScores[c.workerID] = avg
+			if avg < minScore {
+				minScore = avg
+			}
+			if avg > maxScore {
+				maxScore = avg
+			}
+			if avg > bestScore {
+				bestScore = avg
+				bestID = c.workerID
+			}
+		}
+		spread := 0
+		if maxScore >= minScore {
+			spread = maxScore - minScore
+		}
+		agreementPct := 100 - spread*12
+		if agreementPct < 10 {
+			agreementPct = 10
+		}
+		if agreementPct > 100 {
+			agreementPct = 100
+		}
+		winnerID = bestID
+		for i := range results {
+			if sc, ok := avgScores[results[i].WorkerID]; ok {
+				results[i].Score = sc
+			}
+			if results[i].WorkerID == winnerID {
+				results[i].Winner = true
+			}
+			setWorker(results[i])
+		}
+		consensus := &orchestratorConsensus{
+			AgreementPct: agreementPct,
+			Scores:       avgScores,
+			WinnerID:     winnerID,
+			Agreements:   agreements,
+			Conflicts:    conflicts,
+		}
+		defaultOrchestrator.update(runID, func(rec *orchestratorRunRecord) {
+			rec.Consensus = consensus
+		})
+		sendEvent(map[string]any{"orchestrator_event": "consensus", "consensus": consensus})
+		addBoard(req.Coordinator.displayName(), "council", "verdict", fmt.Sprintf("Blind council consensus: %d%% agreement (winner: %s, score %d/10).", agreementPct, winnerID, bestScore))
+
+		// Phase 3: Coordinator synthesis resolving agreements & conflicts.
+		var synthPrompt strings.Builder
+		synthPrompt.WriteString("Synthesize the final answer using the blind council outputs and peer scores below. Highlight consensus and cleanly resolve any conflicts.\n\nOriginal request:\n" + prompt + "\n")
+		for _, res := range results {
+			if res.Status == "done" {
+				fmt.Fprintf(&synthPrompt, "\n--- %s (score=%d/10) ---\n%s\n", res.Model.displayName(), res.Score, headTailTrim(res.Output, 2200, 1000))
+			}
+		}
+		synthText, _, synthErr := s.runOrchestratorAgentStep(runCtx, r, *req.Coordinator, "plan", ws, "You are the Council Chair synthesizing blind juror reports.", synthPrompt.String(), req, func(delta string) {
+			sendEvent(map[string]any{"orchestrator_event": "synthesis_delta", "delta": delta})
+		}, nil)
+		if synthErr != nil {
+			for _, c := range cands {
+				if c.workerID == winnerID {
+					synthesis = c.output
+					break
+				}
+			}
+		} else {
+			synthesis = synthText
+			addBoard(req.Coordinator.displayName(), "council", "synthesis", "Council synthesis complete.")
+		}
+
 	case "autopilot":
 		primary := req.Workers[0]
 		curPrompt := prompt
@@ -1260,7 +1461,132 @@ func (s *Server) handleAgentOrchestratePresets(w http.ResponseWriter, r *http.Re
 		{"id": "orchestrator", "label": "Orchestrator", "description": "Coordinator plans subtasks, workers run in parallel, coordinator synthesizes"},
 		{"id": "cross_review", "label": "Cross-Review", "description": "Author drafts, reviewer verifies with APPROVE/REVISE and auto-polish"},
 		{"id": "race", "label": "Race", "description": "Multiple models solve in parallel; compare diffs and apply the winner"},
+		{"id": "council", "label": "Blind Council", "description": "Anonymous parallel drafts scored by peer jury with consensus matrix"},
 		{"id": "autopilot", "label": "Autopilot", "description": "Edit, auto-verify, and self-heal loop with automatic model failover"},
 	}
 	sendJSON(w, http.StatusOK, map[string]any{"modes": modes, "ready": ready})
+}
+
+type councilBallot struct {
+	Scores     map[string]int `json:"scores"`
+	Agreements []string       `json:"agreements"`
+	Conflicts  []string       `json:"conflicts"`
+}
+
+var reJSONObjectBlock = regexp.MustCompile(`(?s)\{[\s\S]*\}`)
+
+func parseCouncilBallot(raw string) councilBallot {
+	var b councilBallot
+	match := reJSONObjectBlock.FindString(raw)
+	if match == "" {
+		return b
+	}
+	if err := repairAndUnmarshalJSON(match, &b); err != nil {
+		_ = json.Unmarshal([]byte(match), &b)
+	}
+	return b
+}
+
+func parseUnifiedDiffFiles(patch string) map[string][2]int {
+	files := map[string][2]int{}
+	cur := ""
+	for _, rawLine := range strings.Split(strings.ReplaceAll(patch, "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(rawLine, "diff --git ") {
+			parts := strings.Fields(rawLine)
+			if len(parts) >= 4 {
+				cur = strings.TrimPrefix(parts[3], "b/")
+				if _, ok := files[cur]; !ok {
+					files[cur] = [2]int{0, 0}
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(rawLine, "+++ b/") {
+			cur = strings.TrimSpace(strings.TrimPrefix(rawLine, "+++ b/"))
+			if _, ok := files[cur]; !ok {
+				files[cur] = [2]int{0, 0}
+			}
+			continue
+		}
+		if cur == "" || strings.HasPrefix(rawLine, "+++") || strings.HasPrefix(rawLine, "---") {
+			continue
+		}
+		if strings.HasPrefix(rawLine, "+") {
+			st := files[cur]
+			st[0]++
+			files[cur] = st
+		} else if strings.HasPrefix(rawLine, "-") {
+			st := files[cur]
+			st[1]++
+			files[cur] = st
+		}
+	}
+	return files
+}
+
+func (s *Server) handleAgentOrchestrateCompare(w http.ResponseWriter, r *http.Request) {
+	if !localRequest(r) {
+		sendJSON(w, http.StatusForbidden, map[string]string{"error": "Local requests only"})
+		return
+	}
+	if r.Method != http.MethodPost {
+		sendJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
+		return
+	}
+	var body struct {
+		RunID string `json:"runId"`
+	}
+	if err := readJSONBody(r, &body); err != nil || strings.TrimSpace(body.RunID) == "" {
+		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing runId"})
+		return
+	}
+	rec, ok := defaultOrchestrator.get(strings.TrimSpace(body.RunID))
+	if !ok {
+		sendJSON(w, http.StatusNotFound, map[string]string{"error": "Orchestrator run not found"})
+		return
+	}
+	type workerTouch struct {
+		WorkerID  string `json:"workerId"`
+		Label     string `json:"label"`
+		Additions int    `json:"additions"`
+		Deletions int    `json:"deletions"`
+	}
+	type fileOverlap struct {
+		Path     string        `json:"path"`
+		Workers  []workerTouch `json:"workers"`
+		Conflict bool          `json:"conflict"`
+	}
+	byFile := map[string][]workerTouch{}
+	for _, wk := range rec.Workers {
+		if strings.TrimSpace(wk.DiffPatch) == "" {
+			continue
+		}
+		touched := parseUnifiedDiffFiles(wk.DiffPatch)
+		for p, counts := range touched {
+			byFile[p] = append(byFile[p], workerTouch{
+				WorkerID:  wk.WorkerID,
+				Label:     wk.Model.displayName(),
+				Additions: counts[0],
+				Deletions: counts[1],
+			})
+		}
+	}
+	files := make([]fileOverlap, 0, len(byFile))
+	conflictCount := 0
+	for p, touches := range byFile {
+		conflict := len(touches) >= 2
+		if conflict {
+			conflictCount++
+		}
+		files = append(files, fileOverlap{
+			Path:     p,
+			Workers:  touches,
+			Conflict: conflict,
+		})
+	}
+	sendJSON(w, http.StatusOK, map[string]any{
+		"runId":         rec.RunID,
+		"files":         files,
+		"conflictCount": conflictCount,
+	})
 }

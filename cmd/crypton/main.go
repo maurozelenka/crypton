@@ -762,6 +762,7 @@ func main() {
 	mux.HandleFunc("/api/agent/orchestrate/runs", srv.handleAgentOrchestrateRuns)
 	mux.HandleFunc("/api/agent/orchestrate/cancel", srv.handleAgentOrchestrateCancel)
 	mux.HandleFunc("/api/agent/orchestrate/apply", srv.handleAgentOrchestrateApply)
+	mux.HandleFunc("/api/agent/orchestrate/compare", srv.handleAgentOrchestrateCompare)
 	mux.HandleFunc("/api/agent/orchestrate/presets", srv.handleAgentOrchestratePresets)
 	mux.HandleFunc("/api/agent/rules/custom", srv.handleAgentCustomRuleCRUD)
 	mux.HandleFunc("/api/agent/rules/test", srv.handleAgentCustomRuleTest)

@@ -325,9 +325,139 @@ func TestAutopilotFailoverAndPresetsEndpoint(t *testing.T) {
 	if presetRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 from presets, got %d", presetRec.Code)
 	}
-	for _, m := range []string{"single", "orchestrator", "cross_review", "race", "autopilot"} {
+	for _, m := range []string{"single", "orchestrator", "cross_review", "race", "council", "autopilot"} {
 		if !strings.Contains(presetRec.Body.String(), `"`+m+`"`) {
 			t.Fatalf("expected mode %q in presets response", m)
+		}
+	}
+}
+
+func TestCouncilModeBlindJuryAndConsensusMatrix(t *testing.T) {
+	mock := newMockOpenAISSEServer(t, func(model, prompt string) (int, string) {
+		if strings.Contains(prompt, "impartial peer judge") {
+			return 200, `{"scores":{"Candidate A":9,"Candidate B":7},"agreements":["Use parameterized queries"],"conflicts":["Strict vs permissive timeout"]}`
+		}
+		if strings.Contains(prompt, "Synthesize the final answer using the blind council outputs") {
+			return 200, "COUNCIL_SYNTHESIS_OK: Parameterized queries adopted."
+		}
+		if model == "juror-a" {
+			return 200, "Proposal A with strict timeout and parameterized queries."
+		}
+		return 200, "Proposal B with permissive timeout and parameterized queries."
+	})
+
+	srv := newTestOrchestratorServer()
+	payload := orchestratorRequest{
+		Mode:   "council",
+		Prompt: "Harden SQL query handler",
+		Coordinator: &orchestratorModelSpec{
+			ID: "chair", Label: "Chair", Provider: "openai", Model: "chair-m", BaseURL: mock.URL,
+		},
+		Workers: []orchestratorModelSpec{
+			{ID: "ja", Label: "Juror A", Provider: "openai", Model: "juror-a", BaseURL: mock.URL},
+			{ID: "jb", Label: "Juror B", Provider: "openai", Model: "juror-b", BaseURL: mock.URL},
+		},
+	}
+	raw, _ := json.Marshal(payload)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3005/api/agent/orchestrate", bytes.NewReader(raw))
+	req.RemoteAddr = "127.0.0.1:54321"
+	rec := httptest.NewRecorder()
+	srv.handleAgentOrchestrate(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	events := parseSSEEvents(t, rec.Body.String())
+	var gotConsensus bool
+	var synth string
+	for _, ev := range events {
+		if ev["orchestrator_event"] == "consensus" {
+			gotConsensus = true
+			cons, _ := ev["consensus"].(map[string]any)
+			if cons == nil {
+				t.Fatalf("missing consensus payload")
+			}
+			if pct, _ := cons["agreementPct"].(float64); pct <= 0 || pct > 100 {
+				t.Fatalf("unexpected agreementPct: %v", pct)
+			}
+			if winner, _ := cons["winnerId"].(string); winner != "ja" {
+				t.Fatalf("expected juror ja to win with score 9, got %q", winner)
+			}
+		}
+		if ev["orchestrator_event"] == "completed" {
+			if run, ok := ev["run"].(map[string]any); ok {
+				synth, _ = run["synthesis"].(string)
+			}
+		}
+	}
+	if !gotConsensus {
+		t.Fatalf("expected consensus SSE event")
+	}
+	if !strings.Contains(synth, "COUNCIL_SYNTHESIS_OK") {
+		t.Fatalf("expected council synthesis, got %q", synth)
+	}
+}
+
+func TestOrchestratorCompareDetectsCrossWorkerDiffConflicts(t *testing.T) {
+	srv := newTestOrchestratorServer()
+	runID := "cmp-test-1"
+	patchA := strings.Join([]string{
+		"diff --git a/shared.go b/shared.go",
+		"+++ b/shared.go",
+		"@@ -1,2 +1,2 @@",
+		"-old",
+		"+newA",
+		"diff --git a/onlyA.go b/onlyA.go",
+		"+++ b/onlyA.go",
+		"+lineA",
+	}, "\n")
+	patchB := strings.Join([]string{
+		"diff --git a/shared.go b/shared.go",
+		"+++ b/shared.go",
+		"@@ -1,2 +1,2 @@",
+		"-old",
+		"+newB",
+	}, "\n")
+
+	defaultOrchestrator.create(orchestratorRunRecord{
+		RunID:  runID,
+		Mode:   "race",
+		Status: "completed",
+		Workers: []orchestratorWorkerOutcome{
+			{WorkerID: "w1", Model: orchestratorModelSpec{Model: "model-a"}, DiffPatch: patchA},
+			{WorkerID: "w2", Model: orchestratorModelSpec{Model: "model-b"}, DiffPatch: patchB},
+		},
+	}, nil)
+
+	body, _ := json.Marshal(map[string]string{"runId": runID})
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3005/api/agent/orchestrate/compare", bytes.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:54321"
+	rec := httptest.NewRecorder()
+	srv.handleAgentOrchestrateCompare(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var res struct {
+		ConflictCount int `json:"conflictCount"`
+		Files         []struct {
+			Path     string `json:"path"`
+			Conflict bool   `json:"conflict"`
+			Workers  []any  `json:"workers"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("invalid json: %v", err)
+	}
+	if res.ConflictCount != 1 {
+		t.Fatalf("expected exactly 1 conflict (shared.go), got %d (%+v)", res.ConflictCount, res.Files)
+	}
+	for _, f := range res.Files {
+		if f.Path == "shared.go" && (!f.Conflict || len(f.Workers) != 2) {
+			t.Fatalf("expected shared.go conflict with 2 workers, got %+v", f)
+		}
+		if f.Path == "onlyA.go" && f.Conflict {
+			t.Fatalf("expected onlyA.go to have no conflict, got %+v", f)
 		}
 	}
 }
