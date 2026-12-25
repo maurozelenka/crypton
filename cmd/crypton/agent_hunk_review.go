@@ -221,6 +221,78 @@ func (s *Server) handleAgentDiffApplyHunks(w http.ResponseWriter, r *http.Reques
 	sendJSON(w, http.StatusOK, map[string]any{"ok": true, "appliedHunks": len(body.AcceptedIDs), "rejectedHunks": len(rejectedIDs), "dpoRecorded": dpoRecorded})
 }
 
+func buildRevisionPromptFromReviewNotes(workspace, patch string, notes map[string]string, rejectedIDs []string) (string, int) {
+	_, allHunks := parseUnifiedDiffHunks(patch)
+	rejectedSet := make(map[string]bool, len(rejectedIDs))
+	for _, id := range rejectedIDs {
+		rejectedSet[id] = true
+	}
+	var sb strings.Builder
+	sb.WriteString("Please revise your previous patch based on the following inline hunk review feedback:\n")
+	lessons := 0
+	itemCount := 0
+	for _, hk := range allHunks {
+		note := strings.TrimSpace(notes[hk.ID])
+		isRej := rejectedSet[hk.ID]
+		if note == "" && !isRej {
+			continue
+		}
+		itemCount++
+		status := "COMMENT"
+		if isRej {
+			status = "REJECTED"
+		}
+		fmt.Fprintf(&sb, "\n%d. [%s] `%s` (%s)\n", itemCount, status, hk.File, hk.Header)
+		if note != "" {
+			cleanNote := redactTrajectoryText(note)
+			fmt.Fprintf(&sb, "   - Reviewer feedback: %s\n", cleanNote)
+			if strings.TrimSpace(workspace) != "" {
+				defaultReflexionStore.upsert(workspace, reflexionLesson{
+					Pattern: "review:" + hk.File,
+					Mistake: fmt.Sprintf("Hunk %s %s rejected/flagged in review", hk.File, hk.Header),
+					FixRule: cleanNote,
+					Tags:    []string{"review", "preference"},
+				})
+				lessons++
+			}
+		} else {
+			sb.WriteString("   - Reviewer rejected this change. Revert or propose a safer minimal alternative.\n")
+		}
+	}
+	if itemCount == 0 {
+		return "", 0
+	}
+	sb.WriteString("\nKeep unaffected hunks intact and verify tests after editing.")
+	return sb.String(), lessons
+}
+
+func (s *Server) handleAgentDiffRevise(w http.ResponseWriter, r *http.Request) {
+	if !localRequest(r) {
+		sendJSON(w, http.StatusForbidden, map[string]string{"error": "Local requests only"})
+		return
+	}
+	if r.Method != http.MethodPost {
+		sendJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
+		return
+	}
+	var body struct {
+		Workspace   string            `json:"workspace"`
+		Patch       string            `json:"patch"`
+		Notes       map[string]string `json:"notes"`
+		RejectedIDs []string          `json:"rejectedIds"`
+	}
+	if err := readJSONBody(r, &body); err != nil || strings.TrimSpace(body.Patch) == "" {
+		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing patch"})
+		return
+	}
+	prompt, lessons := buildRevisionPromptFromReviewNotes(body.Workspace, body.Patch, body.Notes, body.RejectedIDs)
+	sendJSON(w, http.StatusOK, map[string]any{
+		"ok":              prompt != "",
+		"revisionPrompt":  prompt,
+		"lessonsRecorded": lessons,
+	})
+}
+
 func (s *Server) handleCheckpointSafetyCheck(w http.ResponseWriter, r *http.Request) {
 	if !localRequest(r) {
 		sendJSON(w, http.StatusForbidden, map[string]string{"error": "Local requests only"})

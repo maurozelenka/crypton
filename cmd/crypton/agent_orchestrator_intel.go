@@ -65,6 +65,9 @@ func chooseOptimalTopology(prompt string, workerCount int, isGitRepo bool) orche
 	cascadeHits := matchAnyKeyword(lower, []string{
 		"cascade", "cascada", "fast first", "rápido primero", "rapido primero", "local primero", "escalate",
 	})
+	tddHits := matchAnyKeyword(lower, []string{
+		"tdd", "test-driven", "test driven", "red-green", "red green", "tests primero", "primero tests", "primero pruebas",
+	})
 
 	dedupe := func(lists ...[]string) []string {
 		seen := map[string]bool{}
@@ -83,6 +86,14 @@ func chooseOptimalTopology(prompt string, workerCount int, isGitRepo bool) orche
 		return out
 	}
 
+	if len(tddHits) > 0 {
+		return orchestratorRoutingDecision{
+			ChosenMode: "tdd",
+			Confidence: 91,
+			Reason:     "Test-driven workflow requested: TDD runs failing RED tests first, implements minimal GREEN code, then refactors safely.",
+			Signals:    dedupe(tddHits),
+		}
+	}
 	if len(forgeHits) > 0 {
 		return orchestratorRoutingDecision{
 			ChosenMode: "best_of_n",
@@ -479,4 +490,119 @@ func (s *Server) handleAgentOrchestrateFork(w http.ResponseWriter, r *http.Reque
 	updated, _ := defaultOrchestrator.get(rec.RunID)
 	defaultOrchestrator.persist(updated)
 	sendJSON(w, http.StatusOK, map[string]any{"ok": true, "worker": forked, "run": updated})
+}
+
+type smartTeamRecommendation struct {
+	Routing           orchestratorRoutingDecision `json:"routing"`
+	Coordinator       orchestratorModelSpec       `json:"coordinator"`
+	Reviewer          *orchestratorModelSpec      `json:"reviewer,omitempty"`
+	Workers           []orchestratorModelSpec     `json:"workers"`
+	EstimatedLocalPct int                         `json:"estimatedLocalPct"`
+	Reason            string                      `json:"reason"`
+}
+
+func recommendOptimalTeam(prompt, workspace string, ready []orchestratorModelSpec, preferLocalWorkers bool) smartTeamRecommendation {
+	dec := chooseOptimalTopology(prompt, len(ready), strings.TrimSpace(workspace) != "")
+	if len(ready) == 0 {
+		return smartTeamRecommendation{
+			Routing: dec,
+			Reason:  "No ready models supplied; add at least one model to assemble a team.",
+		}
+	}
+	lbRows := defaultLeaderboard.ranked(workspace)
+	scoreByKey := make(map[string]float64, len(lbRows))
+	for _, r := range lbRows {
+		scoreByKey[r.Key] = r.CompositeScore
+	}
+	sorted := make([]orchestratorModelSpec, len(ready))
+	copy(sorted, ready)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		ki := providerEndpointKey(sorted[i].normalizedProvider(), sorted[i].BaseURL, sorted[i].effectiveModel())
+		kj := providerEndpointKey(sorted[j].normalizedProvider(), sorted[j].BaseURL, sorted[j].effectiveModel())
+		return scoreByKey[ki] > scoreByKey[kj]
+	})
+
+	coord := sorted[0]
+	var reviewer *orchestratorModelSpec
+	var workers []orchestratorModelSpec
+	if len(sorted) > 1 {
+		revCopy := sorted[1]
+		reviewer = &revCopy
+	}
+	// When preferLocalWorkers is set, prefer open-weight/local models as workers to cut cloud spend.
+	var localPool, cloudPool []orchestratorModelSpec
+	for _, m := range sorted {
+		if isOpenWeightModel(m.normalizedProvider(), m.effectiveModel()) {
+			localPool = append(localPool, m)
+		} else {
+			cloudPool = append(cloudPool, m)
+		}
+	}
+	if preferLocalWorkers && len(localPool) > 0 {
+		if len(cloudPool) > 0 {
+			coord = cloudPool[0]
+		}
+		for _, m := range localPool {
+			if len(workers) >= 3 {
+				break
+			}
+			workers = append(workers, m)
+		}
+	} else {
+		for i, m := range sorted {
+			if i == 0 && len(sorted) > 1 {
+				continue
+			}
+			workers = append(workers, m)
+			if len(workers) >= 3 {
+				break
+			}
+		}
+	}
+	if len(workers) == 0 {
+		workers = append(workers, coord)
+	}
+	localCount := 0
+	for _, w := range workers {
+		if isOpenWeightModel(w.normalizedProvider(), w.effectiveModel()) {
+			localCount++
+		}
+	}
+	localPct := 0
+	if len(workers) > 0 {
+		localPct = (localCount * 100) / len(workers)
+	}
+	reason := fmt.Sprintf("Selected %s (%d%% confidence) with top-ranked %s coordinating %d worker(s) (%d%% local/open-weight).",
+		dec.ChosenMode, dec.Confidence, coord.displayName(), len(workers), localPct)
+	return smartTeamRecommendation{
+		Routing:           dec,
+		Coordinator:       coord,
+		Reviewer:          reviewer,
+		Workers:           workers,
+		EstimatedLocalPct: localPct,
+		Reason:            reason,
+	}
+}
+
+func (s *Server) handleAgentOrchestrateRecommendTeam(w http.ResponseWriter, r *http.Request) {
+	if !localRequest(r) {
+		sendJSON(w, http.StatusForbidden, map[string]string{"error": "Local requests only"})
+		return
+	}
+	if r.Method != http.MethodPost {
+		sendJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
+		return
+	}
+	var body struct {
+		Prompt             string                  `json:"prompt"`
+		Workspace          string                  `json:"workspace"`
+		Ready              []orchestratorModelSpec `json:"ready"`
+		PreferLocalWorkers bool                    `json:"preferLocalWorkers"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON body"})
+		return
+	}
+	rec := recommendOptimalTeam(body.Prompt, body.Workspace, body.Ready, body.PreferLocalWorkers)
+	sendJSON(w, http.StatusOK, rec)
 }

@@ -1645,6 +1645,8 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				remoteSSHExecToolDef(),
 				remoteWorkspaceToolDef(),
 				semanticRecallToolDef(),
+				repoMapToolDef(),
+				preflightVerifyToolDef(),
 				fetchPRCommentsToolDef(),
 			)
 			allowed["spawn_subagent"] = true
@@ -1667,6 +1669,8 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			allowed["remote_ssh_exec"] = true
 			allowed["remote_workspace"] = true
 			allowed["semantic_recall"] = true
+			allowed["repo_map"] = true
+			allowed["preflight_verify"] = true
 			allowed["fetch_pr_comments"] = true
 			for i, gt := range defaultMCPGateway.listConnectedTools() {
 				if i >= 16 {
@@ -1737,6 +1741,11 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		}
 		if refs := idx.relevant(task, 10); refs != "" {
 			workspaceDynamicParts = append(workspaceDynamicParts, "Potentially related declarations and files:\n"+refs)
+		}
+		if len(idx.Files) >= 4 {
+			if rmap := s.renderRankedRepoMap(r.Context(), workspacePath, task, 1200); rmap != "" {
+				workspaceDynamicParts = append(workspaceDynamicParts, rmap)
+			}
 		}
 		if gitCtx := workspaceGitContext(r.Context(), workspacePath); gitCtx != "" {
 			workspaceDynamicParts = append(workspaceDynamicParts, gitCtx)
@@ -2976,6 +2985,34 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 					topKF, _ := call.Function.Arguments["top_k"].(float64)
 					hits := s.semanticSearchWorkspace(r.Context(), workspacePath, q, int(topKF))
 					b, _ := json.MarshalIndent(hits, "", "  ")
+					msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: string(b)}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "repo_map":
+				if allowed["repo_map"] {
+					q, _ := call.Function.Arguments["query"].(string)
+					maxCF, _ := call.Function.Arguments["max_chars"].(float64)
+					rmap := s.renderRankedRepoMap(r.Context(), workspacePath, q, int(maxCF))
+					if rmap == "" {
+						rmap = "No code symbols indexed yet."
+					}
+					msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: rmap}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "preflight_verify":
+				if allowed["preflight_verify"] {
+					var files []string
+					if raw, ok := call.Function.Arguments["files"].([]any); ok {
+						for _, item := range raw {
+							if s, ok := item.(string); ok {
+								files = append(files, s)
+							}
+						}
+					}
+					rep := runPreflightVerification(r.Context(), workspacePath, files)
+					b, _ := json.MarshalIndent(rep, "", "  ")
 					msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: string(b)}
 				} else {
 					msg = run.call(r.Context(), call)

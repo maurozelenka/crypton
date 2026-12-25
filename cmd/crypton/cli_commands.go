@@ -4,18 +4,45 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"runtime"
 	"strings"
 )
 
+type doctorCheckItem struct {
+	Name        string `json:"name"`
+	Installed   bool   `json:"installed"`
+	Path        string `json:"path,omitempty"`
+	Optional    bool   `json:"optional,omitempty"`
+	InstallHint string `json:"installHint,omitempty"`
+}
+
 func buildDoctorReport() map[string]any {
 	totalGB, freeGB := detectMemoryGB()
 	gpuName, vramGB := detectGPU()
-	_, gitErr := exec.LookPath("git")
-	_, goErr := exec.LookPath("go")
-	_, nodeErr := exec.LookPath("node")
+	checkBin := func(name string, optional bool, hint string) doctorCheckItem {
+		p, err := exec.LookPath(name)
+		return doctorCheckItem{Name: name, Installed: err == nil, Path: p, Optional: optional, InstallHint: hint}
+	}
+	browserBin := findHeadlessBrowserBinary()
+	checks := []doctorCheckItem{
+		checkBin("git", false, "winget install Git.Git"),
+		checkBin("go", false, "winget install GoLang.Go"),
+		checkBin("node", false, "winget install OpenJS.NodeJS.LTS"),
+		checkBin("python", true, "winget install Python.Python.3.12"),
+		checkBin("ssh", true, "Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0"),
+		checkBin("ollama", true, "winget install Ollama.Ollama"),
+		checkBin("gopls", true, "go install golang.org/x/tools/gopls@latest"),
+		checkBin("typescript-language-server", true, "npm i -g typescript-language-server typescript"),
+		checkBin("pyright-langserver", true, "npm i -g pyright"),
+		{Name: "headless-browser", Installed: browserBin != "", Path: browserBin, Optional: true, InstallHint: "Install Microsoft Edge or Google Chrome"},
+	}
+	byName := map[string]bool{}
+	for _, c := range checks {
+		byName[c.Name] = c.Installed
+	}
 	return map[string]any{
 		"os":            runtime.GOOS + "/" + runtime.GOARCH,
 		"ramTotalGB":    totalGB,
@@ -24,11 +51,24 @@ func buildDoctorReport() map[string]any {
 		"vramTotalGB":   vramGB,
 		"vramFreeGB":    detectFreeVRAMGB(),
 		"secretBackend": platformSecretBackend(),
-		"gitInstalled":  gitErr == nil,
-		"goInstalled":   goErr == nil,
-		"nodeInstalled": nodeErr == nil,
+		"gitInstalled":  byName["git"],
+		"goInstalled":   byName["go"],
+		"nodeInstalled": byName["node"],
 		"cliProviders":  len(cliProviderCatalog()),
+		"checks":        checks,
 	}
+}
+
+func (s *Server) handleSystemDoctor(w http.ResponseWriter, r *http.Request) {
+	if !localRequest(r) {
+		sendJSON(w, http.StatusForbidden, map[string]string{"error": "Local requests only"})
+		return
+	}
+	if r.Method != http.MethodGet {
+		sendJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
+		return
+	}
+	sendJSON(w, http.StatusOK, buildDoctorReport())
 }
 
 // maybeRunCLISubcommand handles headless CLI commands before starting the GUI server.
