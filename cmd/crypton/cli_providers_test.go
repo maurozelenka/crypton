@@ -291,4 +291,51 @@ func TestParseAntigravityToolInfoAndFullCommand(t *testing.T) {
 	if evt == nil || evt["agent_event"] != "tool_result" || evt["tool"] != "edit_file" || evt["target"] != "src/a.ts, src/b.ts" {
 		t.Fatalf("codex file_change mismatch: %v", evt)
 	}
+
+	// Snake_case antigravity-cli tool_info fields and structured stdout/stderr/exit_code output
+	snakeCmdLine := `{"event":"step_update","step_update":{"step_index":7,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"parameters":{"command_line":"typst compile hola.typ"},"output":{"stdout":"compiled ok\n","stderr":"warn line\n","exit_code":0}}}}`
+	_, _, evt, _ = parseCLIStreamLine("antigravity-cli", snakeCmdLine)
+	if evt == nil || evt["target"] != "typst compile hola.typ" {
+		t.Fatalf("snake_case command_line mismatch: %v", evt)
+	}
+	outStr, _ := evt["output"].(string)
+	if !strings.Contains(outStr, "compiled ok") || !strings.Contains(outStr, "warn line") || !strings.Contains(outStr, "Command exited with code 0") {
+		t.Fatalf("expected formatted stdout/stderr/exit_code, got %q", outStr)
+	}
+
+	snakeFileLine := `{"event":"step_update","step_update":{"step_index":8,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"parameters":{"target_file":"C:\\repo\\notes.md","code_content":"# Hi\n"}}}}`
+	_, _, evt, _ = parseCLIStreamLine("antigravity-cli", snakeFileLine)
+	if evt == nil || evt["target"] != `C:\repo\notes.md` || !strings.Contains(evt["args"].(string), "code_content") {
+		t.Fatalf("snake_case target_file mismatch: %v", evt)
+	}
+}
+
+func TestHandleStaticAPI404(t *testing.T) {
+	srv := &Server{}
+	req := httptest.NewRequest(http.MethodPost, "/api/nonexistent", nil)
+	rec := httptest.NewRecorder()
+	srv.handleStatic(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown POST /api/*, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHealthIncludesBuildMeta(t *testing.T) {
+	srv := &Server{}
+	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	rec := httptest.NewRecorder()
+	srv.handleHealth(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("invalid health json: %v", err)
+	}
+	if _, ok := payload["pid"]; !ok {
+		t.Fatalf("expected pid in /api/health, got %v", payload)
+	}
+	if _, ok := payload["exeModTime"]; !ok {
+		t.Fatalf("expected exeModTime in /api/health, got %v", payload)
+	}
 }

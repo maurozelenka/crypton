@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useState } from "react";
 import {
   Check,
+  CheckCircle2,
   ChevronRight,
   Copy,
   FileCode,
@@ -12,6 +13,7 @@ import {
   RotateCcw,
   Sparkles,
   Terminal,
+  XCircle,
 } from "lucide-react";
 import type { AgentStep } from "@/chat/types";
 import LatticeLoader from "@/components/LatticeLoader";
@@ -211,24 +213,32 @@ function toolVerb(name: string): string {
 
 const TARGET_PRIORITY = [
   "commandline",
+  "command_line",
   "command",
   "cmd",
   "path",
   "file_path",
   "filepath",
   "targetfile",
+  "target_file",
   "absolutepath",
+  "absolute_path",
   "filename",
+  "file_name",
   "notebook_path",
   "url",
   "query",
   "pattern",
   "searchpath",
+  "search_path",
   "directorypath",
+  "directory_path",
   "searchdirectory",
+  "search_directory",
   "cwd",
   "role",
   "toolsummary",
+  "tool_summary",
 ];
 
 const NESTED_ARG_KEYS = [
@@ -394,7 +404,7 @@ function parseStepMeta(step: AgentStep): StepMeta {
   const rootLower = rootObj ? toLowerMap(rootObj) : {};
 
   let subtitle = "";
-  for (const key of ["toolsummary", "description"]) {
+  for (const key of ["toolsummary", "tool_summary", "description"]) {
     const v = lower[key] ?? rootLower[key];
     if (typeof v === "string" && v.trim() && v.trim() !== fullTarget) {
       subtitle = v.trim();
@@ -430,11 +440,11 @@ function parseStepMeta(step: AgentStep): StepMeta {
         if (!em) continue;
         const el = toLowerMap(em);
         pairs.push({
-          oldText: typeof (el["target"] ?? el["old_string"] ?? el["old_str"] ?? el["targetcontent"]) === "string"
-            ? String(el["target"] ?? el["old_string"] ?? el["old_str"] ?? el["targetcontent"])
+          oldText: typeof (el["target"] ?? el["target_content"] ?? el["old_string"] ?? el["old_str"] ?? el["targetcontent"]) === "string"
+            ? String(el["target"] ?? el["target_content"] ?? el["old_string"] ?? el["old_str"] ?? el["targetcontent"])
             : undefined,
-          newText: typeof (el["replacement"] ?? el["new_string"] ?? el["new_str"] ?? el["replacementcontent"]) === "string"
-            ? String(el["replacement"] ?? el["new_string"] ?? el["new_str"] ?? el["replacementcontent"])
+          newText: typeof (el["replacement"] ?? el["replacement_content"] ?? el["new_string"] ?? el["new_str"] ?? el["replacementcontent"]) === "string"
+            ? String(el["replacement"] ?? el["replacement_content"] ?? el["new_string"] ?? el["new_str"] ?? el["replacementcontent"])
             : undefined,
         });
       }
@@ -444,8 +454,8 @@ function parseStepMeta(step: AgentStep): StepMeta {
         diffStats = synth.stats;
       }
     } else {
-      const oldVal = lower["target"] ?? lower["old_string"] ?? lower["old_str"] ?? lower["targetcontent"];
-      const newVal = lower["replacement"] ?? lower["new_string"] ?? lower["new_str"] ?? lower["replacementcontent"];
+      const oldVal = lower["target"] ?? lower["target_content"] ?? lower["old_string"] ?? lower["old_str"] ?? lower["targetcontent"];
+      const newVal = lower["replacement"] ?? lower["replacement_content"] ?? lower["new_string"] ?? lower["new_str"] ?? lower["replacementcontent"];
       if (typeof oldVal === "string" || typeof newVal === "string") {
         const synth = buildSynthesizedDiff([
           {
@@ -458,7 +468,7 @@ function parseStepMeta(step: AgentStep): StepMeta {
           diffStats = synth.stats;
         }
       } else {
-        const contentVal = lower["content"] ?? lower["codecontent"];
+        const contentVal = lower["content"] ?? lower["codecontent"] ?? lower["code_content"];
         if (typeof contentVal === "string" && contentVal.length > 0) {
           const synth = buildSynthesizedDiff([{ newText: contentVal }]);
           if (synth) {
@@ -852,6 +862,16 @@ const Step = memo(function Step({
           </span>
         )}
 
+        {hasDetails && (meta.diffText || step.output) && (
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            className="shrink-0 rounded bg-white/[0.045] px-1.5 py-0.5 font-mono text-[9.5px] text-zinc-400 transition-colors hover:bg-white/[0.09] hover:text-zinc-100 cursor-pointer"
+          >
+            {expanded ? "Hide" : meta.diffText && !command ? "Diff" : "Output"}
+          </button>
+        )}
+
         <span className="flex-1" />
 
         {label && (
@@ -1063,21 +1083,25 @@ export const AgentActivity = memo(function AgentActivity({
         className="group/hdr flex w-full items-center gap-2 rounded-md py-1 text-left text-[12px] text-zinc-300 transition-colors hover:text-white cursor-pointer"
       >
         <span className="flex w-3.5 shrink-0 items-center justify-center">
-          <LatticeLoader
-            status={live ? "working" : anyFailed ? "error" : "done"}
-            pattern="orbit"
-            grid={3}
-            shape="round"
-            cellSize={3}
-            gap={1.2}
-            color="var(--accent, #ff5b50)"
-            doneColor="#34d399"
-            errorColor="#f87171"
-            idleOpacity={0.2}
-            glow={live}
-            hideLabel
-            showTimer={false}
-          />
+          {live ? (
+            <LatticeLoader
+              status="working"
+              pattern="orbit"
+              grid={3}
+              shape="round"
+              cellSize={3}
+              gap={1.2}
+              color="#e4e4e7"
+              idleOpacity={0.22}
+              glow
+              hideLabel
+              showTimer={false}
+            />
+          ) : anyFailed ? (
+            <XCircle size={14} className="text-red-400" strokeWidth={2} />
+          ) : (
+            <CheckCircle2 size={14} className="text-emerald-400" strokeWidth={2} />
+          )}
         </span>
         <span className="min-w-0 truncate font-medium">
           {live ? <TextShimmer>{headerTitle}</TextShimmer> : headerTitle}

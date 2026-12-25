@@ -299,24 +299,32 @@ func extractCLIToolTarget(args map[string]any) string {
 	}
 	priority := []string{
 		"commandline",
+		"command_line",
 		"command",
 		"cmd",
 		"path",
 		"file_path",
 		"filepath",
 		"targetfile",
+		"target_file",
 		"absolutepath",
+		"absolute_path",
 		"filename",
+		"file_name",
 		"notebook_path",
 		"url",
 		"query",
 		"pattern",
 		"searchpath",
+		"search_path",
 		"directorypath",
+		"directory_path",
 		"searchdirectory",
+		"search_directory",
 		"cwd",
 		"role",
 		"toolsummary",
+		"tool_summary",
 	}
 	for _, key := range priority {
 		if v, ok := lowerMap[key].(string); ok {
@@ -818,6 +826,46 @@ func extractCLISessionID(provider, line string) string {
 	return ""
 }
 
+func formatCLIToolOutput(v any) string {
+	switch val := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return val
+	case map[string]any:
+		var parts []string
+		if s, ok := val["stdout"].(string); ok && strings.TrimSpace(s) != "" {
+			parts = append(parts, strings.TrimRight(s, "\r\n"))
+		}
+		if s, ok := val["stderr"].(string); ok && strings.TrimSpace(s) != "" {
+			parts = append(parts, "stderr:\n"+strings.TrimRight(s, "\r\n"))
+		}
+		if len(parts) == 0 {
+			for _, k := range []string{"output", "content", "result"} {
+				if s, ok := val[k].(string); ok && strings.TrimSpace(s) != "" {
+					parts = append(parts, strings.TrimRight(s, "\r\n"))
+					break
+				}
+			}
+		}
+		if ec, ok := val["exit_code"].(float64); ok {
+			parts = append(parts, fmt.Sprintf("Command exited with code %d", int(ec)))
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "\n")
+		}
+		if rawOut, err := json.Marshal(val); err == nil {
+			return string(rawOut)
+		}
+		return ""
+	default:
+		if rawOut, err := json.Marshal(val); err == nil {
+			return string(rawOut)
+		}
+		return ""
+	}
+}
+
 func parseCLIStreamLine(provider, line string) (content, thinking string, agentEvent map[string]any, isDone bool) {
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" {
@@ -892,7 +940,14 @@ func parseCLIStreamLine(provider, line string) (content, thinking string, agentE
 				for _, candidate := range []any{
 					su["output"],
 					toolInfo["output"],
+					toolInfo["stdout"],
+					toolInfo["stderr"],
+					toolInfo["response"],
+					toolInfo["content"],
 					toolInfo["result"],
+					su["stdout"],
+					su["stderr"],
+					su["response"],
 					su["result"],
 				} {
 					if candidate != nil {
@@ -907,17 +962,7 @@ func parseCLIStreamLine(provider, line string) (content, thinking string, agentE
 						}
 					}
 				}
-				out := ""
-				switch v := outVal.(type) {
-				case string:
-					out = v
-				case nil:
-					out = ""
-				default:
-					if rawOut, err := json.Marshal(v); err == nil {
-						out = string(rawOut)
-					}
-				}
+				out := formatCLIToolOutput(outVal)
 				if len(out) > 16000 {
 					out = out[:16000] + "\n... [truncated]"
 				}

@@ -92,6 +92,8 @@ export type SettingsPagesProps = {
   onChangeFontSize: (s: "compact" | "normal" | "large") => void;
   ambientMotion: boolean;
   onToggleAmbientMotion: (v: boolean) => void;
+  showSnowCap: boolean;
+  onToggleSnowCap: (v: boolean) => void;
   wallpaper: string;
   onChangeWallpaper: (dataUrl: string) => void;
   wallpaperOpacity: number;
@@ -361,6 +363,15 @@ function AppearancePage(p: SettingsPagesProps) {
         </div>
         <div className="setting-control">
           <Switch checked={p.ambientMotion} onChange={p.onToggleAmbientMotion} label="Ambient motion" />
+        </div>
+      </div>
+      <div className="setting-row">
+        <div>
+          <div className="setting-label">Composer snow effect</div>
+          <div className="setting-desc">Show the interactive snow cap above the prompt bar.</div>
+        </div>
+        <div className="setting-control">
+          <Switch checked={p.showSnowCap} onChange={p.onToggleSnowCap} label="Composer snow effect" />
         </div>
       </div>
 

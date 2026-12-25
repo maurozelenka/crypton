@@ -65,8 +65,10 @@ export function normalizeBrowserUrl(raw: string): string | null {
   if (!/^https?:\/\//i.test(candidate)) {
     if (/^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(\/|$)/i.test(candidate)) {
       candidate = "http://" + candidate;
-    } else {
+    } else if (!/\s/.test(candidate) && (/^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[:/]|$)/i.test(candidate) || /^[a-z0-9-]+:\d+(?:\/|$)/i.test(candidate))) {
       candidate = "https://" + candidate;
+    } else {
+      return `https://duckduckgo.com/?q=${encodeURIComponent(trimmed)}`;
     }
   }
   try {
@@ -91,6 +93,9 @@ function labelForUrl(url: string, explicitTitle?: string): string {
   if (explicitTitle?.trim()) return explicitTitle.trim();
   try {
     const u = new URL(url);
+    if (u.hostname.endsWith("duckduckgo.com") && u.searchParams.get("q")) {
+      return `Search: ${u.searchParams.get("q")}`.slice(0, 28);
+    }
     return u.host + (u.pathname && u.pathname !== "/" ? u.pathname.slice(0, 18) : "");
   } catch {
     return url.slice(0, 28) || "New Tab";
@@ -231,6 +236,12 @@ export default function WebPreviewPane({
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
+        if (resp.status === 404 || resp.status === 405) {
+          if (!opts?.quiet) {
+            setCdpError("Old Crypton backend process is still running — close old crypton.exe and reopen Crypton.");
+          }
+          return null;
+        }
         const data = (await resp.json().catch(() => null)) as CDPResponse | null;
         if (!data) {
           if (!opts?.quiet) setCdpError("Invalid browser response.");
@@ -697,7 +708,7 @@ export default function WebPreviewPane({
               setAddress(e.target.value);
               if (urlError) setUrlError("");
             }}
-            placeholder="https://github.com or http://127.0.0.1:5173"
+            placeholder="Search the web or enter URL (e.g. github.com, localhost:5173)"
             className="h-7 w-full rounded-full border border-white/[0.12] bg-black/55 px-3 font-mono text-[11.5px] text-zinc-100 outline-none placeholder:text-zinc-500 focus:border-white/30"
           />
         </form>

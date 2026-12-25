@@ -662,6 +662,12 @@ export default function App() {
   const [ambientMotion, setAmbientMotion] = useState<boolean>(
     () => localStorage.getItem("crypton.ambientMotion") !== "0",
   );
+  const [showSnowCap, setShowSnowCap] = useState<boolean>(
+    () => localStorage.getItem("crypton.showSnowCap") !== "0",
+  );
+  useEffect(() => {
+    try { localStorage.setItem("crypton.showSnowCap", showSnowCap ? "1" : "0"); } catch { /* ignore */ }
+  }, [showSnowCap]);
   const [voiceLang, setVoiceLang] = useState<string>(
     () => localStorage.getItem("crypton.voiceLang") || "",
   );
@@ -4229,7 +4235,7 @@ export default function App() {
                 />
               )}
               </div>
-              <div className="relative w-full">
+              <div className="relative z-30 w-full">
               {/* Animated crimson glow aura */}
               <div
                 aria-hidden="true"
@@ -4255,10 +4261,11 @@ export default function App() {
                 />
               </div>
 
-              <SnowCap block theme="dark" radius={22} className="w-full">
+              {(() => {
+                const composerBox = (
                 <div
                   className={cn(
-                    "relative isolate w-full rounded-[22px] border bg-[linear-gradient(180deg,var(--color-frame)_0%,var(--color-stage-2)_45%,var(--color-well)_100%)] px-4 pb-3 pt-3.5 transition-[border-color,box-shadow] duration-250",
+                    "relative w-full rounded-[22px] border bg-[linear-gradient(180deg,var(--color-frame)_0%,var(--color-stage-2)_45%,var(--color-well)_100%)] px-4 pb-3 pt-3.5 transition-[border-color,box-shadow] duration-250",
                     promptFocused || input.trim() || attachments.length > 0
                       ? "shadow-[0_24px_60px_-24px_rgba(0,0,0,0.95)]"
                       : "border-white/[0.1] shadow-[0_24px_60px_-24px_rgba(0,0,0,0.95)]",
@@ -5083,10 +5090,12 @@ export default function App() {
                           </div>
                         )}
 
-                        <button type="button" onClick={toggleCyber} aria-pressed={cyber}
-                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[12.5px] font-medium text-zinc-100 hover:bg-white/[0.07] cursor-pointer">
-                          <Shield className="size-4 text-red-400" /> {cyber ? "Leave Crypton Cyber" : "Crypton Cyber"}
-                        </button>
+                        {showCyberSuite && (
+                          <button type="button" onClick={toggleCyber} aria-pressed={cyber}
+                            className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[12.5px] font-medium text-zinc-100 hover:bg-white/[0.07] cursor-pointer">
+                            <Shield className="size-4 text-red-400" /> {cyber ? "Leave Crypton Cyber" : "Crypton Cyber"}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -5473,7 +5482,26 @@ export default function App() {
                   })()}
                 </div>
               </div>
-              </SnowCap>
+                );
+                return showSnowCap ? (
+                  <div className="group/snow relative w-full">
+                    <SnowCap block theme="dark" radius={22} className="w-full">
+                      {composerBox}
+                    </SnowCap>
+                    <button
+                      type="button"
+                      onClick={() => setShowSnowCap(false)}
+                      aria-label="Hide snow effect"
+                      title="Hide snow effect"
+                      className="absolute -top-2.5 right-3 z-20 flex size-5 items-center justify-center rounded-full border border-white/[0.15] bg-[#141418]/90 text-zinc-400 opacity-70 shadow-md transition-all hover:border-white/30 hover:bg-[#1e1e24] hover:text-white group-hover/snow:opacity-100 cursor-pointer"
+                    >
+                      <XIcon className="size-3" />
+                    </button>
+                  </div>
+                ) : (
+                  composerBox
+                );
+              })()}
               </div>
             </div>
           );
@@ -6248,6 +6276,7 @@ export default function App() {
           onResetDefaults={() => {
             setFontSize("normal");
             setAmbientMotion(true);
+            setShowSnowCap(true);
             setSoundOnDone(false);
             setDesktopNotifications(false);
             setInAppToasts(true);
@@ -6296,6 +6325,8 @@ export default function App() {
             onChangeFontSize: setFontSize,
             ambientMotion,
             onToggleAmbientMotion: setAmbientMotion,
+            showSnowCap,
+            onToggleSnowCap: setShowSnowCap,
             wallpaper,
             onChangeWallpaper: setWallpaper,
             wallpaperOpacity,

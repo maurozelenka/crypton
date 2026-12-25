@@ -628,6 +628,10 @@ func (s *Server) streamNDJSONAsSSE(w http.ResponseWriter, body io.Reader) {
 }
 
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		sendJSON(w, http.StatusNotFound, map[string]string{"error": "Unknown API endpoint"})
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		sendJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
 		return
@@ -916,6 +920,22 @@ func main() {
 	mux.HandleFunc("/api/agent/findings", srv.handleAgentFindings)
 	mux.HandleFunc("/api/agent/report", srv.handleAgentReport)
 	mux.HandleFunc("/api/agent", srv.handleAgent)
+	var httpServer *http.Server
+	mux.HandleFunc("/api/system/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		if !localRequest(r) {
+			sendJSON(w, http.StatusForbidden, map[string]string{"error": "Local requests only"})
+			return
+		}
+		if r.Method != http.MethodPost {
+			sendJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
+			return
+		}
+		sendJSON(w, http.StatusOK, map[string]any{"ok": true})
+		go func() {
+			time.Sleep(80 * time.Millisecond)
+			gracefulShutdown(httpServer, srv.engine)
+		}()
+	})
 	mux.HandleFunc("/api/chat", srv.handleChat)
 	mux.HandleFunc("/", srv.handleStatic)
 
@@ -927,11 +947,23 @@ func main() {
 	url := "http://" + bindHost + ":" + port
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		// Already running on this port: just open a fresh desktop window and exit cleanly.
-		if !skipOpen {
-			openDesktopWindow(url)
+		if tryReplaceStaleServer(bindHost, port) {
+			for attempt := 0; attempt < 12; attempt++ {
+				time.Sleep(200 * time.Millisecond)
+				if retryLn, rerr := net.Listen("tcp", addr); rerr == nil {
+					ln = retryLn
+					err = nil
+					break
+				}
+			}
 		}
-		return
+		if err != nil {
+			// Already running on this port: just open a fresh desktop window and exit cleanly.
+			if !skipOpen {
+				openDesktopWindow(url)
+			}
+			return
+		}
 	}
 
 	fmt.Printf("\n  Crypton Desktop (Go) -> %s\n", url)
@@ -947,7 +979,7 @@ func main() {
 		}()
 	}
 
-	httpServer := &http.Server{
+	httpServer = &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(r.URL.Path, "/api/") && !lanModeEnabled && !localRequest(r) {
 				http.Error(w, "Local requests only", http.StatusForbidden)
@@ -967,4 +999,39 @@ func main() {
 	if err := httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
+}
+
+func tryReplaceStaleServer(bindHost, port string) bool {
+	myMod := currentExeModTime()
+	if myMod == 0 {
+		return false
+	}
+	hc := &http.Client{Timeout: 800 * time.Millisecond}
+	resp, err := hc.Get("http://" + bindHost + ":" + port + "/api/health")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var health struct {
+		ExeModTime int64 `json:"exeModTime"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
+		return false
+	}
+	if health.ExeModTime == myMod {
+		return false
+	}
+	sReq, err := http.NewRequest(http.MethodPost, "http://"+bindHost+":"+port+"/api/system/shutdown", nil)
+	if err != nil {
+		return false
+	}
+	sResp, err := hc.Do(sReq)
+	if err != nil {
+		return false
+	}
+	_ = sResp.Body.Close()
+	return sResp.StatusCode == http.StatusOK
 }

@@ -1,6 +1,8 @@
 import { useEffect, useRef } from "react";
+import { motion, useReducedMotion } from "motion/react";
 import { Target, X, type LucideIcon } from "lucide-react";
 import type { ActiveGoalItem } from "@/components/WorkspaceActivityDock";
+import { SpringHighlight } from "@/components/ui/MotionPrimitives";
 import { cn } from "@/lib/utils";
 
 export type SlashCommandItem = {
@@ -34,6 +36,7 @@ export function SlashCommandPalette({
   onSelect,
 }: PaletteProps) {
   const rowRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const reduce = useReducedMotion();
 
   useEffect(() => {
     const el = rowRefs.current[activeIndex];
@@ -55,10 +58,13 @@ export function SlashCommandPalette({
   const cleanQ = query.replace(/^\/+/, "").trim();
 
   return (
-    <div
+    <motion.div
       role="listbox"
       aria-label="Slash shortcuts"
-      className="absolute bottom-full left-0 z-40 mb-2 w-[480px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-white/[0.09] bg-[#0b0b0f]/96 backdrop-blur-xl shadow-[0_24px_64px_-16px_rgba(0,0,0,0.95)]"
+      initial={reduce ? false : { opacity: 0, y: 6, scale: 0.985 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      transition={reduce ? { duration: 0 } : { type: "spring", stiffness: 520, damping: 36, mass: 0.7 }}
+      className="absolute bottom-full left-0 z-50 mb-2 w-[480px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-white/[0.1] bg-[#0b0b0f]/97 backdrop-blur-xl shadow-[0_24px_64px_-16px_rgba(0,0,0,0.96)]"
     >
       <div className="flex items-center justify-between border-b border-white/[0.06] px-3 py-1.5 text-[10.5px]">
         <div className="flex items-center gap-2 text-zinc-400">
@@ -98,25 +104,31 @@ export function SlashCommandPalette({
                   className={cn(
                     "relative flex w-full items-center gap-2.5 px-3 py-1.5 text-left transition-colors cursor-pointer",
                     isActive
-                      ? "bg-white/[0.06] text-white"
+                      ? "text-white"
                       : "text-zinc-300 hover:bg-white/[0.035]",
                   )}
                 >
                   {isActive && (
+                    <SpringHighlight
+                      layoutId="slash-palette-active"
+                      className="absolute inset-0 bg-white/[0.065]"
+                    />
+                  )}
+                  {isActive && (
                     <span
                       aria-hidden="true"
-                      className="absolute inset-y-1 left-0 w-[2px] rounded-full bg-[var(--accent,#ef4444)]"
+                      className="absolute inset-y-1 left-0 z-10 w-[2px] rounded-full bg-[var(--accent,#ef4444)]"
                     />
                   )}
                   <span
                     className={cn(
-                      "flex size-6 shrink-0 items-center justify-center rounded-md bg-white/[0.04]",
+                      "relative z-10 flex size-6 shrink-0 items-center justify-center rounded-md border border-white/[0.06] bg-white/[0.04]",
                       item.accent || (isActive ? "text-white" : "text-zinc-400"),
                     )}
                   >
                     <Icon size={13} strokeWidth={1.75} />
                   </span>
-                  <div className="min-w-0 flex-1">
+                  <div className="relative z-10 min-w-0 flex-1">
                     <div className="flex items-baseline gap-1.5">
                       <span className="font-mono text-[12px] font-medium text-zinc-100">
                         {item.cmd}
@@ -130,7 +142,7 @@ export function SlashCommandPalette({
                     <div className="truncate text-[11px] text-zinc-400">{item.desc}</div>
                   </div>
                   {item.badge && (
-                    <span className="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[9.5px] text-zinc-400">
+                    <span className="relative z-10 shrink-0 rounded border border-white/[0.06] bg-white/[0.05] px-1.5 py-0.5 font-mono text-[9.5px] text-zinc-400">
                       {item.badge}
                     </span>
                   )}
@@ -150,7 +162,7 @@ export function SlashCommandPalette({
           </span>
         )}
       </div>
-    </div>
+    </motion.div>
   );
 }
 
@@ -188,16 +200,20 @@ export function GoalComposerSheet({
   onClose,
 }: GoalSheetProps) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const reduce = useReducedMotion();
 
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
 
   return (
-    <div
+    <motion.div
       role="dialog"
       aria-label="Autonomous Goal & Judge"
-      className="absolute bottom-full left-0 right-0 z-40 mb-2 rounded-xl border border-white/[0.09] bg-[#0c0c11]/97 p-3 text-[12px] backdrop-blur-xl shadow-[0_24px_64px_-16px_rgba(0,0,0,0.95)]"
+      initial={reduce ? false : { opacity: 0, y: 6, scale: 0.985 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      transition={reduce ? { duration: 0 } : { type: "spring", stiffness: 520, damping: 36, mass: 0.7 }}
+      className="absolute bottom-full left-0 right-0 z-50 mb-2 rounded-xl border border-white/[0.1] bg-[#0c0c11]/98 p-3 text-[12px] backdrop-blur-xl shadow-[0_24px_64px_-16px_rgba(0,0,0,0.96)]"
     >
       <div className="mb-2.5 flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
@@ -324,6 +340,6 @@ export function GoalComposerSheet({
           </button>
         </div>
       </div>
-    </div>
+    </motion.div>
   );
 }

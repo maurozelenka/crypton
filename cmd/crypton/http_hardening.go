@@ -6,6 +6,7 @@ import (
 	"context"
 	"math"
 	"net/http"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -145,6 +146,18 @@ func writeStaticBytes(w http.ResponseWriter, r *http.Request, slashPath, ext, co
 	}
 }
 
+func currentExeModTime() int64 {
+	exe, err := os.Executable()
+	if err != nil {
+		return 0
+	}
+	info, err := os.Stat(exe)
+	if err != nil {
+		return 0
+	}
+	return info.ModTime().UnixNano()
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		sendJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
@@ -164,6 +177,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	sendJSON(w, http.StatusOK, map[string]any{
 		"ok":              true,
 		"version":         appVersion,
+		"pid":             os.Getpid(),
+		"exeModTime":      currentExeModTime(),
 		"uptimeSec":       int64(time.Since(serverStartedAt).Seconds()),
 		"goroutines":      runtime.NumGoroutine(),
 		"heapAllocMB":     heapMB,

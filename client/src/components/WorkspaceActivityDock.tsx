@@ -413,7 +413,8 @@ export default function WorkspaceActivityDock({
     }
   }, [hasRunningTasks, taskSourceKey]);
 
-  const showTasks = taskRows.length > 0 && (hasRunningTasks || dismissedKey !== taskSourceKey);
+  const hasIncompleteTodos = Boolean(todos?.some((t) => t.status !== "completed" && t.status !== "done"));
+  const showTasks = taskRows.length > 0 && (hasRunningTasks || hasIncompleteTodos) && dismissedKey !== taskSourceKey;
   const { totalAdd, totalDel } = useMemo(() => {
     let add = 0;
     let del = 0;
@@ -429,7 +430,7 @@ export default function WorkspaceActivityDock({
   if (!showTasks && !showGit && !showGoal) return null;
 
   return (
-    <div className="relative z-20 mb-4 flex flex-col gap-1.5">
+    <div className="relative z-10 mb-3 flex flex-col gap-1.5">
       {showGoal && activeGoal && (
         <div className="rounded-xl border border-white/[0.08] bg-[#0d0d11]/95 px-3.5 py-2 text-[12px] shadow-[0_8px_24px_-12px_rgba(0,0,0,0.9)]">
           <div className="flex items-center justify-between gap-2">
