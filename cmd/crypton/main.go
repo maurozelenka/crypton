@@ -684,6 +684,9 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
+	if handled, code := maybeRunCLISubcommand(os.Args[1:]); handled {
+		os.Exit(code)
+	}
 	noOpen := flag.Bool("no-open", false, "Do not automatically open the desktop app window")
 	allowLan := flag.Bool("lan", false, "Allow access from phones and devices on your local Wi-Fi network")
 	flag.Parse()
@@ -789,6 +792,21 @@ func main() {
 	mux.HandleFunc("/api/agent/compact/schedule", srv.handleAgentCompactSchedule)
 	mux.HandleFunc("/api/agent/compact/status", srv.handleAgentCompactStatus)
 	mux.HandleFunc("/api/agent/handoff", srv.handleAgentHandoff)
+	mux.HandleFunc("/api/secrets", srv.handleSecrets)
+	mux.HandleFunc("/api/mcp/gateway/servers", srv.handleMCPGatewayServers)
+	mux.HandleFunc("/api/mcp/gateway/connect", srv.handleMCPGatewayConnect)
+	mux.HandleFunc("/api/mcp/gateway/call", srv.handleMCPGatewayCall)
+	mux.HandleFunc("/api/mcp/gateway/oauth/start", srv.handleMCPGatewayOAuthStart)
+	mux.HandleFunc("/api/agent/recovery/pending", srv.handleAgentRecoveryPending)
+	mux.HandleFunc("/api/agent/recovery/resume", srv.handleAgentRecoveryResume)
+	mux.HandleFunc("/api/threads/search", srv.handleThreadsSearch)
+	mux.HandleFunc("/api/threads/import/discover", srv.handleThreadsImportDiscover)
+	mux.HandleFunc("/api/threads/import", srv.handleThreadsImport)
+	mux.HandleFunc("/api/agent/workflows", srv.handleAgentWorkflows)
+	mux.HandleFunc("/api/agent/workflows/run", srv.handleAgentWorkflowsRun)
+	mux.HandleFunc("/api/observability/metrics", srv.handleObservabilityMetrics)
+	mux.HandleFunc("/api/observability/traces", srv.handleObservabilityTraces)
+	mux.HandleFunc("/api/observability/otlp", srv.handleObservabilityOTLP)
 	mux.HandleFunc("/api/agent/rules/custom", srv.handleAgentCustomRuleCRUD)
 	mux.HandleFunc("/api/agent/rules/test", srv.handleAgentCustomRuleTest)
 	mux.HandleFunc("/api/agent/rules", srv.handleAgentRules)
