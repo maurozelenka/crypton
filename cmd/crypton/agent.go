@@ -1638,6 +1638,10 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				terminalSendToolDef(),
 				renderUIToolDef(),
 				fetchIssueToolDef(),
+				lspDiagnosticsToolDef(),
+				browserActionToolDef(),
+				remoteSSHExecToolDef(),
+				fetchPRCommentsToolDef(),
 			)
 			allowed["spawn_subagent"] = true
 			allowed["write_todos"] = true
@@ -1653,6 +1657,10 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			allowed["terminal_send"] = true
 			allowed["render_ui"] = true
 			allowed["fetch_issue"] = true
+			allowed["lsp_diagnostics"] = true
+			allowed["browser_action"] = true
+			allowed["remote_ssh_exec"] = true
+			allowed["fetch_pr_comments"] = true
 			for i, gt := range defaultMCPGateway.listConnectedTools() {
 				if i >= 16 {
 					break
@@ -1731,6 +1739,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		}
 		if refDigest := renderReflexionLessonsPromptDigest(workspacePath, task); refDigest != "" {
 			workspaceDynamicParts = append(workspaceDynamicParts, refDigest)
+		}
+		if isOpenWeightModel(body.Provider, body.Model) {
+			workspaceDynamicParts = append(workspaceDynamicParts, getOpenModelFamilyProfile(body.Model).SystemTip)
 		}
 		if body.Memory != "" {
 			workspaceDynamicParts = append(workspaceDynamicParts, "User-maintained project notes:\n"+body.Memory[:min(6000, len(body.Memory))])
@@ -2878,6 +2889,61 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				} else {
 					msg = run.call(r.Context(), call)
 				}
+			case "lsp_diagnostics":
+				if allowed["lsp_diagnostics"] {
+					p, _ := call.Function.Arguments["path"].(string)
+					diags, eng := diagnoseWorkspaceFile(r.Context(), workspacePath, p)
+					b, _ := json.MarshalIndent(map[string]any{"engine": eng, "path": p, "diagnostics": diags}, "", "  ")
+					msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: string(b)}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "browser_action":
+				if allowed["browser_action"] {
+					action, _ := call.Function.Arguments["action"].(string)
+					u, _ := call.Function.Arguments["url"].(string)
+					sel, _ := call.Function.Arguments["selector"].(string)
+					txt, _ := call.Function.Arguments["text"].(string)
+					expr, _ := call.Function.Arguments["expression"].(string)
+					res := defaultBrowserAgent.executeAction(r.Context(), browserActionRequest{
+						Action: action, URL: u, Selector: sel, Text: txt, Expression: expr,
+					})
+					b, _ := json.MarshalIndent(res, "", "  ")
+					msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: string(b)}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "remote_ssh_exec":
+				if allowed["remote_ssh_exec"] {
+					hostID, _ := call.Function.Arguments["host_id"].(string)
+					command, _ := call.Function.Arguments["command"].(string)
+					h, ok := defaultRemoteHosts.get(hostID)
+					if !ok {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: remote host not found: " + hostID}
+					} else if out, rerr := runRemoteSSHCommand(r.Context(), h, command); rerr != nil {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: " + rerr.Error()}
+					} else {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: out}
+					}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "fetch_pr_comments":
+				if allowed["fetch_pr_comments"] {
+					repo, _ := call.Function.Arguments["repo"].(string)
+					prNumF, _ := call.Function.Arguments["pr_number"].(float64)
+					sec, _ := call.Function.Arguments["secret"].(string)
+					base, _ := call.Function.Arguments["base_url"].(string)
+					comments, fixPrompt, perr := fetchPRReviewComments(r.Context(), repo, int(prNumF), base, sec)
+					if perr != nil {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: " + perr.Error()}
+					} else {
+						b, _ := json.MarshalIndent(map[string]any{"comments": comments, "fixPrompt": fixPrompt}, "", "  ")
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: string(b)}
+					}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
 			default:
 				if gwTool, ok := gatewayTools[call.Function.Name]; ok {
 					out, gerr := defaultMCPGateway.callTool(r.Context(), gwTool.ServerID, gwTool.Name, call.Function.Arguments)
@@ -2895,6 +2961,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 					msg = run.call(r.Context(), call)
 					failed := strings.HasPrefix(msg.Content, "Error:") || strings.HasPrefix(msg.Content, "Rejected")
 					if !failed && targetPath != "" {
+						if diags, eng := diagnoseWorkspaceFile(r.Context(), workspacePath, targetPath); len(diags) > 0 {
+							msg.Content += formatDiagnosticsSnippet(diags, eng)
+						}
 						if hookRes := runMatchingFileHooks(r.Context(), workspacePath, targetPath); len(hookRes) > 0 {
 							writeSSE(map[string]any{"agent_event": "file_hook", "path": targetPath, "results": hookRes})
 							var hb strings.Builder

@@ -13,18 +13,23 @@ import (
 )
 
 type scheduledAgentTask struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	WorkspacePath string `json:"workspacePath,omitempty"`
-	Prompt        string `json:"prompt"`
-	Mode          string `json:"mode"`
-	EveryMinutes  int    `json:"everyMinutes"`
-	Enabled       bool   `json:"enabled"`
-	LastRunAt     string `json:"lastRunAt,omitempty"`
-	NextRunAt     string `json:"nextRunAt,omitempty"`
-	LastStatus    string `json:"lastStatus,omitempty"`
-	LastSummary   string `json:"lastSummary,omitempty"`
-	CreatedAt     string `json:"createdAt"`
+	ID              string                 `json:"id"`
+	Name            string                 `json:"name"`
+	WorkspacePath   string                 `json:"workspacePath,omitempty"`
+	Prompt          string                 `json:"prompt"`
+	Mode            string                 `json:"mode"`
+	EveryMinutes    int                    `json:"everyMinutes"`
+	Enabled         bool                   `json:"enabled"`
+	ExecuteLive     bool                   `json:"executeLive,omitempty"`
+	Model           *orchestratorModelSpec `json:"model,omitempty"`
+	MaxDurationSecs int                    `json:"maxDurationSecs,omitempty"`
+	LastRunAt       string                 `json:"lastRunAt,omitempty"`
+	NextRunAt       string                 `json:"nextRunAt,omitempty"`
+	LastStatus      string                 `json:"lastStatus,omitempty"`
+	LastSummary     string                 `json:"lastSummary,omitempty"`
+	LastReportPath  string                 `json:"lastReportPath,omitempty"`
+	RunCount        int                    `json:"runCount,omitempty"`
+	CreatedAt       string                 `json:"createdAt"`
 }
 
 type agentSchedulerStore struct {
@@ -49,6 +54,17 @@ func (sc *agentSchedulerStore) filePath() string {
 		return ""
 	}
 	return filepath.Join(cfgDir, "crypton", "schedules.json")
+}
+
+func (sc *agentSchedulerStore) reportsDir(workspace string) string {
+	if strings.TrimSpace(workspace) != "" {
+		return filepath.Join(workspace, ".crypton", "schedule_reports")
+	}
+	p := sc.filePath()
+	if p != "" {
+		return filepath.Join(filepath.Dir(p), "schedule_reports")
+	}
+	return filepath.Join(os.TempDir(), "crypton-schedule-reports")
 }
 
 func (sc *agentSchedulerStore) loadLocked() {
@@ -92,6 +108,18 @@ func (sc *agentSchedulerStore) list() []scheduledAgentTask {
 	return cp
 }
 
+func (sc *agentSchedulerStore) get(id string) (scheduledAgentTask, bool) {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	sc.loadLocked()
+	for _, t := range sc.tasks {
+		if t.ID == id {
+			return t, true
+		}
+	}
+	return scheduledAgentTask{}, false
+}
+
 func (sc *agentSchedulerStore) upsert(t scheduledAgentTask) scheduledAgentTask {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
@@ -106,6 +134,12 @@ func (sc *agentSchedulerStore) upsert(t scheduledAgentTask) scheduledAgentTask {
 	if t.EveryMinutes > 10080 {
 		t.EveryMinutes = 10080
 	}
+	if t.MaxDurationSecs < 0 {
+		t.MaxDurationSecs = 0
+	}
+	if t.MaxDurationSecs > 300 {
+		t.MaxDurationSecs = 300
+	}
 	if strings.TrimSpace(t.Mode) == "" {
 		t.Mode = "auto"
 	}
@@ -118,6 +152,12 @@ func (sc *agentSchedulerStore) upsert(t scheduledAgentTask) scheduledAgentTask {
 	found := false
 	for i := range sc.tasks {
 		if sc.tasks[i].ID == t.ID {
+			if t.RunCount == 0 {
+				t.RunCount = sc.tasks[i].RunCount
+			}
+			if t.LastReportPath == "" {
+				t.LastReportPath = sc.tasks[i].LastReportPath
+			}
 			sc.tasks[i] = t
 			found = true
 			break
@@ -144,7 +184,7 @@ func (sc *agentSchedulerStore) delete(id string) bool {
 	return false
 }
 
-func (sc *agentSchedulerStore) markTriggered(id, status, summary string) (scheduledAgentTask, bool) {
+func (sc *agentSchedulerStore) markTriggered(id, status, summary, reportPath string) (scheduledAgentTask, bool) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 	sc.loadLocked()
@@ -155,11 +195,79 @@ func (sc *agentSchedulerStore) markTriggered(id, status, summary string) (schedu
 			sc.tasks[i].NextRunAt = now.Add(time.Duration(sc.tasks[i].EveryMinutes) * time.Minute).Format(time.RFC3339)
 			sc.tasks[i].LastStatus = status
 			sc.tasks[i].LastSummary = summary
+			sc.tasks[i].RunCount++
+			if reportPath != "" {
+				sc.tasks[i].LastReportPath = reportPath
+			}
 			sc.saveLocked()
 			return sc.tasks[i], true
 		}
 	}
 	return scheduledAgentTask{}, false
+}
+
+func (sc *agentSchedulerStore) executeScheduledTask(ctx context.Context, srv *Server, tk scheduledAgentTask) (string, string, string) {
+	started := time.Now()
+	dec := chooseOptimalTopology(tk.Prompt, 2, isGitRepoWorkspace(ctx, tk.WorkspacePath))
+	if !tk.ExecuteLive || tk.Model == nil || srv == nil {
+		status := "queued"
+		summary := fmt.Sprintf("Scheduled trigger -> %s (%d%%)", dec.ChosenMode, dec.Confidence)
+		defaultObservability.recordSpan(tk.ID, "scheduler.run", status, time.Since(started).Milliseconds(), map[string]any{"task": tk.ID, "mode": dec.ChosenMode})
+		return status, summary, ""
+	}
+	timeoutSecs := tk.MaxDurationSecs
+	if timeoutSecs <= 0 {
+		timeoutSecs = 90
+	}
+	if timeoutSecs > 300 {
+		timeoutSecs = 300
+	}
+	execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSecs)*time.Second)
+	defer cancel()
+	baseReq, _ := http.NewRequestWithContext(execCtx, http.MethodPost, "http://127.0.0.1/api/agent", nil)
+	mode := tk.Mode
+	if mode == "" || mode == "auto" {
+		mode = "plan"
+	}
+	out, toolCalls, err := srv.runOrchestratorAgentStep(
+		execCtx,
+		baseReq,
+		*tk.Model,
+		mode,
+		tk.WorkspacePath,
+		"You are executing a scheduled unattended task in Crypton. Be concise, factual, and produce a structured Markdown summary.",
+		tk.Prompt,
+		orchestratorRequest{
+			Mode:          mode,
+			WorkspacePath: tk.WorkspacePath,
+			TimeoutSecs:   timeoutSecs,
+		},
+		nil,
+		nil,
+	)
+	status := "completed"
+	summary := ""
+	body := out
+	if err != nil {
+		status = "failed"
+		summary = headTailTrim(err.Error(), 120, 40)
+		body = fmt.Sprintf("Error: %s\n", err.Error())
+	} else {
+		summary = fmt.Sprintf("Live %s (%d tools) -> %s", tk.Model.displayName(), toolCalls, headTailTrim(strings.ReplaceAll(out, "\n", " "), 90, 20))
+	}
+	reportPath := ""
+	dir := sc.reportsDir(tk.WorkspacePath)
+	if errMk := os.MkdirAll(dir, 0o700); errMk == nil {
+		fileName := fmt.Sprintf("%s-%d.md", tk.ID, time.Now().UTC().Unix())
+		rp := filepath.Join(dir, fileName)
+		report := fmt.Sprintf("# Scheduled Run: %s\n\n- **ID:** `%s`\n- **Status:** `%s`\n- **Model:** `%s`\n- **Routed Topology:** `%s` (%d%%)\n- **Tool Calls:** %d\n- **Duration:** %dms\n- **Timestamp:** %s\n\n## Prompt\n\n%s\n\n## Output\n\n%s\n",
+			tk.Name, tk.ID, status, tk.Model.displayName(), dec.ChosenMode, dec.Confidence, toolCalls, time.Since(started).Milliseconds(), time.Now().UTC().Format(time.RFC3339), tk.Prompt, body)
+		if os.WriteFile(rp, []byte(report), 0o600) == nil {
+			reportPath = rp
+		}
+	}
+	defaultObservability.recordSpan(tk.ID, "scheduler.run", status, time.Since(started).Milliseconds(), map[string]any{"task": tk.ID, "mode": mode, "live": true})
+	return status, summary, reportPath
 }
 
 func (sc *agentSchedulerStore) start(ctx context.Context, srv *Server) {
@@ -200,9 +308,8 @@ func (sc *agentSchedulerStore) start(ctx context.Context, srv *Server) {
 							delete(sc.running, tk.ID)
 							sc.mu.Unlock()
 						}()
-						dec := chooseOptimalTopology(tk.Prompt, 2, isGitRepoWorkspace(ctx, tk.WorkspacePath))
-						sc.markTriggered(tk.ID, "queued", fmt.Sprintf("Scheduled trigger -> %s (%d%%)", dec.ChosenMode, dec.Confidence))
-						_ = srv
+						status, summary, reportPath := sc.executeScheduledTask(ctx, srv, tk)
+						sc.markTriggered(tk.ID, status, summary, reportPath)
 					}(task)
 				}
 			}
@@ -255,19 +362,53 @@ func (s *Server) handleAgentSchedulesRun(w http.ResponseWriter, r *http.Request)
 		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing id"})
 		return
 	}
-	tasks := defaultScheduler.list()
-	var target *scheduledAgentTask
-	for i := range tasks {
-		if tasks[i].ID == body.ID {
-			target = &tasks[i]
-			break
-		}
-	}
-	if target == nil {
+	target, ok := defaultScheduler.get(body.ID)
+	if !ok {
 		sendJSON(w, http.StatusNotFound, map[string]string{"error": "Schedule not found"})
 		return
 	}
 	dec := chooseOptimalTopology(target.Prompt, 2, isGitRepoWorkspace(r.Context(), target.WorkspacePath))
-	updated, _ := defaultScheduler.markTriggered(target.ID, "triggered", fmt.Sprintf("Manual run routed to %s (%d%%)", dec.ChosenMode, dec.Confidence))
-	sendJSON(w, http.StatusOK, map[string]any{"ok": true, "schedule": updated, "routing": dec})
+	status, summary, reportPath := defaultScheduler.executeScheduledTask(r.Context(), s, target)
+	if !target.ExecuteLive || target.Model == nil {
+		status = "triggered"
+		summary = fmt.Sprintf("Manual run routed to %s (%d%%)", dec.ChosenMode, dec.Confidence)
+	}
+	updated, _ := defaultScheduler.markTriggered(target.ID, status, summary, reportPath)
+	sendJSON(w, http.StatusOK, map[string]any{"ok": true, "schedule": updated, "routing": dec, "reportPath": reportPath})
+}
+
+func (s *Server) handleAgentSchedulesReport(w http.ResponseWriter, r *http.Request) {
+	if !localRequest(r) {
+		sendJSON(w, http.StatusForbidden, map[string]string{"error": "Local requests only"})
+		return
+	}
+	if r.Method != http.MethodGet {
+		sendJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
+		return
+	}
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
+		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing id"})
+		return
+	}
+	tk, ok := defaultScheduler.get(id)
+	if !ok {
+		sendJSON(w, http.StatusNotFound, map[string]string{"error": "Schedule not found"})
+		return
+	}
+	if tk.LastReportPath == "" {
+		sendJSON(w, http.StatusNotFound, map[string]string{"error": "No report saved for this schedule yet"})
+		return
+	}
+	raw, err := os.ReadFile(tk.LastReportPath)
+	if err != nil {
+		sendJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	sendJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"id":         tk.ID,
+		"reportPath": tk.LastReportPath,
+		"content":    string(raw),
+	})
 }
