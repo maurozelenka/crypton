@@ -1630,6 +1630,12 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				proposeEditFileToolDef(),
 				askUserToolDef(),
 				readLibraryDocsToolDef(),
+				spawnInlineSubagentToolDef(),
+				runProgrammaticWorkflowToolDef(),
+				terminalStartToolDef(),
+				terminalReadToolDef(),
+				terminalSendToolDef(),
+				renderUIToolDef(),
 			)
 			allowed["spawn_subagent"] = true
 			allowed["write_todos"] = true
@@ -1638,6 +1644,12 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			allowed["propose_edit_file"] = true
 			allowed["ask_user"] = true
 			allowed["read_library_docs"] = true
+			allowed["spawn_inline_subagent"] = true
+			allowed["run_programmatic_workflow"] = true
+			allowed["terminal_start"] = true
+			allowed["terminal_read"] = true
+			allowed["terminal_send"] = true
+			allowed["render_ui"] = true
 		}
 		if body.internal {
 			filtered := []map[string]any{}
@@ -2048,6 +2060,18 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			oaiMsgs := make([]map[string]any, 0, len(convo))
 			for _, m := range convo {
 				msg := map[string]any{"role": m.Role, "content": m.Content}
+				if len(m.Images) > 0 && m.Role == "user" {
+					parts := []map[string]any{{"type": "text", "text": m.Content}}
+					for _, rawImg := range m.Images {
+						if b64, mime, ierr := validateToolImageBase64(rawImg); ierr == nil {
+							parts = append(parts, map[string]any{
+								"type":      "image_url",
+								"image_url": map[string]string{"url": "data:" + mime + ";base64," + b64},
+							})
+						}
+					}
+					msg["content"] = parts
+				}
 				if m.ToolCallID != "" {
 					msg["tool_call_id"] = m.ToolCallID
 				}
@@ -2733,6 +2757,83 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 					} else {
 						b, _ := json.MarshalIndent(res, "", "  ")
 						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: string(b)}
+					}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "spawn_inline_subagent":
+				if allowed["spawn_inline_subagent"] {
+					role, _ := call.Function.Arguments["role"].(string)
+					taskStr, _ := call.Function.Arguments["task"].(string)
+					out, _ := subagentDisp.runInline(r.Context(), role, taskStr, convo, defaultTodoStore.digest(body.ThreadID, workspacePath))
+					msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: out}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "run_programmatic_workflow":
+				if allowed["run_programmatic_workflow"] {
+					pipe, _ := call.Function.Arguments["pipeline"].(string)
+					tgt, _ := call.Function.Arguments["target"].(string)
+					out, perr := runProgrammaticWorkflow(r.Context(), workspacePath, pipe, tgt)
+					if perr != nil {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: " + perr.Error()}
+					} else {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: out}
+					}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "terminal_start":
+				if allowed["terminal_start"] {
+					cmdStr, _ := call.Function.Arguments["command"].(string)
+					nameStr, _ := call.Function.Arguments["name"].(string)
+					info, terr := defaultAgentTerminals.start(r.Context(), workspacePath, cmdStr, nameStr)
+					if terr != nil {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: " + terr.Error()}
+					} else {
+						b, _ := json.Marshal(info)
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: string(b)}
+					}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "terminal_read":
+				if allowed["terminal_read"] {
+					sid, _ := call.Function.Arguments["session_id"].(string)
+					waitMs := anyToInt(call.Function.Arguments["wait_ms"])
+					out, running, code, terr := defaultAgentTerminals.read(sid, waitMs)
+					if terr != nil {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: " + terr.Error()}
+					} else {
+						b, _ := json.Marshal(map[string]any{"output": out, "running": running, "exitCode": code})
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: string(b)}
+					}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "terminal_send":
+				if allowed["terminal_send"] {
+					sid, _ := call.Function.Arguments["session_id"].(string)
+					inp, _ := call.Function.Arguments["input"].(string)
+					sig, _ := call.Function.Arguments["signal"].(string)
+					if terr := defaultAgentTerminals.send(sid, inp, sig); terr != nil {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: " + terr.Error()}
+					} else {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Sent to terminal session " + sid}
+					}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "render_ui":
+				if allowed["render_ui"] {
+					kind, _ := call.Function.Arguments["kind"].(string)
+					title, _ := call.Function.Arguments["title"].(string)
+					data := call.Function.Arguments["data"]
+					if verr := validateRenderUIArgs(kind, title, data); verr != nil {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: " + verr.Error()}
+					} else {
+						writeSSE(map[string]any{"agent_event": "render_ui", "kind": kind, "title": title, "data": data})
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: fmt.Sprintf("Rendered inline %s widget: %s", kind, title)}
 					}
 				} else {
 					msg = run.call(r.Context(), call)
