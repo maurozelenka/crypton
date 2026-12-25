@@ -4648,97 +4648,81 @@ export default function App() {
                           />
                         )}
 
-                        {!msg.reasoning && msg.agentSteps && msg.agentSteps.length > 0 && (
-                          <ThoughtLine
-                            working={isGeneratingThis}
-                            steps={msg.agentSteps.slice(-10).map((s) =>
-                              `${s.tool.replaceAll("_", " ")}${s.target ? ` ${s.target}` : ""}`,
-                            )}
-                            label={
-                              msg.agentSteps.some((step) => step.status === "pending_approval")
-                                ? "Waiting for approval…"
-                                : `Working · ${msg.agentSteps.length} step${msg.agentSteps.length === 1 ? "" : "s"}`
-                            }
-                            doneLabel="Worked for"
-                            glyph="dot"
-                            color="rgba(228, 228, 231, 0.85)"
-                            glyphColor="var(--accent, #ff4d42)"
-                            fontSize={12.5}
-                            elapsed={
-                              !isGeneratingThis && msg.thoughtTime
-                                ? parseFloat(msg.thoughtTime)
+                        {msg.agentSteps && msg.agentSteps.length > 0 && (
+                          <AgentActivity
+                            steps={msg.agentSteps}
+                            live={isGeneratingThis}
+                            thoughtTime={msg.thoughtTime}
+                            defaultOpen={isGeneratingThis}
+                            workspace={activeWorkspace?.path}
+                            undo={!isStreaming && projectMode === "agent" ? undoEdit : undefined}
+                            checkpointId={
+                              msg.checkpointWorkspace === activeWorkspace?.path
+                                ? msg.checkpointId
                                 : undefined
                             }
-                            collapsible
-                            collapseOnSettle
-                            showTimer
+                            onRestoreCheckpoint={
+                              !isStreaming && activeWorkspace?.path
+                                ? restoreCheckpoint
+                                : undefined
+                            }
+                            onAutoApproveSession={(tool) => {
+                              if (tool === "run_command") setApprovalMode("full");
+                              else setApprovalMode("auto_edits");
+                              showToast(
+                                tool === "run_command"
+                                  ? "Auto-approving all actions for session"
+                                  : "Auto-approving file edits for session",
+                              );
+                            }}
+                            onViewDiff={
+                              activeWorkspace
+                                ? () => {
+                                    setGitSubTab("changes");
+                                    openProject(activeWorkspace, "Git");
+                                  }
+                                : undefined
+                            }
+                            onRunTests={
+                              !isStreaming && activeWorkspace
+                                ? () =>
+                                    void sendMessage(
+                                      "Run the relevant tests or build check for the files changed above and report the results.",
+                                    )
+                                : undefined
+                            }
+                            onOpenFile={(path, line) => {
+                              const normPath = path.replace(/\\/g, "/");
+                              const wsPath = activeWorkspace?.path?.replace(/\\/g, "/").replace(/\/+$/, "");
+                              const isAbs = /^[a-zA-Z]:\//.test(normPath) || normPath.startsWith("/");
+                              if (wsPath && !isAbs) {
+                                openCodeInPane(path, line);
+                                return;
+                              }
+                              if (wsPath && normPath.toLowerCase().startsWith(`${wsPath.toLowerCase()}/`)) {
+                                const rel = normPath.slice(wsPath.length + 1);
+                                openCodeInPane(rel, line);
+                                return;
+                              }
+                              if (isAbs) {
+                                void fetch("/api/open-path", {
+                                  method: "POST",
+                                  headers: { "Content-Type": "application/json" },
+                                  body: JSON.stringify({ path, reveal: false }),
+                                });
+                              } else if (activeWorkspace) {
+                                openCodeInPane(path, line);
+                              }
+                            }}
+                            onRevealPath={(path) => {
+                              void fetch("/api/open-path", {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify({ path, reveal: true }),
+                              });
+                            }}
+                            onOpenWeb={(url) => openWebInPane(url)}
                           />
-                        )}
-
-                        {msg.agentSteps && msg.agentSteps.length > 0 && (
-                          <TraceCollapsible defaultOpen={true}>
-                            <TraceCollapsibleTrigger>
-                              <TraceLine>
-                                <TraceIcon>
-                                  <CpuIcon className="text-red-400" />
-                                </TraceIcon>
-                                <TraceTitle>
-                                  {isGeneratingThis
-                                    ? `Working · ${msg.agentSteps.length} step${msg.agentSteps.length === 1 ? "" : "s"}`
-                                    : `Worked${msg.thoughtTime ? ` for ${msg.thoughtTime}` : ""} · ${msg.agentSteps.length} step${msg.agentSteps.length === 1 ? "" : "s"}`}
-                                </TraceTitle>
-                              </TraceLine>
-                            </TraceCollapsibleTrigger>
-                            <TraceCollapsibleContent>
-                              <AgentActivity
-                                steps={msg.agentSteps}
-                                live={isGeneratingThis}
-                                workspace={activeWorkspace?.path}
-                                undo={!isStreaming && projectMode === "agent" ? undoEdit : undefined}
-                                checkpointId={
-                                  msg.checkpointWorkspace === activeWorkspace?.path
-                                    ? msg.checkpointId
-                                    : undefined
-                                }
-                                onRestoreCheckpoint={
-                                  !isStreaming && activeWorkspace?.path
-                                    ? restoreCheckpoint
-                                    : undefined
-                                }
-                                onAutoApproveSession={(tool) => {
-                                  if (tool === "run_command") setApprovalMode("full");
-                                  else setApprovalMode("auto_edits");
-                                  showToast(
-                                    tool === "run_command"
-                                      ? "Auto-approving all actions for session"
-                                      : "Auto-approving file edits for session",
-                                  );
-                                }}
-                                onViewDiff={
-                                  activeWorkspace
-                                    ? () => {
-                                        setGitSubTab("changes");
-                                        openProject(activeWorkspace, "Git");
-                                      }
-                                    : undefined
-                                }
-                                onRunTests={
-                                  !isStreaming && activeWorkspace
-                                    ? () =>
-                                        void sendMessage(
-                                          "Run the relevant tests or build check for the files changed above and report the results.",
-                                        )
-                                    : undefined
-                                }
-                                onOpenFile={
-                                  activeWorkspace
-                                    ? (path, line) => openCodeInPane(path, line)
-                                    : undefined
-                                }
-                                onOpenWeb={(url) => openWebInPane(url)}
-                              />
-                            </TraceCollapsibleContent>
-                          </TraceCollapsible>
                         )}
 
                         {msg.sources && msg.sources.length > 0 && (
@@ -5005,7 +4989,7 @@ export default function App() {
                                 }
                               }}
                               title="Re-run this prompt with another model"
-                              className="rounded-md bg-transparent px-1.5 py-1 text-[11px] text-zinc-500 outline-none transition-colors hover:bg-white/[0.05] hover:text-zinc-200 cursor-pointer"
+                              className="w-[112px] max-w-[116px] truncate rounded-md bg-transparent px-1.5 py-1 text-[11px] text-zinc-500 outline-none transition-colors hover:bg-white/[0.05] hover:text-zinc-200 cursor-pointer"
                             >
                               <option value="" className="bg-[#141418] text-zinc-400">
                                 Switch model…

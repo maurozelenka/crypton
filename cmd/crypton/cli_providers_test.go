@@ -165,3 +165,130 @@ func TestHandleCLIProviders(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractCLIToolTargetCaseInsensitiveAndNested(t *testing.T) {
+	if got := extractCLIToolTarget(map[string]any{"CommandLine": "go test ./..."}); got != "go test ./..." {
+		t.Fatalf("expected CommandLine target, got %q", got)
+	}
+	if got := extractCLIToolTarget(map[string]any{"Path": `C:\repo\hola_miguel.typ`}); got != `C:\repo\hola_miguel.typ` {
+		t.Fatalf("expected Path target, got %q", got)
+	}
+	if got := extractCLIToolTarget(map[string]any{"TargetFile": "src/App.tsx"}); got != "src/App.tsx" {
+		t.Fatalf("expected TargetFile target, got %q", got)
+	}
+	if got := extractCLIToolTarget(map[string]any{"toolSummary": "Compile Typst PDF", "CommandLine": "typst compile hola.typ"}); got != "typst compile hola.typ" {
+		t.Fatalf("expected CommandLine priority over toolSummary, got %q", got)
+	}
+	if got := extractCLIToolTarget(map[string]any{"toolSummary": "Compile Typst PDF"}); got != "Compile Typst PDF" {
+		t.Fatalf("expected toolSummary fallback, got %q", got)
+	}
+	if got := extractCLIToolTarget(map[string]any{"tool_input": map[string]any{"file_path": "nested/main.go"}}); got != "nested/main.go" {
+		t.Fatalf("expected nested tool_input target, got %q", got)
+	}
+}
+
+func TestParseAntigravityToolInfoAndFullCommand(t *testing.T) {
+	longCmd := `powershell -NoProfile -Command "Get-ChildItem -Path C:\Users\Mauro\.gemini\antigravity\scratch\crimson-ollama-ui\cmd\crypton -Filter '*.go' | Sort-Object Length -Descending | Select-Object -First 5 Name,Length"`
+	if len(longCmd) <= 160 {
+		t.Fatalf("expected longCmd > 160 chars, got %d", len(longCmd))
+	}
+	activeLine, err := json.Marshal(map[string]any{
+		"event": "step_update",
+		"step_update": map[string]any{
+			"step_index": 2,
+			"state":      "ACTIVE",
+			"step_type":  "tool",
+			"tool_name":  "run_command",
+			"tool_info": map[string]any{
+				"name": "run_command",
+				"parameters": map[string]any{
+					"CommandLine": longCmd,
+					"toolSummary": "List largest Go files",
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal active: %v", err)
+	}
+	_, _, evt, done := parseCLIStreamLine("antigravity-cli", string(activeLine))
+	if done || evt == nil {
+		t.Fatalf("expected ACTIVE tool_call event, got evt=%v done=%v", evt, done)
+	}
+	if evt["agent_event"] != "tool_call" || evt["id"] != "agy-2" {
+		t.Fatalf("unexpected active event: %v", evt)
+	}
+	if evt["target"] != longCmd {
+		t.Fatalf("expected untruncated command %q, got %q", longCmd, evt["target"])
+	}
+
+	doneLine, err := json.Marshal(map[string]any{
+		"event": "step_update",
+		"step_update": map[string]any{
+			"step_index":       2,
+			"state":            "DONE",
+			"step_type":        "tool",
+			"tool_name":        "run_command",
+			"duration_seconds": 0.793,
+			"tool_info": map[string]any{
+				"name": "run_command",
+				"parameters": map[string]any{
+					"CommandLine": longCmd,
+				},
+				"output": "Command exited with code 0.\n\nCommand output:\nPROBE_123\r\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal done: %v", err)
+	}
+	_, _, evt, done = parseCLIStreamLine("antigravity-cli", string(doneLine))
+	if done || evt == nil {
+		t.Fatalf("expected DONE tool_result event, got evt=%v done=%v", evt, done)
+	}
+	if evt["agent_event"] != "tool_result" || evt["target"] != longCmd {
+		t.Fatalf("unexpected done event: %v", evt)
+	}
+	if !strings.Contains(evt["output"].(string), "PROBE_123") {
+		t.Fatalf("expected output from tool_info.output, got %q", evt["output"])
+	}
+	if evt["durationMs"] != int64(793) {
+		t.Fatalf("expected durationMs 793, got %v", evt["durationMs"])
+	}
+	if evt["args"] == "" || !strings.Contains(evt["args"].(string), "PROBE_123") && !strings.Contains(evt["args"].(string), "Get-ChildItem") {
+		t.Fatalf("expected args JSON to include command, got %q", evt["args"])
+	}
+
+	// File operations with Path, TargetFile, Content, Target/Replacement
+	readLine := `{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"tool","tool_name":"read_file","duration_seconds":0.2,"tool_info":{"name":"read_file","parameters":{"Path":"C:\\repo\\go.mod"},"output":"10 lines, 208 bytes"}}}`
+	_, _, evt, _ = parseCLIStreamLine("antigravity-cli", readLine)
+	if evt == nil || evt["target"] != `C:\repo\go.mod` || evt["output"] != "10 lines, 208 bytes" {
+		t.Fatalf("read_file parse mismatch: %v", evt)
+	}
+
+	writeLine := `{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"TargetFile":"C:\\repo\\hola.typ","Content":"= Hello\n"}}}}`
+	_, _, evt, _ = parseCLIStreamLine("antigravity-cli", writeLine)
+	if evt == nil || evt["target"] != `C:\repo\hola.typ` || !strings.Contains(evt["args"].(string), "Content") {
+		t.Fatalf("write_file parse mismatch: %v", evt)
+	}
+
+	editLine := `{"event":"step_update","step_update":{"step_index":5,"state":"DONE","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"C:\\repo\\main.go","Target":"old()","Replacement":"new()"}}}}`
+	_, _, evt, _ = parseCLIStreamLine("antigravity-cli", editLine)
+	if evt == nil || evt["target"] != `C:\repo\main.go` || !strings.Contains(evt["args"].(string), "Replacement") {
+		t.Fatalf("edit_file parse mismatch: %v", evt)
+	}
+
+	// Stringified JSON parameters inside tool_info
+	strParamLine := `{"event":"step_update","step_update":{"step_index":6,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":"{\"CommandLine\":\"echo JSON_STR\"}"}}}`
+	_, _, evt, _ = parseCLIStreamLine("antigravity-cli", strParamLine)
+	if evt == nil || evt["target"] != "echo JSON_STR" {
+		t.Fatalf("stringified tool_info parameters mismatch: %v", evt)
+	}
+
+	// Codex file_change event
+	codexFileLine := `{"type":"item.completed","item":{"id":"fc-1","type":"file_change","changes":[{"path":"src/a.ts","kind":"update"},{"path":"src/b.ts","kind":"add"}]}}`
+	_, _, evt, _ = parseCLIStreamLine("codex-cli", codexFileLine)
+	if evt == nil || evt["agent_event"] != "tool_result" || evt["tool"] != "edit_file" || evt["target"] != "src/a.ts, src/b.ts" {
+		t.Fatalf("codex file_change mismatch: %v", evt)
+	}
+}

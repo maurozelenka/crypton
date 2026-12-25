@@ -270,14 +270,68 @@ func detectCLIAuthWithBin(id, bin string) (bool, string) {
 	return detectCLIAuth(id)
 }
 
+func extractJSONMap(v any) map[string]any {
+	if v == nil {
+		return nil
+	}
+	if m, ok := v.(map[string]any); ok && len(m) > 0 {
+		return m
+	}
+	if s, ok := v.(string); ok {
+		trimmed := strings.TrimSpace(s)
+		if strings.HasPrefix(trimmed, "{") {
+			var m map[string]any
+			if err := json.Unmarshal([]byte(trimmed), &m); err == nil && len(m) > 0 {
+				return m
+			}
+		}
+	}
+	return nil
+}
+
 func extractCLIToolTarget(args map[string]any) string {
-	for _, key := range []string{"file_path", "path", "command", "pattern", "query", "url"} {
-		if v, ok := args[key].(string); ok {
+	if len(args) == 0 {
+		return ""
+	}
+	lowerMap := make(map[string]any, len(args))
+	for k, v := range args {
+		lowerMap[strings.ToLower(strings.TrimSpace(k))] = v
+	}
+	priority := []string{
+		"commandline",
+		"command",
+		"cmd",
+		"path",
+		"file_path",
+		"filepath",
+		"targetfile",
+		"absolutepath",
+		"filename",
+		"notebook_path",
+		"url",
+		"query",
+		"pattern",
+		"searchpath",
+		"directorypath",
+		"searchdirectory",
+		"cwd",
+		"role",
+		"toolsummary",
+	}
+	for _, key := range priority {
+		if v, ok := lowerMap[key].(string); ok {
 			t := strings.TrimSpace(v)
 			if t != "" {
-				if len(t) > 120 {
-					return t[:120] + "..."
+				if len(t) > 2000 {
+					return t[:1997] + "..."
 				}
+				return t
+			}
+		}
+	}
+	for _, nested := range []string{"tool_info", "parameters", "arguments", "tool_input", "input", "args", "tool_args", "request", "payload", "metadata", "details"} {
+		if m := extractJSONMap(lowerMap[nested]); len(m) > 0 {
+			if t := extractCLIToolTarget(m); t != "" {
 				return t
 			}
 		}
@@ -795,14 +849,28 @@ func parseCLIStreamLine(provider, line string) (content, thinking string, agentE
 			}
 			if toolName, ok := su["tool_name"].(string); ok && toolName != "" {
 				id := fmt.Sprintf("agy-%v", su["step_index"])
+				toolInfo := extractJSONMap(su["tool_info"])
 				var argsMap map[string]any
-				for _, k := range []string{"tool_args", "args", "input", "parameters"} {
-					if m, ok := su[k].(map[string]any); ok && len(m) > 0 {
-						argsMap = m
-						break
+				if toolInfo != nil {
+					for _, k := range []string{"parameters", "args", "arguments", "input", "tool_args"} {
+						if m := extractJSONMap(toolInfo[k]); len(m) > 0 {
+							argsMap = m
+							break
+						}
+					}
+				}
+				if len(argsMap) == 0 {
+					for _, k := range []string{"tool_args", "args", "arguments", "tool_input", "input", "parameters"} {
+						if m := extractJSONMap(su[k]); len(m) > 0 {
+							argsMap = m
+							break
+						}
 					}
 				}
 				target := extractCLIToolTarget(argsMap)
+				if target == "" {
+					target = extractCLIToolTarget(toolInfo)
+				}
 				if target == "" {
 					target = extractCLIToolTarget(su)
 				}
@@ -820,12 +888,44 @@ func parseCLIStreamLine(provider, line string) (content, thinking string, agentE
 						argsStr = string(raw)
 					}
 				}
+				var outVal any
+				for _, candidate := range []any{
+					su["output"],
+					toolInfo["output"],
+					toolInfo["result"],
+					su["result"],
+				} {
+					if candidate != nil {
+						if s, ok := candidate.(string); ok {
+							if s != "" {
+								outVal = s
+								break
+							}
+						} else {
+							outVal = candidate
+							break
+						}
+					}
+				}
+				out := ""
+				switch v := outVal.(type) {
+				case string:
+					out = v
+				case nil:
+					out = ""
+				default:
+					if rawOut, err := json.Marshal(v); err == nil {
+						out = string(rawOut)
+					}
+				}
+				if len(out) > 16000 {
+					out = out[:16000] + "\n... [truncated]"
+				}
 				var durMs int64
 				if sec, ok := su["duration_seconds"].(float64); ok && sec > 0 {
 					durMs = int64(sec * 1000)
 				}
 				if state == "DONE" || state == "FAILED" {
-					out, _ := su["output"].(string)
 					failed := state == "FAILED"
 					sum := "Completed"
 					if failed {
@@ -836,6 +936,7 @@ func parseCLIStreamLine(provider, line string) (content, thinking string, agentE
 						"id":          id,
 						"tool":        toolName,
 						"target":      target,
+						"args":        argsStr,
 						"summary":     sum,
 						"output":      out,
 						"failed":      failed,
@@ -845,13 +946,17 @@ func parseCLIStreamLine(provider, line string) (content, thinking string, agentE
 					}
 					return "", "", evtMap, false
 				}
-				return "", "", map[string]any{
+				evtMap := map[string]any{
 					"agent_event": "tool_call",
 					"id":          id,
 					"tool":        toolName,
 					"target":      target,
 					"args":        argsStr,
-				}, false
+				}
+				if out != "" {
+					evtMap["output"] = out
+				}
+				return "", "", evtMap, false
 			}
 			return "", "", nil, false
 		case "result":
@@ -1009,9 +1114,46 @@ func parseCLIStreamLine(provider, line string) (content, thinking string, agentE
 					"id":          id,
 					"tool":        "run_command",
 					"target":      command,
+					"args":        command,
 					"summary":     sum,
 					"output":      output,
 					"failed":      exitCode != 0,
+				}, false
+			case "file_change":
+				var paths []string
+				seen := map[string]bool{}
+				if changes, ok := item["changes"].([]any); ok {
+					for _, raw := range changes {
+						if cm, ok := raw.(map[string]any); ok {
+							if p, ok := cm["path"].(string); ok {
+								pt := strings.TrimSpace(p)
+								if pt != "" && !seen[pt] {
+									seen[pt] = true
+									paths = append(paths, pt)
+								}
+							}
+						}
+					}
+				}
+				target := strings.Join(paths, ", ")
+				argsBytes, _ := json.Marshal(item)
+				if typ == "item.updated" {
+					return "", "", map[string]any{
+						"agent_event": "tool_call",
+						"id":          id,
+						"tool":        "edit_file",
+						"target":      target,
+						"args":        string(argsBytes),
+					}, false
+				}
+				return "", "", map[string]any{
+					"agent_event": "tool_result",
+					"id":          id,
+					"tool":        "edit_file",
+					"target":      target,
+					"args":        string(argsBytes),
+					"summary":     "Updated",
+					"failed":      false,
 				}, false
 			}
 			return "", "", nil, false

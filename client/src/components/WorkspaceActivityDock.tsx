@@ -61,46 +61,121 @@ type Props = {
   onOpenSwarm?: () => void;
 };
 
+function extractDockTargetFromObj(obj: Record<string, unknown>): string {
+  const lower: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) lower[k.toLowerCase().trim()] = v;
+  for (const key of [
+    "commandline",
+    "command",
+    "cmd",
+    "path",
+    "file_path",
+    "filepath",
+    "targetfile",
+    "absolutepath",
+    "filename",
+    "url",
+    "query",
+    "pattern",
+    "toolsummary",
+  ]) {
+    const val = lower[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  for (const nested of ["tool_info", "parameters", "arguments", "tool_input", "input", "args", "tool_args"]) {
+    const raw = lower[nested];
+    let sub: Record<string, unknown> | null = null;
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      sub = raw as Record<string, unknown>;
+    } else if (typeof raw === "string" && raw.trim().startsWith("{")) {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          sub = parsed as Record<string, unknown>;
+        }
+      } catch {
+        sub = null;
+      }
+    }
+    if (sub) {
+      const hit = extractDockTargetFromObj(sub);
+      if (hit) return hit;
+    }
+  }
+  return "";
+}
+
 function stepLabel(step: AgentStep): string {
-  const target = (step.target || "").trim();
-  const shortTarget =
-    target && target !== "null" && target !== "undefined" && target !== "{}"
-      ? target.length > 52
-        ? `…${target.slice(-49)}`
-        : target
-      : "";
+  const tool = (step.tool || "").toLowerCase().trim();
+  let target = (step.target || "").trim();
+  if (!target || target === "null" || target === "undefined" || target === "{}" || target === "[]") {
+    target = "";
+    const args = (step.args || "").trim();
+    if (args.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(args) as Record<string, unknown>;
+        target = extractDockTargetFromObj(parsed);
+      } catch {
+        target = "";
+      }
+    }
+  }
+  const isCmd = tool === "run_command" || tool === "bash" || tool === "shell" || tool === "execute";
+  let shortTarget = "";
+  if (target) {
+    if (isCmd) {
+      const firstLine = target.split("\n")[0].trim();
+      shortTarget = `$ ${firstLine.length > 64 ? `${firstLine.slice(0, 61)}…` : firstLine}`;
+    } else if (/[\\/]/.test(target)) {
+      const parts = target.split(/[\\/]/).filter(Boolean);
+      shortTarget = parts.length >= 2 ? `${parts[parts.length - 2]}/${parts[parts.length - 1]}` : target;
+    } else {
+      shortTarget = target.length > 56 ? `…${target.slice(-53)}` : target;
+    }
+  }
   const verb = (() => {
-    switch (step.tool) {
+    switch (tool) {
       case "write_file":
       case "write_to_file":
+      case "write":
         return "Write";
       case "edit_file":
+      case "edit":
       case "multi_edit":
       case "patch_files":
       case "replace_file_content":
+      case "file_change":
         return "Edit";
       case "read_file":
       case "read_files":
       case "view_file":
+      case "read":
         return "Read";
       case "run_command":
+      case "bash":
+      case "shell":
+      case "execute":
         return "Run";
       case "search_files":
       case "grep_search":
+      case "grep":
       case "find_symbol":
       case "explore_codebase":
       case "glob_files":
+      case "glob":
         return "Search";
       case "list_files":
       case "list_dir":
         return "List";
       case "web_search":
+      case "search_web":
       case "fetch_url":
+      case "webfetch":
         return "Web";
       case "spawn_subagent":
         return "Delegate";
       default:
-        return step.tool.replaceAll("_", " ");
+        return tool.replaceAll("_", " ") || "Tool";
     }
   })();
   return shortTarget ? `${verb} ${shortTarget}` : verb;

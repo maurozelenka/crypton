@@ -124,17 +124,35 @@ export function applyAgentEvent(message: Message, event: ChatEvent): Message {
         status: "pending_approval",
       });
       break;
-    case "tool_call":
+    case "tool_call": {
+      if (event.id) {
+        const idx = agentSteps.findIndex((step) => step.id && step.id === event.id);
+        if (idx >= 0) {
+          const prev = agentSteps[idx];
+          agentSteps[idx] = {
+            ...prev,
+            tool: tool || prev.tool,
+            target: event.target || prev.target,
+            args: args || prev.args,
+            output: event.output || prev.output,
+            stepIndex: event.stepIndex ?? prev.stepIndex,
+            maxSteps: event.maxSteps ?? prev.maxSteps,
+          };
+          break;
+        }
+      }
       agentSteps.push({
         id: event.id,
         target: event.target,
         tool,
         args,
+        output: event.output,
         stepIndex: event.stepIndex,
         maxSteps: event.maxSteps,
         status: "running",
       });
       break;
+    }
     case "tool_approved": {
       const index = agentSteps.findIndex((step) => step.id && step.id === event.id);
       if (index < 0) return message;
@@ -182,16 +200,39 @@ function finishStep(steps: AgentStep[], event: ChatEvent) {
     const step = steps[i];
     const pending = step.status === "running" || step.status === "pending_approval";
     if (event.id ? step.id !== event.id : step.tool !== event.tool || !pending) continue;
+    const isCommand = /^(run_command|bash|shell|execute)$/i.test(step.tool);
+    const nextOutput = !event.output
+      ? step.output
+      : isCommand && step.output && step.output.length > event.output.length
+        ? step.output
+        : event.output;
     steps[i] = {
       ...step,
-      canUndo: event.canUndo,
-      durationMs: event.durationMs,
+      target: event.target || step.target,
+      args: event.args || step.args,
+      preview: event.preview || step.preview,
+      canUndo: event.canUndo ?? step.canUndo,
+      durationMs: event.durationMs ?? step.durationMs,
       status: event.rejected ? "rejected" : event.failed ? "failed" : "done",
       summary: String(event.summary || (event.rejected ? "Rejected" : event.failed ? "Failed" : "done")),
-      output: step.tool === "run_command" && step.output ? step.output : event.output,
+      output: nextOutput,
     };
     return;
   }
+  // If a CLI provider emits only a DONE/FAILED event without a prior ACTIVE frame, keep it.
+  steps.push({
+    id: event.id,
+    tool: String(event.tool || "tool"),
+    target: event.target,
+    args: String(event.args || ""),
+    preview: event.preview,
+    workspace: event.workspace,
+    canUndo: event.canUndo,
+    durationMs: event.durationMs,
+    status: event.rejected ? "rejected" : event.failed ? "failed" : "done",
+    summary: String(event.summary || (event.rejected ? "Rejected" : event.failed ? "Failed" : "done")),
+    output: event.output,
+  });
 }
 
 function mergeSources(existing?: WebSource[], incoming?: WebSource[]) {
