@@ -71,6 +71,35 @@ type orchestratorRequest struct {
 	System           string                  `json:"system,omitempty"`
 	ProjectMemory    string                  `json:"projectMemory,omitempty"`
 	CLIPaths         map[string]string       `json:"cliPaths,omitempty"`
+	HybridCostCapUSD float64                 `json:"hybridCostCapUsd,omitempty"`
+	LocalWorkersOnly bool                    `json:"localWorkersOnly,omitempty"`
+}
+
+type orchestratorCostReport struct {
+	EstimatedCloudUSD float64 `json:"estimatedCloudUsd"`
+	LocalCalls        int     `json:"localCalls"`
+	CloudCalls        int     `json:"cloudCalls"`
+	EstimatedSavedUSD float64 `json:"estimatedSavedUsd"`
+	BudgetCapUSD      float64 `json:"budgetCapUsd,omitempty"`
+	WithinBudget      bool    `json:"withinBudget"`
+}
+
+func estimateOrchestratorCostReport(rec orchestratorRunRecord, capUSD float64) *orchestratorCostReport {
+	rep := &orchestratorCostReport{WithinBudget: true, BudgetCapUSD: capUSD}
+	for _, wk := range rec.Workers {
+		p := wk.Model.normalizedProvider()
+		if p == "ollama" || p == "native" {
+			rep.LocalCalls++
+			rep.EstimatedSavedUSD += 0.03
+		} else {
+			rep.CloudCalls++
+			rep.EstimatedCloudUSD += 0.03
+		}
+	}
+	if capUSD > 0 && rep.EstimatedCloudUSD > capUSD {
+		rep.WithinBudget = false
+	}
+	return rep
 }
 
 type orchestratorSubtask struct {
@@ -179,6 +208,7 @@ type orchestratorRunRecord struct {
 	Contract         *orchestratorContractReport  `json:"contract,omitempty"`
 	Routing          *orchestratorRoutingDecision `json:"routing,omitempty"`
 	Evolution        *orchestratorEvolutionReport `json:"evolution,omitempty"`
+	CostReport       *orchestratorCostReport      `json:"costReport,omitempty"`
 	Error            string                       `json:"error,omitempty"`
 }
 
@@ -270,6 +300,7 @@ func (st *orchestratorStore) finish(runID, status, errMsg string, started time.T
 	entry.record.Error = errMsg
 	entry.record.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 	entry.record.DurationMs = time.Since(started).Milliseconds()
+	entry.record.CostReport = estimateOrchestratorCostReport(entry.record, 0)
 	entry.cancel = nil
 	entry.onSteer = nil
 	return cloneOrchestratorRecord(entry.record)

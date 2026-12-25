@@ -6,7 +6,9 @@ import (
 	"io"
 	"net/http"
 	"os/exec"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -237,6 +239,106 @@ func (m *agentTerminalManager) close(sessionID string) bool {
 		_ = sess.cmd.Process.Kill()
 	}
 	return true
+}
+
+func (m *agentTerminalManager) closeAll() {
+	m.mu.Lock()
+	ids := make([]string, 0, len(m.sessions))
+	for id := range m.sessions {
+		ids = append(ids, id)
+	}
+	m.mu.Unlock()
+	for _, id := range ids {
+		m.close(id)
+	}
+}
+
+func (m *agentTerminalManager) runCommandWithSentinel(sessionID, command string, timeoutMs int) (output string, exitCode int, err error) {
+	if strings.TrimSpace(command) == "" {
+		return "", -1, fmt.Errorf("missing command")
+	}
+	if timeoutMs <= 0 {
+		timeoutMs = 15000
+	}
+	if timeoutMs > 60000 {
+		timeoutMs = 60000
+	}
+	m.mu.Lock()
+	sess, ok := m.sessions[strings.TrimSpace(sessionID)]
+	m.mu.Unlock()
+	if !ok {
+		return "", -1, fmt.Errorf("terminal session not found")
+	}
+	nonce := fmt.Sprintf("%d", time.Now().UnixNano())
+	prefix := "__CRYPTON_DONE_" + nonce + "_"
+	var wrapped string
+	if runtime.GOOS == "windows" {
+		wrapped = fmt.Sprintf("%s; $ec = if ($?) { if ($LASTEXITCODE) { $LASTEXITCODE } else { 0 } } else { if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 } }; Write-Output ('%s' + $ec + '__')\r\n", command, prefix)
+	} else {
+		wrapped = fmt.Sprintf("%s; printf '\\n%s%%d__\\n' $?\n", command, prefix)
+	}
+	sess.mu.Lock()
+	startOff := len(sess.buf)
+	sess.mu.Unlock()
+	if _, err := io.WriteString(sess.stdin, wrapped); err != nil {
+		return "", -1, err
+	}
+	re := regexp.MustCompile(regexp.QuoteMeta(prefix) + `(-?\d+)__`)
+	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+	for time.Now().Before(deadline) {
+		sess.mu.Lock()
+		chunk := ""
+		if startOff < len(sess.buf) {
+			chunk = stripANSIEscapes(string(sess.buf[startOff:]))
+		}
+		sess.readOffset = len(sess.buf)
+		sess.mu.Unlock()
+		if matches := re.FindStringSubmatchIndex(chunk); len(matches) == 4 {
+			codeStr := chunk[matches[2]:matches[3]]
+			ec, _ := strconv.Atoi(codeStr)
+			clean := strings.TrimSpace(chunk[:matches[0]])
+			return clean, ec, nil
+		}
+		select {
+		case <-sess.done:
+			sess.mu.Lock()
+			tail := ""
+			if startOff < len(sess.buf) {
+				tail = stripANSIEscapes(string(sess.buf[startOff:]))
+			}
+			ec := sess.info.ExitCode
+			sess.mu.Unlock()
+			return strings.TrimSpace(tail), ec, nil
+		case <-time.After(40 * time.Millisecond):
+		}
+	}
+	return "", -1, fmt.Errorf("sentinel command timed out after %dms", timeoutMs)
+}
+
+func (s *Server) handleAgentTerminalsExec(w http.ResponseWriter, r *http.Request) {
+	if !localRequest(r) {
+		sendJSON(w, http.StatusForbidden, map[string]string{"error": "Local requests only"})
+		return
+	}
+	if r.Method != http.MethodPost {
+		sendJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
+		return
+	}
+	var body struct {
+		SessionID string `json:"sessionId"`
+		Command   string `json:"command"`
+		TimeoutMs int    `json:"timeoutMs"`
+	}
+	if err := readJSONBody(r, &body); err != nil || strings.TrimSpace(body.SessionID) == "" || strings.TrimSpace(body.Command) == "" {
+		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing sessionId or command"})
+		return
+	}
+	out, code, err := defaultAgentTerminals.runCommandWithSentinel(body.SessionID, body.Command, body.TimeoutMs)
+	if err != nil {
+		sendJSON(w, http.StatusRequestTimeout, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	sendJSON(w, http.StatusOK, map[string]any{"ok": true, "output": out, "exitCode": code})
 }
 
 func terminalStartToolDef() map[string]any {

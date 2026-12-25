@@ -180,6 +180,9 @@ func gracefulShutdown(httpServer *http.Server, engine *NativeEngine) {
 	defaultRunRegistry.cancelAll()
 	defaultKeepAwake.reset()
 	defaultToolOutputs.cleanup()
+	defaultAgentTerminals.closeAll()
+	defaultLSPPool.closeAll()
+	defaultBrowserAgent.executeAction(context.Background(), browserActionRequest{Action: "close"})
 	if httpServer != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

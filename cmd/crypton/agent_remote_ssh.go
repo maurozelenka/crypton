@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -452,6 +453,162 @@ func (s *Server) handleRemoteTunnelStart(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	sendJSON(w, http.StatusOK, map[string]any{"ok": true, "hostId": body.HostID})
+}
+
+func remoteWorkspaceToolDef() map[string]any {
+	return map[string]any{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "remote_workspace",
+			"description": "List, read, write, or diff files inside a saved remote SSH workspace without manual shell quoting.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"host_id": map[string]any{"type": "string"},
+					"action":  map[string]any{"type": "string", "enum": []string{"list", "read", "write", "diff"}},
+					"path":    map[string]any{"type": "string", "description": "Relative path inside remoteWorkspace."},
+					"content": map[string]any{"type": "string", "description": "File contents for write action."},
+				},
+				"required": []string{"host_id", "action"},
+			},
+		},
+	}
+}
+
+var reSafeRemoteRel = regexp.MustCompile(`^[a-zA-Z0-9._/\-]+$`)
+
+func validateRemoteRelPath(rel string) error {
+	clean := strings.TrimSpace(rel)
+	if clean == "" {
+		return nil
+	}
+	if strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "\\") || strings.Contains(clean, "..") || strings.ContainsAny(clean, "\x00\r\n") || !reSafeRemoteRel.MatchString(clean) {
+		return fmt.Errorf("invalid remote relative path: %q", rel)
+	}
+	return nil
+}
+
+func validateRemoteRootPath(root string) error {
+	clean := strings.TrimSpace(root)
+	if clean == "" {
+		return fmt.Errorf("remoteWorkspace is not configured on this host")
+	}
+	if strings.ContainsAny(clean, "\x00\r\n;&|`$()") {
+		return fmt.Errorf("unsafe characters in remoteWorkspace: %q", root)
+	}
+	return nil
+}
+
+func runRemoteSSHCommandWithStdin(ctx context.Context, h remoteHostSpec, command, stdinData string) (string, error) {
+	if err := validateRemoteHostSpec(h); err != nil {
+		return "", err
+	}
+	sshBin, err := exec.LookPath("ssh")
+	if err != nil {
+		return "", fmt.Errorf("ssh client not found in PATH")
+	}
+	c, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	args := []string{
+		"-o", "BatchMode=yes",
+		"-o", "ConnectTimeout=8",
+		"-o", "StrictHostKeyChecking=accept-new",
+		"-p", strconv.Itoa(h.Port),
+	}
+	if h.IdentityKey != "" {
+		args = append(args, "-i", h.IdentityKey)
+	}
+	args = append(args, fmt.Sprintf("%s@%s", h.User, h.Host), command)
+	cmd := exec.CommandContext(c, sshBin, args...)
+	hideCmdWindow(cmd)
+	if stdinData != "" {
+		cmd.Stdin = strings.NewReader(stdinData)
+	}
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if rerr := cmd.Run(); rerr != nil {
+		return "", fmt.Errorf("ssh failed: %s (%w)", strings.TrimSpace(errBuf.String()), rerr)
+	}
+	return out.String(), nil
+}
+
+func buildRemoteWorkspaceCommand(root, action, rel string) (string, error) {
+	if err := validateRemoteRootPath(root); err != nil {
+		return "", err
+	}
+	if err := validateRemoteRelPath(rel); err != nil {
+		return "", err
+	}
+	target := root
+	if strings.TrimSpace(rel) != "" {
+		target = strings.TrimRight(root, "/") + "/" + strings.TrimSpace(rel)
+	}
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "list":
+		return fmt.Sprintf("find '%s' -maxdepth 3 -not -path '*/.git/*' -not -path '*/node_modules/*' | head -n 200", target), nil
+	case "read":
+		if strings.TrimSpace(rel) == "" {
+			return "", fmt.Errorf("missing path for read")
+		}
+		return fmt.Sprintf("cat '%s'", target), nil
+	case "write":
+		if strings.TrimSpace(rel) == "" {
+			return "", fmt.Errorf("missing path for write")
+		}
+		return fmt.Sprintf("mkdir -p \"$(dirname '%s')\" && base64 -d > '%s'", target, target), nil
+	case "diff":
+		return fmt.Sprintf("git -C '%s' diff", root), nil
+	default:
+		return "", fmt.Errorf("unsupported remote workspace action: %s", action)
+	}
+}
+
+func executeRemoteWorkspaceAction(ctx context.Context, h remoteHostSpec, action, rel, content string) (string, error) {
+	cmd, err := buildRemoteWorkspaceCommand(h.RemoteWork, action, rel)
+	if err != nil {
+		return "", err
+	}
+	if strings.EqualFold(action, "write") {
+		encoded := base64.StdEncoding.EncodeToString([]byte(content))
+		if _, err := runRemoteSSHCommandWithStdin(ctx, h, cmd, encoded); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Wrote %d bytes to %s", len(content), rel), nil
+	}
+	return runRemoteSSHCommand(ctx, h, cmd)
+}
+
+func (s *Server) handleRemoteWorkspace(w http.ResponseWriter, r *http.Request) {
+	if !localRequest(r) {
+		sendJSON(w, http.StatusForbidden, map[string]string{"error": "Local requests only"})
+		return
+	}
+	if r.Method != http.MethodPost {
+		sendJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
+		return
+	}
+	var body struct {
+		HostID  string `json:"hostId"`
+		Action  string `json:"action"`
+		Path    string `json:"path"`
+		Content string `json:"content"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON body"})
+		return
+	}
+	h, ok := defaultRemoteHosts.get(body.HostID)
+	if !ok {
+		sendJSON(w, http.StatusNotFound, map[string]string{"error": "Remote host not found"})
+		return
+	}
+	out, err := executeRemoteWorkspaceAction(r.Context(), h, body.Action, body.Path, body.Content)
+	if err != nil {
+		sendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	sendJSON(w, http.StatusOK, map[string]any{"ok": true, "output": out})
 }
 
 func (s *Server) handleRemoteTunnelStop(w http.ResponseWriter, r *http.Request) {

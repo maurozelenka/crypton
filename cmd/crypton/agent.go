@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -1639,8 +1640,11 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				renderUIToolDef(),
 				fetchIssueToolDef(),
 				lspDiagnosticsToolDef(),
+				lspQueryToolDef(),
 				browserActionToolDef(),
 				remoteSSHExecToolDef(),
+				remoteWorkspaceToolDef(),
+				semanticRecallToolDef(),
 				fetchPRCommentsToolDef(),
 			)
 			allowed["spawn_subagent"] = true
@@ -1658,8 +1662,11 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			allowed["render_ui"] = true
 			allowed["fetch_issue"] = true
 			allowed["lsp_diagnostics"] = true
+			allowed["lsp_query"] = true
 			allowed["browser_action"] = true
 			allowed["remote_ssh_exec"] = true
+			allowed["remote_workspace"] = true
+			allowed["semantic_recall"] = true
 			allowed["fetch_pr_comments"] = true
 			for i, gt := range defaultMCPGateway.listConnectedTools() {
 				if i >= 16 {
@@ -2154,6 +2161,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			var resp *http.Response
 			var err error
 			if useNative {
+				payload["cache_prompt"] = true
 				resp, err = s.nativeCompletion(r.Context(), payload)
 			} else {
 				cleanBase := strings.TrimRight(strings.TrimSpace(body.BaseURL), "/")
@@ -2348,12 +2356,17 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 					continue
 				}
 			}
+			ollamaKeepAlive := strings.TrimSpace(os.Getenv("CRYPTON_OLLAMA_KEEP_ALIVE"))
+			if ollamaKeepAlive == "" {
+				ollamaKeepAlive = "15m"
+			}
 			ollamaReq := map[string]any{
-				"model":    body.Model,
-				"messages": convo,
-				"tools":    activeTools,
-				"stream":   true,
-				"options":  opts,
+				"model":      body.Model,
+				"messages":   convo,
+				"tools":      activeTools,
+				"stream":     true,
+				"keep_alive": ollamaKeepAlive,
+				"options":    opts,
 			}
 			if body.ThinkingLevel == "off" {
 				ollamaReq["think"] = false
@@ -2898,6 +2911,23 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				} else {
 					msg = run.call(r.Context(), call)
 				}
+			case "lsp_query":
+				if allowed["lsp_query"] {
+					action, _ := call.Function.Arguments["action"].(string)
+					p, _ := call.Function.Arguments["path"].(string)
+					lnF, _ := call.Function.Arguments["line"].(float64)
+					colF, _ := call.Function.Arguments["col"].(float64)
+					q, _ := call.Function.Arguments["query"].(string)
+					res, eng, qerr := s.executeLSPQuery(r.Context(), workspacePath, action, p, int(lnF), int(colF), q)
+					if qerr != nil {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: " + qerr.Error()}
+					} else {
+						b, _ := json.MarshalIndent(map[string]any{"engine": eng, "result": res}, "", "  ")
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: string(b)}
+					}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
 			case "browser_action":
 				if allowed["browser_action"] {
 					action, _ := call.Function.Arguments["action"].(string)
@@ -2908,7 +2938,44 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 					res := defaultBrowserAgent.executeAction(r.Context(), browserActionRequest{
 						Action: action, URL: u, Selector: sel, Text: txt, Expression: expr,
 					})
+					if res.OK && res.Screenshot != "" {
+						if cleanB64, mime, verr := validateToolImageBase64(res.Screenshot); verr == nil {
+							writeSSE(map[string]any{"agent_event": "tool_image", "mimeType": mime, "data": cleanB64, "label": "Browser screenshot"})
+							res.Screenshot = "[attached as multimodal vision image]"
+							msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "", Images: []string{cleanB64}}
+							b, _ := json.MarshalIndent(res, "", "  ")
+							msg.Content = string(b)
+							break
+						}
+					}
 					b, _ := json.MarshalIndent(res, "", "  ")
+					msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: string(b)}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "remote_workspace":
+				if allowed["remote_workspace"] {
+					hostID, _ := call.Function.Arguments["host_id"].(string)
+					action, _ := call.Function.Arguments["action"].(string)
+					p, _ := call.Function.Arguments["path"].(string)
+					content, _ := call.Function.Arguments["content"].(string)
+					h, ok := defaultRemoteHosts.get(hostID)
+					if !ok {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: remote host not found: " + hostID}
+					} else if out, rerr := executeRemoteWorkspaceAction(r.Context(), h, action, p, content); rerr != nil {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: " + rerr.Error()}
+					} else {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: out}
+					}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "semantic_recall":
+				if allowed["semantic_recall"] {
+					q, _ := call.Function.Arguments["query"].(string)
+					topKF, _ := call.Function.Arguments["top_k"].(float64)
+					hits := s.semanticSearchWorkspace(r.Context(), workspacePath, q, int(topKF))
+					b, _ := json.MarshalIndent(hits, "", "  ")
 					msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: string(b)}
 				} else {
 					msg = run.call(r.Context(), call)

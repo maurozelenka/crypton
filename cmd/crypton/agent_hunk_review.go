@@ -187,8 +187,38 @@ func (s *Server) handleAgentDiffApplyHunks(w http.ResponseWriter, r *http.Reques
 		sendJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
+	dpoRecorded := false
+	_, allHunks := parseUnifiedDiffHunks(body.Patch)
+	acceptedSet := make(map[string]bool, len(body.AcceptedIDs))
+	for _, id := range body.AcceptedIDs {
+		acceptedSet[id] = true
+	}
+	var rejectedIDs []string
+	for _, hk := range allHunks {
+		if !acceptedSet[hk.ID] {
+			rejectedIDs = append(rejectedIDs, hk.ID)
+		}
+	}
+	if len(rejectedIDs) > 0 {
+		rejectedPatch := buildSelectiveHunkPatch(body.Patch, rejectedIDs)
+		if strings.TrimSpace(rejectedPatch) != "" {
+			defaultTrajectoryStore.record(body.Workspace, trajectoryRecord{
+				Mode:           "hunk_review",
+				Prompt:         "Selective hunk review preference",
+				ChosenModel:    "user-accepted",
+				ChosenOutput:   selected,
+				ChosenDiff:     selected,
+				ChosenScore:    100,
+				RejectedModel:  "user-rejected",
+				RejectedOutput: rejectedPatch,
+				RejectedScore:  0,
+				Verified:       true,
+			})
+			dpoRecorded = true
+		}
+	}
 	s.index.invalidate(body.Workspace)
-	sendJSON(w, http.StatusOK, map[string]any{"ok": true, "appliedHunks": len(body.AcceptedIDs)})
+	sendJSON(w, http.StatusOK, map[string]any{"ok": true, "appliedHunks": len(body.AcceptedIDs), "rejectedHunks": len(rejectedIDs), "dpoRecorded": dpoRecorded})
 }
 
 func (s *Server) handleCheckpointSafetyCheck(w http.ResponseWriter, r *http.Request) {

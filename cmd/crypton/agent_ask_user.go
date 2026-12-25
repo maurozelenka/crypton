@@ -82,6 +82,24 @@ func (b *askUserBroker) answer(questionID, response string) bool {
 	}
 }
 
+func (b *askUserBroker) listPending() []pendingUserQuestion {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]pendingUserQuestion, 0, len(b.pending))
+	for _, q := range b.pending {
+		opts := make([]string, len(q.Options))
+		copy(opts, q.Options)
+		out = append(out, pendingUserQuestion{
+			ID:            q.ID,
+			TurnID:        q.TurnID,
+			Question:      q.Question,
+			Options:       opts,
+			AllowFreeText: q.AllowFreeText,
+		})
+	}
+	return out
+}
+
 func askUserToolDef() map[string]any {
 	return map[string]any{
 		"type": "function",

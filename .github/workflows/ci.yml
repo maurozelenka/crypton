@@ -7,7 +7,7 @@ on:
     branches: [main]
 
 jobs:
-  build:
+  linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,16 +32,45 @@ jobs:
           python -m py_compile scripts/benchmark.py scripts/sync_catalog.py
           python scripts/sync_catalog.py --stats
 
-      - name: Build frontend (TypeScript + Vite)
-        working-directory: client
+      - name: Test & build frontend (TypeScript + Vite)
         run: |
-          npm install --legacy-peer-deps
-          npm test
-          npm run build
+          npm --prefix client install --legacy-peer-deps
+          node --experimental-strip-types --test client/tests/security.test.mjs
+          npm --prefix client run build
 
-      - name: Build native Go proxy (Linux & Windows)
+      - name: Vet, race-test & build Go binary (Linux)
         run: |
           go vet ./...
-          go test ./...
+          go test -race -count=1 ./cmd/crypton
           go build -ldflags="-s -w" -o crypton ./cmd/crypton
-          GOOS=windows GOARCH=amd64 go build -ldflags="-s -w -H=windowsgui" -o crypton.exe ./cmd/crypton
+          sha256sum crypton
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Test & build frontend (TypeScript + Vite)
+        shell: pwsh
+        run: |
+          npm --prefix client install --legacy-peer-deps
+          node --experimental-strip-types --test client/tests/security.test.mjs
+          npm --prefix client run build
+
+      - name: Vet, test & build Windows GUI binary
+        shell: pwsh
+        run: |
+          go vet ./...
+          go test -count=1 ./cmd/crypton
+          go build -ldflags="-s -w -H=windowsgui" -o crypton.exe ./cmd/crypton
+          Get-FileHash crypton.exe -Algorithm SHA256

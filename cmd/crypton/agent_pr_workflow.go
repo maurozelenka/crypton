@@ -311,6 +311,162 @@ func (s *Server) handleAgentPRCreate(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func parseGitRemoteURL(rawURL string) (provider, repo string) {
+	s := strings.TrimSpace(rawURL)
+	s = strings.TrimSuffix(s, ".git")
+	if s == "" {
+		return "", ""
+	}
+	var host, path string
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil {
+			host = strings.ToLower(u.Hostname())
+			path = strings.Trim(u.Path, "/")
+		}
+	} else if idx := strings.Index(s, "@"); idx >= 0 {
+		rest := s[idx+1:]
+		if colon := strings.Index(rest, ":"); colon >= 0 {
+			host = strings.ToLower(rest[:colon])
+			path = strings.Trim(rest[colon+1:], "/")
+		}
+	}
+	if path == "" {
+		return "", ""
+	}
+	switch {
+	case strings.Contains(host, "github"):
+		return "github", path
+	case strings.Contains(host, "gitlab"):
+		return "gitlab", path
+	default:
+		return "", path
+	}
+}
+
+func detectWorkspaceGitRemote(ctx context.Context, workspace string) (provider, repo, rawURL string) {
+	if strings.TrimSpace(workspace) == "" {
+		return "", "", ""
+	}
+	c, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(c, "git", "remote", "get-url", "origin")
+	cmd.Dir = workspace
+	hideCmdWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", "", ""
+	}
+	rawURL = strings.TrimSpace(string(out))
+	provider, repo = parseGitRemoteURL(rawURL)
+	return provider, repo, rawURL
+}
+
+func replyToPRReviewComment(ctx context.Context, provider, repo string, prNumber int, commentID int64, body, baseURL, tokenRef string) error {
+	c, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	token := ""
+	if strings.TrimSpace(tokenRef) != "" {
+		var err error
+		token, err = resolveSecretRef(c, tokenRef)
+		if err != nil {
+			return err
+		}
+	}
+	if strings.ToLower(strings.TrimSpace(provider)) == "gitlab" {
+		apiBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+		if apiBase == "" {
+			apiBase = "https://gitlab.com"
+		}
+		endpoint := fmt.Sprintf("%s/api/v4/projects/%s/merge_requests/%d/notes", apiBase, url.PathEscape(repo), prNumber)
+		payload, _ := json.Marshal(map[string]any{"body": body})
+		hr, err := http.NewRequestWithContext(c, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return err
+		}
+		hr.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			hr.Header.Set("PRIVATE-TOKEN", token)
+		}
+		resp, err := (&http.Client{Timeout: 12 * time.Second}).Do(hr)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return fmt.Errorf("gitlab reply HTTP %d", resp.StatusCode)
+		}
+		return nil
+	}
+	apiBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if apiBase == "" {
+		apiBase = "https://api.github.com"
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/pulls/%d/comments/%d/replies", apiBase, repo, prNumber, commentID)
+	payload, _ := json.Marshal(map[string]any{"body": body})
+	hr, err := http.NewRequestWithContext(c, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	hr.Header.Set("Content-Type", "application/json")
+	hr.Header.Set("Accept", "application/vnd.github+json")
+	if token != "" {
+		hr.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := (&http.Client{Timeout: 12 * time.Second}).Do(hr)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("github reply HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func (s *Server) handleAgentPRDetect(w http.ResponseWriter, r *http.Request) {
+	if !localRequest(r) {
+		sendJSON(w, http.StatusForbidden, map[string]string{"error": "Local requests only"})
+		return
+	}
+	ws := strings.TrimSpace(r.URL.Query().Get("workspace"))
+	prov, repo, rawURL := detectWorkspaceGitRemote(r.Context(), ws)
+	sendJSON(w, http.StatusOK, map[string]any{
+		"ok":       repo != "",
+		"provider": prov,
+		"repo":     repo,
+		"remote":   rawURL,
+	})
+}
+
+func (s *Server) handleAgentPRReply(w http.ResponseWriter, r *http.Request) {
+	if !localRequest(r) {
+		sendJSON(w, http.StatusForbidden, map[string]string{"error": "Local requests only"})
+		return
+	}
+	if r.Method != http.MethodPost {
+		sendJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "Method not allowed"})
+		return
+	}
+	var body struct {
+		Provider  string `json:"provider"`
+		Repo      string `json:"repo"`
+		PRNumber  int    `json:"prNumber"`
+		CommentID int64  `json:"commentId"`
+		Body      string `json:"body"`
+		BaseURL   string `json:"baseUrl"`
+		Secret    string `json:"secret"`
+	}
+	if err := readJSONBody(r, &body); err != nil || strings.TrimSpace(body.Repo) == "" || body.PRNumber <= 0 || strings.TrimSpace(body.Body) == "" {
+		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing repo, prNumber, or body"})
+		return
+	}
+	if err := replyToPRReviewComment(r.Context(), body.Provider, body.Repo, body.PRNumber, body.CommentID, body.Body, body.BaseURL, body.Secret); err != nil {
+		sendJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	sendJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (s *Server) handleAgentPRComments(w http.ResponseWriter, r *http.Request) {
 	if !localRequest(r) {
 		sendJSON(w, http.StatusForbidden, map[string]string{"error": "Local requests only"})

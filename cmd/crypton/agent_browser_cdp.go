@@ -23,8 +23,15 @@ type browserConsoleEntry struct {
 	At    string `json:"at"`
 }
 
+type browserAXNode struct {
+	Ref   string `json:"ref"`
+	Role  string `json:"role"`
+	Name  string `json:"name"`
+	Value string `json:"value,omitempty"`
+}
+
 type browserActionRequest struct {
-	Action     string `json:"action"` // navigate | eval | click | type | screenshot | console | close
+	Action     string `json:"action"` // navigate | eval | click | click_ax | type | axtree | screenshot | console | close
 	URL        string `json:"url,omitempty"`
 	Selector   string `json:"selector,omitempty"`
 	Text       string `json:"text,omitempty"`
@@ -37,6 +44,7 @@ type browserActionResult struct {
 	Action      string                `json:"action"`
 	URL         string                `json:"url,omitempty"`
 	Result      string                `json:"result,omitempty"`
+	AXTree      []browserAXNode       `json:"axTree,omitempty"`
 	Screenshot  string                `json:"screenshot,omitempty"`
 	ConsoleLogs []browserConsoleEntry `json:"consoleLogs,omitempty"`
 	Error       string                `json:"error,omitempty"`
@@ -47,17 +55,17 @@ func browserActionToolDef() map[string]any {
 		"type": "function",
 		"function": map[string]any{
 			"name":        "browser_action",
-			"description": "Drive a headless Chromium/Edge browser over Chrome DevTools Protocol (CDP) to navigate localhost or public https URLs, click elements, type text, evaluate JavaScript, read console errors, and capture base64 screenshots.",
+			"description": "Drive a headless Chromium/Edge browser over Chrome DevTools Protocol (CDP) to navigate localhost or public https URLs (waiting for load), inspect the compact Accessibility Tree (axtree), click by CSS selector or AX ref (click_ax), type text, evaluate JavaScript, read console errors, and capture screenshots (streamed as multimodal vision input).",
 			"parameters": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"action": map[string]any{
 						"type": "string",
-						"enum": []string{"navigate", "eval", "click", "type", "screenshot", "console", "close"},
+						"enum": []string{"navigate", "axtree", "click", "click_ax", "type", "eval", "screenshot", "console", "close"},
 					},
 					"url":        map[string]any{"type": "string", "description": "Target URL for navigate (localhost, 127.0.0.1, or public https)."},
-					"selector":   map[string]any{"type": "string", "description": "CSS selector for click or type."},
-					"text":       map[string]any{"type": "string", "description": "Text to type for type action."},
+					"selector":   map[string]any{"type": "string", "description": "CSS selector for click/type, or AX ref (e.g. ax-1) for click_ax."},
+					"text":       map[string]any{"type": "string", "description": "Text to type for type action, or accessible name fallback for click_ax."},
 					"expression": map[string]any{"type": "string", "description": "JavaScript expression for eval action."},
 				},
 				"required": []string{"action"},
@@ -122,12 +130,14 @@ type cdpPending struct {
 }
 
 type cdpClient struct {
-	conn    *websocket.Conn
-	mu      sync.Mutex
-	nextID  int
-	pending map[int]*cdpPending
-	console []browserConsoleEntry
-	closed  bool
+	conn      *websocket.Conn
+	mu        sync.Mutex
+	nextID    int
+	pending   map[int]*cdpPending
+	console   []browserConsoleEntry
+	loadChans []chan struct{}
+	lastAX    map[string]browserAXNode
+	closed    bool
 }
 
 func dialCDPClient(ctx context.Context, wsURL string) (*cdpClient, error) {
@@ -147,6 +157,7 @@ func dialCDPClient(ctx context.Context, wsURL string) (*cdpClient, error) {
 	c := &cdpClient{
 		conn:    conn,
 		pending: make(map[int]*cdpPending),
+		lastAX:  make(map[string]browserAXNode),
 	}
 	go c.readLoop()
 	return c, nil
@@ -162,6 +173,10 @@ func (c *cdpClient) readLoop() {
 				close(p.ch)
 				delete(c.pending, id)
 			}
+			for _, lch := range c.loadChans {
+				close(lch)
+			}
+			c.loadChans = nil
 			c.mu.Unlock()
 			return
 		}
@@ -170,9 +185,6 @@ func (c *cdpClient) readLoop() {
 			Method string          `json:"method"`
 			Params json.RawMessage `json:"params"`
 			Result json.RawMessage `json:"result"`
-			Error  *struct {
-				Message string `json:"message"`
-			} `json:"error"`
 		}
 		if json.Unmarshal(msg, &env) != nil {
 			continue
@@ -191,6 +203,14 @@ func (c *cdpClient) readLoop() {
 			continue
 		}
 		switch env.Method {
+		case "Page.loadEventFired":
+			c.mu.Lock()
+			chs := c.loadChans
+			c.loadChans = nil
+			c.mu.Unlock()
+			for _, ch := range chs {
+				close(ch)
+			}
 		case "Runtime.consoleAPICalled":
 			var p struct {
 				Type string `json:"type"`
@@ -221,6 +241,14 @@ func (c *cdpClient) readLoop() {
 			}
 		}
 	}
+}
+
+func (c *cdpClient) registerLoadWaiter() chan struct{} {
+	ch := make(chan struct{})
+	c.mu.Lock()
+	c.loadChans = append(c.loadChans, ch)
+	c.mu.Unlock()
+	return ch
 }
 
 func (c *cdpClient) appendConsole(level, text string) {
@@ -302,6 +330,68 @@ func (c *cdpClient) close() {
 	_ = c.conn.Close()
 }
 
+var interestingAXRoles = map[string]bool{
+	"button":    true,
+	"link":      true,
+	"textbox":   true,
+	"searchbox": true,
+	"combobox":  true,
+	"checkbox":  true,
+	"radio":     true,
+	"tab":       true,
+	"menuitem":  true,
+	"heading":   true,
+	"switch":    true,
+}
+
+func parseCDPFullAXTree(raw json.RawMessage) []browserAXNode {
+	var resp struct {
+		Nodes []struct {
+			Ignored bool `json:"ignored"`
+			Role    struct {
+				Value string `json:"value"`
+			} `json:"role"`
+			Name struct {
+				Value string `json:"value"`
+			} `json:"name"`
+			Value struct {
+				Value any `json:"value"`
+			} `json:"value"`
+		} `json:"nodes"`
+	}
+	if json.Unmarshal(raw, &resp) != nil {
+		return nil
+	}
+	out := make([]browserAXNode, 0, 32)
+	for _, n := range resp.Nodes {
+		if n.Ignored {
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(n.Role.Value))
+		if !interestingAXRoles[role] {
+			continue
+		}
+		name := strings.TrimSpace(n.Name.Value)
+		val := ""
+		if n.Value.Value != nil {
+			val = strings.TrimSpace(fmt.Sprint(n.Value.Value))
+		}
+		if name == "" && val == "" {
+			continue
+		}
+		out = append(out, browserAXNode{
+			Ref:   fmt.Sprintf("ax-%d", len(out)+1),
+			Role:  role,
+			Name:  headTailTrim(name, 80, 20),
+			Value: headTailTrim(val, 60, 20),
+		})
+		if len(out) >= 80 {
+			break
+		}
+	}
+	return out
+}
+
 type browserAgentManager struct {
 	mu      sync.Mutex
 	client  *cdpClient
@@ -328,6 +418,7 @@ func (b *browserAgentManager) ensureSession(ctx context.Context, explicitWS stri
 		b.wsURL = explicitWS
 		_, _ = cl.call(ctx, "Page.enable", nil)
 		_, _ = cl.call(ctx, "Runtime.enable", nil)
+		_, _ = cl.call(ctx, "Accessibility.enable", nil)
 		return cl, nil
 	}
 	if b.client != nil {
@@ -407,6 +498,7 @@ func (b *browserAgentManager) ensureSession(ctx context.Context, explicitWS stri
 	b.wsURL = ws
 	_, _ = cl.call(ctx, "Page.enable", nil)
 	_, _ = cl.call(ctx, "Runtime.enable", nil)
+	_, _ = cl.call(ctx, "Accessibility.enable", nil)
 	return cl, nil
 }
 
@@ -446,9 +538,15 @@ func (b *browserAgentManager) executeAction(ctx context.Context, req browserActi
 		if err := validateBrowserTargetURL(req.URL); err != nil {
 			return browserActionResult{OK: false, Action: action, Error: err.Error()}
 		}
+		loadCh := cl.registerLoadWaiter()
 		raw, cerr := cl.call(c, "Page.navigate", map[string]any{"url": req.URL})
 		if cerr != nil {
 			return browserActionResult{OK: false, Action: action, Error: cerr.Error()}
+		}
+		select {
+		case <-loadCh:
+		case <-time.After(1500 * time.Millisecond):
+		case <-c.Done():
 		}
 		return browserActionResult{
 			OK:          true,
@@ -457,6 +555,44 @@ func (b *browserAgentManager) executeAction(ctx context.Context, req browserActi
 			Result:      string(raw),
 			ConsoleLogs: cl.consoleLogs(),
 		}
+	case "axtree":
+		raw, cerr := cl.call(c, "Accessibility.getFullAXTree", nil)
+		if cerr != nil {
+			return browserActionResult{OK: false, Action: action, Error: cerr.Error()}
+		}
+		nodes := parseCDPFullAXTree(raw)
+		cl.mu.Lock()
+		cl.lastAX = make(map[string]browserAXNode, len(nodes))
+		for _, n := range nodes {
+			cl.lastAX[n.Ref] = n
+		}
+		cl.mu.Unlock()
+		return browserActionResult{
+			OK:          true,
+			Action:      action,
+			AXTree:      nodes,
+			ConsoleLogs: cl.consoleLogs(),
+		}
+	case "click_ax":
+		target := strings.TrimSpace(req.Selector)
+		targetName := strings.TrimSpace(req.Text)
+		if target != "" {
+			cl.mu.Lock()
+			if node, ok := cl.lastAX[target]; ok && node.Name != "" {
+				targetName = node.Name
+			}
+			cl.mu.Unlock()
+		}
+		if targetName == "" {
+			return browserActionResult{OK: false, Action: action, Error: "unknown AX ref or empty target name"}
+		}
+		nameJSON, _ := json.Marshal(strings.ToLower(targetName))
+		expr := fmt.Sprintf(`(()=>{const want=%s;const els=Array.from(document.querySelectorAll('button,a,input,select,textarea,[role="button"],[role="link"],[role="tab"],[role="menuitem"]'));const el=els.find(e=>((e.getAttribute('aria-label')||e.innerText||e.value||e.textContent||'').trim().toLowerCase().includes(want)));if(!el)return {ok:false,error:"ax target not found"};el.click();return {ok:true,tag:el.tagName,text:(el.innerText||el.getAttribute('aria-label')||'').slice(0,60)};})()`, string(nameJSON))
+		raw, cerr := cl.call(c, "Runtime.evaluate", map[string]any{"expression": expr, "returnByValue": true})
+		if cerr != nil {
+			return browserActionResult{OK: false, Action: action, Error: cerr.Error()}
+		}
+		return browserActionResult{OK: true, Action: action, Result: string(raw), ConsoleLogs: cl.consoleLogs()}
 	case "eval":
 		raw, cerr := cl.call(c, "Runtime.evaluate", map[string]any{
 			"expression":    req.Expression,
