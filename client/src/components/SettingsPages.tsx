@@ -26,7 +26,7 @@ import { GlassSlider } from "@/components/ui/glass-controls";
 import { accents } from "@/components/Welcome";
 import { cn } from "@/lib/utils";
 import KeyReveal from "@/components/KeyReveal";
-import { MCPGatewaySection, RemoteSSHSection, SecretVaultAndImportSection } from "@/components/SettingsIntegrations";
+import { MCPGatewaySection, RemoteSSHSection, SecretVaultAndImportSection, SystemDoctorSection } from "@/components/SettingsIntegrations";
 
 function Switch({
   checked,
@@ -172,7 +172,12 @@ export type SettingsPagesProps = {
 
 export function buildSettingsPages(p: SettingsPagesProps): Record<SettingsPageId, React.ReactNode> {
   return {
-    general: <GeneralPage {...p} />,
+    general: (
+      <>
+        <GeneralPage {...p} />
+        <SystemDoctorSection onToast={p.onToast} />
+      </>
+    ),
     appearance: <AppearancePage {...p} />,
     voice: <VoicePage {...p} />,
     providers: (

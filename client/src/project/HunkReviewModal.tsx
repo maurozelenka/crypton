@@ -23,6 +23,8 @@ export default function HunkReviewModal({ workspacePath, patch, onClose, onAppli
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [revisionPrompt, setRevisionPrompt] = useState("");
+  const [revStatus, setRevStatus] = useState("");
 
   useEffect(() => {
     let cancel = false;
@@ -73,6 +75,41 @@ export default function HunkReviewModal({ workspacePath, patch, onClose, onAppli
     }
   };
 
+  const hasFeedback = hunks.some((h) => !selected[h.id] || Boolean(notes[h.id]?.trim()));
+
+  const generateRevision = async () => {
+    setBusy(true);
+    setErr("");
+    setRevStatus("");
+    try {
+      const rejectedIds = hunks.filter((h) => !selected[h.id]).map((h) => h.id);
+      const resp = await fetch("/api/agent/diff/revise", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workspace: workspacePath || "",
+          patch,
+          notes,
+          rejectedIds,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.revisionPrompt) {
+        setErr(data.error || "Add a hunk note or uncheck a hunk first.");
+        return;
+      }
+      setRevisionPrompt(String(data.revisionPrompt));
+      try {
+        await navigator.clipboard.writeText(String(data.revisionPrompt));
+        setRevStatus(`Revision prompt copied (${data.lessonsRecorded || 0} Reflexion lesson(s) saved)`);
+      } catch {
+        setRevStatus(`Revision prompt ready (${data.lessonsRecorded || 0} Reflexion lesson(s) saved)`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
       <div className="flex max-h-[85vh] w-full max-w-3xl flex-col border border-white/[0.12] bg-[#0e0e12] text-zinc-200 shadow-2xl">
@@ -84,6 +121,16 @@ export default function HunkReviewModal({ workspacePath, patch, onClose, onAppli
             </div>
           </div>
           <div className="flex items-center gap-2">
+            {hasFeedback && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void generateRevision()}
+                className="rounded-md bg-sky-500/20 px-2.5 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/30 disabled:opacity-40 cursor-pointer"
+              >
+                Generate Revision
+              </button>
+            )}
             <button
               type="button"
               disabled={busy}
@@ -103,6 +150,14 @@ export default function HunkReviewModal({ workspacePath, patch, onClose, onAppli
           </div>
         </div>
         {err && <div className="border-b border-red-500/30 bg-red-500/10 px-4 py-1.5 text-[11px] text-red-300">{err}</div>}
+        {revStatus && (
+          <div className="border-b border-sky-500/25 bg-sky-500/10 px-4 py-2 text-[11px] text-sky-200">
+            <div>{revStatus}</div>
+            {revisionPrompt && (
+              <pre className="mt-1.5 max-h-28 overflow-auto font-mono text-[9.5px] text-zinc-200 whitespace-pre-wrap">{revisionPrompt}</pre>
+            )}
+          </div>
+        )}
         <div className="min-h-0 flex-1 overflow-y-auto">
           {hunks.map((h) => {
             const on = Boolean(selected[h.id]);

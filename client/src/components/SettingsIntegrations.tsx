@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Download, KeyRound, Plug, Plus, Server, Trash2 } from "lucide-react";
+import { Copy, Download, KeyRound, Plug, Plus, RefreshCw, Server, Stethoscope, Trash2 } from "lucide-react";
 import KeyReveal from "@/components/KeyReveal";
 
 type MCPSrv = {
@@ -416,6 +416,94 @@ export function SecretVaultAndImportSection({ onToast }: { onToast: (msg: string
             </div>
           ))}
         </div>
+      </div>
+    </div>
+  );
+}
+
+type DoctorCheck = {
+  name: string;
+  installed: boolean;
+  path?: string;
+  optional?: boolean;
+  installHint?: string;
+};
+
+export function SystemDoctorSection({ onToast }: { onToast: (msg: string) => void }) {
+  const [checks, setChecks] = useState<DoctorCheck[]>([]);
+  const [meta, setMeta] = useState<{ os?: string; gpu?: string; ramFreeGB?: number; ramTotalGB?: number; secretBackend?: string }>({});
+  const [loading, setLoading] = useState(false);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const r = await fetch("/api/system/doctor");
+      if (r.ok) {
+        const d = await r.json();
+        if (Array.isArray(d.checks)) setChecks(d.checks);
+        setMeta({ os: d.os, gpu: d.gpu, ramFreeGB: d.ramFreeGB, ramTotalGB: d.ramTotalGB, secretBackend: d.secretBackend });
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  const copyHint = async (hint: string) => {
+    try {
+      await navigator.clipboard.writeText(hint);
+      onToast(`Copied: ${hint}`);
+    } catch {
+      onToast(hint);
+    }
+  };
+
+  return (
+    <div className="mt-5 border-t border-white/[0.08] pt-4">
+      <div className="flex items-center justify-between">
+        <div className="setting-section-title flex items-center gap-1.5">
+          <Stethoscope size={13} /> System Readiness &amp; LSP Doctor
+        </div>
+        <button
+          type="button"
+          onClick={() => void load()}
+          disabled={loading}
+          className="inline-flex items-center gap-1 border-0 bg-transparent text-[11px] text-zinc-400 hover:text-white cursor-pointer"
+        >
+          <RefreshCw size={11} className={loading ? "animate-spin" : ""} /> Refresh
+        </button>
+      </div>
+      {meta.os && (
+        <div className="mt-1 font-mono text-[10px] text-zinc-500">
+          {meta.os} · RAM {meta.ramFreeGB}/{meta.ramTotalGB}G · Vault {meta.secretBackend || "file"}{meta.gpu ? ` · ${meta.gpu}` : ""}
+        </div>
+      )}
+      <div className="mt-2 divide-y divide-white/[0.05] text-[12px]">
+        {checks.map((c) => (
+          <div key={c.name} className="flex items-center justify-between gap-2 py-1.5">
+            <div className="flex items-center gap-2">
+              <span className={`h-2 w-2 rounded-full ${c.installed ? "bg-emerald-400" : c.optional ? "bg-amber-400" : "bg-red-400"}`} />
+              <span className="font-mono text-[11.5px] text-zinc-100">{c.name}</span>
+              {c.optional && !c.installed && <span className="text-[10px] text-zinc-500">optional</span>}
+            </div>
+            {c.installed ? (
+              <span className="max-w-[260px] truncate font-mono text-[10px] text-zinc-500">{c.path || "ready"}</span>
+            ) : c.installHint ? (
+              <button
+                type="button"
+                onClick={() => void copyHint(c.installHint || "")}
+                className="inline-flex items-center gap-1 border-0 bg-transparent font-mono text-[10px] text-sky-300 hover:text-sky-200 cursor-pointer"
+              >
+                <Copy size={10} /> Copy install
+              </button>
+            ) : (
+              <span className="text-[10px] text-amber-300">missing</span>
+            )}
+          </div>
+        ))}
       </div>
     </div>
   );

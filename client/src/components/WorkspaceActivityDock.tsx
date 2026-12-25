@@ -333,9 +333,34 @@ export default function WorkspaceActivityDock({
   if (!showTasks && !showGit) return null;
 
   return (
-    <div className="mb-2 flex flex-col gap-1.5">
+    <div className="relative z-20 mb-4 flex flex-col gap-1.5">
       {showTasks && (
-        <div className="rounded-2xl border border-white/[0.1] bg-[#121216]/82 px-3.5 py-2.5 text-[12px] shadow-[0_12px_32px_-16px_rgba(0,0,0,0.85)] backdrop-blur-xl">
+        taskRows.length === 1 && !isSwarmSource && hasRunningTasks ? (
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#0d0d11]/95 px-3.5 py-2 text-[12px] shadow-[0_8px_24px_-12px_rgba(0,0,0,0.9)]">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <span className="flex w-4 shrink-0 items-center justify-center">
+                <LatticeLoader
+                  status="working"
+                  pattern="orbit"
+                  grid={3}
+                  shape="round"
+                  cellSize={3.5}
+                  gap={1.5}
+                  color="#fafafa"
+                  idleOpacity={0.22}
+                  glow
+                  hideLabel
+                  showTimer={false}
+                />
+              </span>
+              <span className="min-w-0 flex-1 truncate font-medium text-zinc-100">
+                <TextShimmer>{taskRows[0].label}</TextShimmer>
+              </span>
+            </div>
+            <span className="shrink-0 font-mono text-[10px] text-zinc-400">1 task</span>
+          </div>
+        ) : (
+        <div className="rounded-xl border border-white/[0.08] bg-[#0d0d11]/95 px-3.5 py-2.5 text-[12px] shadow-[0_8px_24px_-12px_rgba(0,0,0,0.9)]">
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"
@@ -433,10 +458,11 @@ export default function WorkspaceActivityDock({
             </div>
           )}
         </div>
+        )
       )}
 
       {showGit && (
-        <div className="rounded-2xl border border-white/[0.1] bg-[#121216]/82 shadow-[0_12px_32px_-16px_rgba(0,0,0,0.85)] backdrop-blur-xl">
+        <div className="rounded-xl border border-white/[0.08] bg-[#0d0d11]/95 shadow-[0_8px_24px_-12px_rgba(0,0,0,0.9)]">
           {gitExpanded && (
             <div className="max-h-48 overflow-y-auto border-b border-white/[0.08] px-2.5 py-2">
               <div className="mb-1 flex items-center justify-between px-1 text-[10px] uppercase tracking-wider text-zinc-500">

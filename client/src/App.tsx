@@ -3641,6 +3641,7 @@ export default function App() {
           const showDock = !isEmpty || Boolean(activeWorkspace);
           const promptBar = (
             <div className="relative mx-auto w-full max-w-[740px]">
+              <div className="relative z-20">
               {liveWidgets.length > 0 && (
                 <div className="mb-2 space-y-1.5">
                   {liveWidgets.map((w, i) => (
@@ -3724,6 +3725,8 @@ export default function App() {
                   onOpenSwarm={openSwarmPane}
                 />
               )}
+              </div>
+              <div className="relative w-full">
               {/* Animated crimson glow aura */}
               <div
                 aria-hidden="true"
@@ -4460,6 +4463,7 @@ export default function App() {
                 </div>
               </div>
               </SnowCap>
+              </div>
             </div>
           );
 

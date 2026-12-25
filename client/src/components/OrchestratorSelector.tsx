@@ -43,6 +43,7 @@ export type ExecutionMode =
   | "spec_swarm"
   | "best_of_n"
   | "cascade"
+  | "tdd"
   | "autopilot"
   | "pipeline";
 
@@ -111,6 +112,7 @@ const MODES: ModeMeta[] = [
   { id: "spec_swarm", label: "Spec Swarm", short: "Spec", desc: "Frozen contract + disjoint build", icon: FileCode2 },
   { id: "best_of_n", label: "Best-of-N", short: "Evolve", desc: "Diverse sampling + Gen 2 evolution", icon: Flame },
   { id: "cascade", label: "Cascade", short: "Cascade", desc: "Fast draft + verify gate escalation", icon: TrendingUp },
+  { id: "tdd", label: "TDD Red→Green", short: "TDD", desc: "Failing tests first, minimal fix, refactor", icon: Check },
   { id: "autopilot", label: "Autopilot", short: "Autopilot", desc: "Edit, verify, heal with failover", icon: RefreshCw },
   { id: "pipeline", label: "Chain", short: "Chain", desc: "Combine 2–4 topologies in order", icon: Workflow },
 ];
@@ -121,6 +123,7 @@ const CHAIN_CYCLE: ChainableMode[] = [
   "spec_swarm",
   "best_of_n",
   "cascade",
+  "tdd",
   "race",
   "cross_review",
   "red_blue",
@@ -136,6 +139,7 @@ const CHAIN_LABELS: Record<ChainableMode, string> = {
   spec_swarm: "Spec Swarm",
   best_of_n: "Best-of-N",
   cascade: "Cascade",
+  tdd: "TDD Red→Green",
   autopilot: "Autopilot",
 };
 
@@ -187,6 +191,7 @@ const BUILTIN_RECIPES: SavedRecipe[] = [
   },
   { id: "bp-evolve", name: "Open-Model Evolve", builtin: true, mode: "best_of_n", workerCount: 3, isolateWorktrees: true, autoVerify: true },
   { id: "bp-cascade", name: "Adaptive Cascade", builtin: true, mode: "cascade", workerCount: 2, isolateWorktrees: true, autoVerify: true },
+  { id: "bp-tdd", name: "TDD Red→Green", builtin: true, mode: "tdd", workerCount: 2, roles: ["tester", "implementer"], isolateWorktrees: true, autoVerify: true },
   { id: "bp-frontier", name: "Frontier Trio", builtin: true, mode: "orchestrator", workerCount: 3, roles: ["architect", "implementer", "tester"], isolateWorktrees: true, autoVerify: true },
   { id: "bp-redblue", name: "Red / Blue", builtin: true, mode: "red_blue", workerCount: 1 },
   { id: "bp-council", name: "Blind Council", builtin: true, mode: "council", workerCount: 3 },
@@ -382,6 +387,13 @@ function TopologyGraph({
               <path d="M 195 50 C 245 50, 250 74, 326 74" stroke="rgba(251,146,60,0.5)" strokeWidth="1.3" fill="none" strokeDasharray="3 3" />
             </>
           )}
+          {mode === "tdd" && (
+            <>
+              <path d="M 80 50 L 200 50" stroke="rgba(248,113,113,0.55)" strokeWidth="1.35" fill="none" />
+              <path d="M 200 50 L 320 50" stroke="rgba(52,211,153,0.55)" strokeWidth="1.35" fill="none" />
+              <path d="M 320 58 Q 200 92 80 58" stroke="rgba(56,189,248,0.35)" strokeWidth="1.1" fill="none" strokeDasharray="3 3" />
+            </>
+          )}
           {mode === "autopilot" && (
             <>
               <path d="M 110 50 L 210 50" stroke="rgba(255,255,255,0.24)" strokeWidth="1.35" fill="none" />
@@ -546,6 +558,23 @@ function TopologyGraph({
             </div>
             <button type="button" onClick={() => onPickSlot({ kind: "reviewer" })} className="orch-topo-node" style={{ left: "82%", top: "74%" }}>
               <span className="orch-topo-tag text-orange-300">Fail · Escalate</span>
+            </button>
+          </>
+        )}
+
+        {mode === "tdd" && (
+          <>
+            <button type="button" onClick={() => onPickSlot({ kind: "worker", index: 0 })} className="orch-topo-node" style={{ left: "20%", top: "50%" }}>
+              <span className="orch-topo-dot text-[9px] font-semibold text-red-300">RED</span>
+              <span className="orch-topo-tag">Fail Tests</span>
+            </button>
+            <button type="button" onClick={() => onPickSlot({ kind: "worker", index: 1 })} className="orch-topo-node" style={{ left: "50%", top: "50%" }}>
+              <span className="orch-topo-dot text-[9px] font-semibold text-emerald-300">GRN</span>
+              <span className="orch-topo-tag">Min Fix</span>
+            </button>
+            <button type="button" onClick={() => onPickSlot({ kind: "reviewer" })} className="orch-topo-node" style={{ left: "80%", top: "50%" }}>
+              <span className="orch-topo-dot text-[9px] font-semibold text-sky-300">REF</span>
+              <span className="orch-topo-tag">Refactor</span>
             </button>
           </>
         )}
@@ -780,6 +809,36 @@ export default function OrchestratorSelector({
     } catch {
       setPresetBadge("Error");
     } finally {
+      setLoadingPreset(false);
+    }
+  };
+
+  const runSmartTeam = async () => {
+    setLoadingPreset(true);
+    try {
+      const pRes = await fetch("/api/agent/orchestrate/presets");
+      const pData = pRes.ok ? await pRes.json() : { ready: [] };
+      const ready = Array.isArray(pData.ready) ? pData.ready : [];
+      const recRes = await fetch("/api/agent/orchestrate/recommend-team", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "tdd refactor implement", ready, preferLocalWorkers: true }),
+      });
+      if (recRes.ok) {
+        const rec = await recRes.json();
+        if (rec.coordinator && Array.isArray(rec.workers) && rec.workers.length > 0) {
+          onChange({
+            ...config,
+            mode: rec.routing?.chosenMode && rec.routing.chosenMode !== "pipeline" ? rec.routing.chosenMode : config.mode,
+            coordinator: rec.coordinator,
+            reviewer: rec.reviewer || config.reviewer,
+            workers: rec.workers.map((w: OrchestratorMember, i: number) => ({ ...w, id: w.id || `w${i + 1}` })),
+            isolateWorktrees: true,
+            autoVerify: true,
+          });
+        }
+      }
+    } catch { /* ignore */ } finally {
       setLoadingPreset(false);
     }
   };
@@ -1136,6 +1195,16 @@ export default function OrchestratorSelector({
                             <Plus size={11} /> Worker
                           </button>
                         )}
+                        <button
+                          type="button"
+                          onClick={() => void runSmartTeam()}
+                          disabled={loadingPreset}
+                          title="Pick optimal team from leaderboard + local open-weight workers"
+                          className="inline-flex items-center gap-1 border-0 bg-transparent p-0 text-[11px] font-medium text-sky-300 hover:text-sky-200 disabled:opacity-50 cursor-pointer"
+                        >
+                          <Sparkles size={10.5} />
+                          Smart Team
+                        </button>
                         <button
                           type="button"
                           onClick={() => void autoFillTeam()}
