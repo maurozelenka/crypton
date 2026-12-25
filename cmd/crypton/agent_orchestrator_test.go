@@ -650,3 +650,140 @@ func TestPipelineModeCombinesCouncilAndRedBlueStages(t *testing.T) {
 		t.Fatalf("expected stage 2 prompt to include stage 1 output")
 	}
 }
+
+func TestAutoTopologyMetaRouterSelectsOptimalModes(t *testing.T) {
+	srv := newTestOrchestratorServer()
+	cases := []struct {
+		prompt string
+		isGit  bool
+		want   string
+	}{
+		{"Compara la arquitectura de cache vs colas y sus trade-offs", false, "council"},
+		{"Arregla el bug donde falla el test de login", false, "autopilot"},
+		{"Audit concurrency race condition and harden edge cases", false, "red_blue"},
+		{"Diseña la arquitectura de auth y endurece la seguridad contra ataques", false, "pipeline"},
+		{"Implementa un nuevo endpoint con tests en varios archivos", true, "spec_swarm"},
+	}
+	for _, tc := range cases {
+		dec := chooseOptimalTopology(tc.prompt, 2, tc.isGit)
+		if dec.ChosenMode != tc.want {
+			t.Fatalf("prompt %q: expected %q, got %q (reason=%s)", tc.prompt, tc.want, dec.ChosenMode, dec.Reason)
+		}
+	}
+
+	// Verify HTTP /recommend endpoint
+	recBody, _ := json.Marshal(map[string]any{"prompt": "Compara arquitectura monolith vs microservices", "workerCount": 3})
+	recReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3005/api/agent/orchestrate/recommend", bytes.NewReader(recBody))
+	recReq.RemoteAddr = "127.0.0.1:54321"
+	recResp := httptest.NewRecorder()
+	srv.handleAgentOrchestrateRecommend(recResp, recReq)
+	if recResp.Code != http.StatusOK || !strings.Contains(recResp.Body.String(), `"chosenMode":"council"`) {
+		t.Fatalf("expected council recommendation, got %d: %s", recResp.Code, recResp.Body.String())
+	}
+
+	// Verify mode="auto" emits routing_decision event end-to-end
+	mock := newMockOpenAISSEServer(t, func(model, prompt string) (int, string) {
+		return 200, "AUTO_DONE"
+	})
+	autoPayload, _ := json.Marshal(orchestratorRequest{
+		Mode:   "auto",
+		Prompt: "Fix the failing unit test timeout bug",
+		Workers: []orchestratorModelSpec{
+			{ID: "w1", Label: "Worker", Provider: "openai", Model: "m1", BaseURL: mock.URL},
+		},
+	})
+	autoReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3005/api/agent/orchestrate", bytes.NewReader(autoPayload))
+	autoReq.RemoteAddr = "127.0.0.1:54321"
+	autoResp := httptest.NewRecorder()
+	srv.handleAgentOrchestrate(autoResp, autoReq)
+	if autoResp.Code != http.StatusOK || !strings.Contains(autoResp.Body.String(), `"orchestrator_event":"routing_decision"`) {
+		t.Fatalf("expected routing_decision event, got %d: %s", autoResp.Code, autoResp.Body.String())
+	}
+	if !strings.Contains(autoResp.Body.String(), `"chosenMode":"autopilot"`) {
+		t.Fatalf("expected auto router to pick autopilot for bugfix")
+	}
+}
+
+func TestMidFlightSteeringInjectsIntoSubsequentStage(t *testing.T) {
+	srv := newTestOrchestratorServer()
+	runID := "steer-unit-1"
+	var hooked orchestratorBoardMessage
+	defaultOrchestrator.create(orchestratorRunRecord{
+		RunID:  runID,
+		Mode:   "pipeline",
+		Status: "running",
+	}, nil)
+	defaultOrchestrator.setSteerHook(runID, func(m orchestratorBoardMessage) {
+		hooked = m
+	})
+
+	steerBody, _ := json.Marshal(map[string]string{
+		"runId":   runID,
+		"message": "Use strict error wrapping without panic",
+	})
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3005/api/agent/orchestrate/steer", bytes.NewReader(steerBody))
+	req.RemoteAddr = "127.0.0.1:54321"
+	rec := httptest.NewRecorder()
+	srv.handleAgentOrchestrateSteer(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on steer, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if hooked.Kind != "steer" || !strings.Contains(hooked.Content, "strict error wrapping") {
+		t.Fatalf("expected steer hook callback, got %+v", hooked)
+	}
+	suffix := defaultOrchestrator.steeringPromptSuffix(runID)
+	if !strings.Contains(suffix, "[LIVE USER STEERING DIRECTIVE]") || !strings.Contains(suffix, "strict error wrapping") {
+		t.Fatalf("expected steering suffix, got %q", suffix)
+	}
+}
+
+func TestLeaderboardRecordsRunsAndForkRerunsSingleWorker(t *testing.T) {
+	mock := newMockOpenAISSEServer(t, func(model, prompt string) (int, string) {
+		return 200, "FORK_OUTPUT from " + model
+	})
+	srv := newTestOrchestratorServer()
+	ws := t.TempDir()
+	runID := "lb-fork-1"
+	recObj := orchestratorRunRecord{
+		RunID:         runID,
+		Mode:          "race",
+		Prompt:        "Build cache",
+		WorkspacePath: ws,
+		Status:        "completed",
+		Workers: []orchestratorWorkerOutcome{
+			{WorkerID: "w1", Model: orchestratorModelSpec{Provider: "openai", Model: "winner-m", Label: "WinnerM"}, Status: "done", Winner: true, DurationMs: 120, TaskPrompt: "Build LRU cache"},
+			{WorkerID: "w2", Model: orchestratorModelSpec{Provider: "openai", Model: "runner-m", Label: "RunnerM"}, Status: "done", DurationMs: 250, TaskPrompt: "Build LRU cache"},
+		},
+	}
+	defaultOrchestrator.create(recObj, nil)
+	defaultLeaderboard.recordRun(recObj, ws)
+
+	lbReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3005/api/agent/orchestrate/leaderboard?workspace="+ws, nil)
+	lbReq.RemoteAddr = "127.0.0.1:54321"
+	lbRec := httptest.NewRecorder()
+	srv.handleAgentOrchestrateLeaderboard(lbRec, lbReq)
+	if lbRec.Code != http.StatusOK || !strings.Contains(lbRec.Body.String(), "winner-m") {
+		t.Fatalf("expected winner-m in leaderboard, got %d: %s", lbRec.Code, lbRec.Body.String())
+	}
+
+	forkBody, _ := json.Marshal(map[string]any{
+		"runId":    runID,
+		"workerId": "w2",
+		"model":    orchestratorModelSpec{Provider: "openai", Model: "fork-model", Label: "ForkModel", BaseURL: mock.URL},
+	})
+	forkReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3005/api/agent/orchestrate/fork", bytes.NewReader(forkBody))
+	forkReq.RemoteAddr = "127.0.0.1:54321"
+	forkRec := httptest.NewRecorder()
+	srv.handleAgentOrchestrateFork(forkRec, forkReq)
+	if forkRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on fork, got %d: %s", forkRec.Code, forkRec.Body.String())
+	}
+	if !strings.Contains(forkRec.Body.String(), "FORK_OUTPUT from fork-model") {
+		t.Fatalf("expected fork output, got: %s", forkRec.Body.String())
+	}
+	updated, ok := defaultOrchestrator.get(runID)
+	if !ok || len(updated.Workers) != 3 {
+		t.Fatalf("expected 3 workers after fork, got %d", len(updated.Workers))
+	}
+}

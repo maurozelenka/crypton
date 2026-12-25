@@ -168,15 +168,18 @@ type orchestratorRunRecord struct {
 	WinnerID         string                      `json:"winnerId,omitempty"`
 	AppliedWorkerID  string                      `json:"appliedWorkerId,omitempty"`
 	Consensus        *orchestratorConsensus      `json:"consensus,omitempty"`
-	Stages           []orchestratorStageState    `json:"stages,omitempty"`
-	Hardening        *orchestratorHardening      `json:"hardening,omitempty"`
-	Contract         *orchestratorContractReport `json:"contract,omitempty"`
-	Error            string                      `json:"error,omitempty"`
+	Stages           []orchestratorStageState     `json:"stages,omitempty"`
+	Hardening        *orchestratorHardening       `json:"hardening,omitempty"`
+	Contract         *orchestratorContractReport  `json:"contract,omitempty"`
+	Routing          *orchestratorRoutingDecision `json:"routing,omitempty"`
+	Error            string                       `json:"error,omitempty"`
 }
 
 type orchestratorActiveRun struct {
-	record orchestratorRunRecord
-	cancel context.CancelFunc
+	record   orchestratorRunRecord
+	cancel   context.CancelFunc
+	steering []string
+	onSteer  func(orchestratorBoardMessage)
 }
 
 type orchestratorStore struct {
@@ -251,7 +254,58 @@ func (st *orchestratorStore) finish(runID, status, errMsg string, started time.T
 	entry.record.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 	entry.record.DurationMs = time.Since(started).Milliseconds()
 	entry.cancel = nil
+	entry.onSteer = nil
 	return cloneOrchestratorRecord(entry.record)
+}
+
+func (st *orchestratorStore) setSteerHook(runID string, fn func(orchestratorBoardMessage)) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if entry, ok := st.runs[runID]; ok {
+		entry.onSteer = fn
+	}
+}
+
+func (st *orchestratorStore) pushSteer(runID, note string) (orchestratorBoardMessage, bool) {
+	msg := orchestratorBoardMessage{
+		ID:      fmt.Sprintf("steer-%d", time.Now().UnixNano()),
+		At:      time.Now().UTC().Format(time.RFC3339),
+		From:    "You",
+		Role:    "user",
+		Kind:    "steer",
+		Content: note,
+	}
+	st.mu.Lock()
+	entry, ok := st.runs[runID]
+	if !ok {
+		st.mu.Unlock()
+		return orchestratorBoardMessage{}, false
+	}
+	entry.steering = append(entry.steering, note)
+	entry.record.Board = append(entry.record.Board, msg)
+	hook := entry.onSteer
+	st.mu.Unlock()
+	// Invoke hook outside st.mu to guarantee zero lock-ordering cycles with sseMu.
+	if hook != nil {
+		hook(msg)
+	}
+	return msg, true
+}
+
+func (st *orchestratorStore) steeringPromptSuffix(runID string) string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	entry, ok := st.runs[runID]
+	if !ok || len(entry.steering) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\n[LIVE USER STEERING DIRECTIVE]\n")
+	for _, note := range entry.steering {
+		b.WriteString("- " + note + "\n")
+	}
+	b.WriteString("Prioritize these live instructions alongside the original request.")
+	return b.String()
 }
 
 func (st *orchestratorStore) cancel(runID string) bool {
@@ -737,7 +791,7 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 		req.Mode = "orchestrator"
 	}
 	switch req.Mode {
-	case "orchestrator", "cross_review", "race", "council", "red_blue", "spec_swarm", "autopilot", "pipeline":
+	case "auto", "orchestrator", "cross_review", "race", "council", "red_blue", "spec_swarm", "autopilot", "pipeline":
 	default:
 		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Unsupported mode: " + req.Mode})
 		return
@@ -791,9 +845,20 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 	}
 	defer cancel()
 
+	var routing *orchestratorRoutingDecision
+	effectiveMode := req.Mode
+	if req.Mode == "auto" {
+		dec := chooseOptimalTopology(prompt, len(req.Workers), canIsolate)
+		routing = &dec
+		effectiveMode = dec.ChosenMode
+		if len(dec.ChosenStages) > 0 {
+			req.Stages = dec.ChosenStages
+		}
+	}
+
 	record := orchestratorRunRecord{
 		RunID:            runID,
-		Mode:             req.Mode,
+		Mode:             effectiveMode,
 		Prompt:           prompt,
 		WorkspacePath:    ws,
 		Status:           "running",
@@ -803,6 +868,7 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 		Coordinator:      *req.Coordinator,
 		Workers:          []orchestratorWorkerOutcome{},
 		Board:            []orchestratorBoardMessage{},
+		Routing:          routing,
 	}
 	defaultOrchestrator.create(record, cancel)
 
@@ -818,6 +884,10 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 		payload["runId"] = runID
 		emitSSE(w, flusher, payload)
 	}
+	defaultOrchestrator.setSteerHook(runID, func(msg orchestratorBoardMessage) {
+		sendEvent(map[string]any{"orchestrator_event": "board", "message": msg})
+	})
+	defer defaultOrchestrator.setSteerHook(runID, nil)
 	addBoard := func(from, role, kind, content string) {
 		msg := orchestratorBoardMessage{
 			ID:      fmt.Sprintf("b-%d", time.Now().UnixNano()),
@@ -853,7 +923,11 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 		"orchestrator_event": "started",
 		"run":                record,
 	})
-	addBoard(req.Coordinator.displayName(), "coordinator", "status", fmt.Sprintf("Started %s swarm with %d worker(s).", req.Mode, len(req.Workers)))
+	if routing != nil {
+		sendEvent(map[string]any{"orchestrator_event": "routing_decision", "routing": routing})
+		addBoard("Meta-Router", "router", "plan", fmt.Sprintf("Auto-selected %s (%d%%): %s", routing.ChosenMode, routing.Confidence, routing.Reason))
+	}
+	addBoard(req.Coordinator.displayName(), "coordinator", "status", fmt.Sprintf("Started %s swarm with %d worker(s).", effectiveMode, len(req.Workers)))
 
 	runOneWorker := func(task orchestratorSubtask, spec orchestratorModelSpec, agentMode string, isolate bool, round int) orchestratorWorkerOutcome {
 		wStart := time.Now()
@@ -887,8 +961,9 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 			sys = roleLine
 		}
 
+		effectivePrompt := task.Prompt + defaultOrchestrator.steeringPromptSuffix(runID)
 		out, used, fbFrom, tc, err := s.runWorkerWithFailover(
-			runCtx, r, spec, req.Fallbacks, agentMode, workerWS, sys, task.Prompt, req,
+			runCtx, r, spec, req.Fallbacks, agentMode, workerWS, sys, effectivePrompt, req,
 			func(delta string) {
 				sendEvent(map[string]any{"orchestrator_event": "worker_delta", "workerId": wk.WorkerID, "delta": delta})
 			},
@@ -1445,7 +1520,7 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var synthesis, winnerID, finalErr string
-	if req.Mode == "pipeline" {
+	if effectiveMode == "pipeline" {
 		stages := req.Stages
 		if len(stages) == 0 {
 			stages = []orchestratorStageSpec{
@@ -1510,7 +1585,7 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	} else {
-		synthesis, winnerID, finalErr = executeMode(req.Mode, prompt, "", req.MaxRounds, true)
+		synthesis, winnerID, finalErr = executeMode(effectiveMode, prompt, "", req.MaxRounds, true)
 	}
 
 	defaultOrchestrator.update(runID, func(rec *orchestratorRunRecord) {
@@ -1524,6 +1599,7 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 		finalStatus = "failed"
 	}
 	doneRec := defaultOrchestrator.finish(runID, finalStatus, finalErr, started)
+	defaultLeaderboard.recordRun(doneRec, ws)
 	sendEvent(map[string]any{"orchestrator_event": "completed", "run": doneRec})
 	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 	if flusher != nil {
@@ -1697,6 +1773,7 @@ func (s *Server) handleAgentOrchestratePresets(w http.ResponseWriter, r *http.Re
 	}
 	modes := []map[string]string{
 		{"id": "single", "label": "Single", "description": "Standard single-model assistant or coding agent"},
+		{"id": "auto", "label": "Auto", "description": "Automatically selects the best topology or chain per prompt"},
 		{"id": "orchestrator", "label": "Orchestrator", "description": "Coordinator plans subtasks, workers run in parallel, coordinator synthesizes"},
 		{"id": "cross_review", "label": "Cross-Review", "description": "Author drafts, reviewer verifies with APPROVE/REVISE and auto-polish"},
 		{"id": "race", "label": "Race", "description": "Multiple models solve in parallel; compare diffs and apply the winner"},
