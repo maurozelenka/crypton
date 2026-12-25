@@ -1611,8 +1611,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		body.AutoVerify = true
 	}
 	activeTools, allowed := toolsForProject(workspacePath != "", effectiveReadOnly)
-	var idx projectIndex
+	idx := projectIndex{}
 	enabledMCP := map[string]string{}
+	gatewayTools := map[string]mcpGatewayToolInfo{}
 	task := body.Messages[len(body.Messages)-1].Content
 	workspaceStaticParts := []string{}
 	workspaceDynamicParts := []string{}
@@ -1636,6 +1637,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				terminalReadToolDef(),
 				terminalSendToolDef(),
 				renderUIToolDef(),
+				fetchIssueToolDef(),
 			)
 			allowed["spawn_subagent"] = true
 			allowed["write_todos"] = true
@@ -1650,6 +1652,23 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			allowed["terminal_read"] = true
 			allowed["terminal_send"] = true
 			allowed["render_ui"] = true
+			allowed["fetch_issue"] = true
+			for i, gt := range defaultMCPGateway.listConnectedTools() {
+				if i >= 16 {
+					break
+				}
+				alias := fmt.Sprintf("mcpgw_%d", i)
+				gatewayTools[alias] = gt
+				allowed[alias] = true
+				activeTools = append(activeTools, map[string]any{
+					"type": "function",
+					"function": map[string]any{
+						"name":        alias,
+						"description": fmt.Sprintf("MCP Gateway [%s] %s. %s", gt.ServerName, gt.Name, gt.Description),
+						"parameters":  gt.InputSchema,
+					},
+				})
+			}
 		}
 		if body.internal {
 			filtered := []map[string]any{}
@@ -1975,6 +1994,11 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				ToolsRun:       tTools,
 				ToolErrors:     tFailed,
 				DurationMs:     time.Since(startAll).Milliseconds(),
+			})
+			defaultObservability.recordSpan("agent.turn", "agent", status, time.Since(startAll).Milliseconds(), map[string]any{
+				"model":    body.Model,
+				"provider": body.Provider,
+				"steps":    stepsTaken,
 			})
 			if r.Context().Err() == nil {
 				if fups := computeTurnFollowups(activeDomain.ID, activeSpec.ID, workspacePath, ledger); len(fups) > 0 {
@@ -2838,8 +2862,31 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				} else {
 					msg = run.call(r.Context(), call)
 				}
+			case "fetch_issue":
+				if allowed["fetch_issue"] {
+					prov, _ := call.Function.Arguments["provider"].(string)
+					tgt, _ := call.Function.Arguments["target"].(string)
+					base, _ := call.Function.Arguments["base_url"].(string)
+					sec, _ := call.Function.Arguments["secret"].(string)
+					issues, ierr := fetchExternalIssues(r.Context(), prov, tgt, base, sec)
+					if ierr != nil {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: " + ierr.Error()}
+					} else {
+						b, _ := json.MarshalIndent(issues, "", "  ")
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: string(b)}
+					}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
 			default:
-				if (call.Function.Name == "write_file" || call.Function.Name == "edit_file" || call.Function.Name == "multi_edit") && workspacePath != "" {
+				if gwTool, ok := gatewayTools[call.Function.Name]; ok {
+					out, gerr := defaultMCPGateway.callTool(r.Context(), gwTool.ServerID, gwTool.Name, call.Function.Arguments)
+					if gerr != nil {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: " + gerr.Error()}
+					} else {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: out}
+					}
+				} else if (call.Function.Name == "write_file" || call.Function.Name == "edit_file" || call.Function.Name == "multi_edit") && workspacePath != "" {
 					targetPath, _ := call.Function.Arguments["path"].(string)
 					if nudge, block := editLoop.recordEdit(targetPath, false); block {
 						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: nudge}

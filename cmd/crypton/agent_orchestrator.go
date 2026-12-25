@@ -893,6 +893,9 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 		Routing:          routing,
 	}
 	defaultOrchestrator.create(record, cancel)
+	if ws != "" {
+		defaultEventStore.append(ws, runID, "started", "", map[string]any{"mode": effectiveMode})
+	}
 
 	setSSEHeaders(w)
 	flusher, _ := w.(http.Flusher)
@@ -1644,6 +1647,10 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 		finalStatus = "failed"
 	}
 	doneRec := defaultOrchestrator.finish(runID, finalStatus, finalErr, started)
+	if ws != "" {
+		defaultEventStore.append(ws, runID, finalStatus, "", map[string]any{"durationMs": doneRec.DurationMs})
+	}
+	defaultObservability.recordSpan("orchestrator."+effectiveMode, "swarm", finalStatus, doneRec.DurationMs, map[string]any{"workers": len(doneRec.Workers)})
 	defaultLeaderboard.recordRun(doneRec, ws)
 	defaultOrchestrator.persist(doneRec)
 	sendEvent(map[string]any{"orchestrator_event": "completed", "run": doneRec})

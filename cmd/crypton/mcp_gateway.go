@@ -343,6 +343,33 @@ func (g *mcpGateway) connect(ctx context.Context, serverID string) ([]mcpGateway
 	return infos, nil
 }
 
+func (g *mcpGateway) listConnectedTools() []mcpGatewayToolInfo {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.loadLocked()
+	enabled := map[string]mcpGatewayServer{}
+	for _, s := range g.servers {
+		if s.Enabled && s.ToolPolicy != "deny" {
+			enabled[s.ID] = s
+		}
+	}
+	var out []mcpGatewayToolInfo
+	for srvID, list := range g.tools {
+		srv, ok := enabled[srvID]
+		if !ok {
+			continue
+		}
+		for _, t := range list {
+			t.Policy = srv.ToolPolicy
+			if t.Policy == "deny" {
+				continue
+			}
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 func (g *mcpGateway) callTool(ctx context.Context, serverID, toolName string, args map[string]any) (string, error) {
 	srv, ok := g.getServer(serverID)
 	if !ok {

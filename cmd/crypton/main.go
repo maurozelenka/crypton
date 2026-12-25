@@ -687,9 +687,14 @@ func main() {
 	if handled, code := maybeRunCLISubcommand(os.Args[1:]); handled {
 		os.Exit(code)
 	}
+	headlessUp := len(os.Args) > 1 && strings.EqualFold(os.Args[1], "up")
+	if headlessUp {
+		os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
+	}
 	noOpen := flag.Bool("no-open", false, "Do not automatically open the desktop app window")
 	allowLan := flag.Bool("lan", false, "Allow access from phones and devices on your local Wi-Fi network")
 	flag.Parse()
+	skipOpen := *noOpen || headlessUp
 	lanModeEnabled = *allowLan || os.Getenv("CRYPTON_LAN") == "1"
 
 	port := strings.TrimSpace(os.Getenv("PORT"))
@@ -807,6 +812,16 @@ func main() {
 	mux.HandleFunc("/api/observability/metrics", srv.handleObservabilityMetrics)
 	mux.HandleFunc("/api/observability/traces", srv.handleObservabilityTraces)
 	mux.HandleFunc("/api/observability/otlp", srv.handleObservabilityOTLP)
+	mux.HandleFunc("/api/agent/diff/hunks", srv.handleAgentDiffHunks)
+	mux.HandleFunc("/api/agent/diff/apply-hunks", srv.handleAgentDiffApplyHunks)
+	mux.HandleFunc("/api/agent/checkpoint/safety-check", srv.handleCheckpointSafetyCheck)
+	mux.HandleFunc("/api/voice/cleanup", srv.handleVoiceCleanup)
+	mux.HandleFunc("/api/connectors/issues", srv.handleConnectorsIssues)
+	mux.HandleFunc("/api/mobile/pair", srv.handleMobilePair)
+	mux.HandleFunc("/api/mobile/token", srv.handleMobileToken)
+	mux.HandleFunc("/api/mobile/status", srv.handleMobileStatus)
+	mux.HandleFunc("/api/mobile/approve", srv.handleMobileApprove)
+	mux.HandleFunc("/mobile", srv.handleMobileDashboard)
 	mux.HandleFunc("/api/agent/rules/custom", srv.handleAgentCustomRuleCRUD)
 	mux.HandleFunc("/api/agent/rules/test", srv.handleAgentCustomRuleTest)
 	mux.HandleFunc("/api/agent/rules", srv.handleAgentRules)
@@ -857,7 +872,7 @@ func main() {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		// Already running on this port: just open a fresh desktop window and exit cleanly.
-		if !*noOpen {
+		if !skipOpen {
 			openDesktopWindow(url)
 		}
 		return
@@ -869,7 +884,7 @@ func main() {
 
 	defaultScheduler.start(context.Background(), srv)
 
-	if !*noOpen {
+	if !skipOpen {
 		go func() {
 			time.Sleep(250 * time.Millisecond)
 			openDesktopWindow(url)
