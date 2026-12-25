@@ -1500,6 +1500,7 @@ type agentRequest struct {
 	Messages      []incomingMessage `json:"messages"`
 	Model         string            `json:"model"`
 	Temperature   *float64          `json:"temperature"`
+	Seed          *int              `json:"seed,omitempty"`
 	System        string            `json:"system"`
 	NumCtx        int               `json:"numCtx"`
 	MaxSteps      int               `json:"maxSteps"`
@@ -1526,46 +1527,7 @@ type agentRequest struct {
 var reInlineToolCall = regexp.MustCompile(`(?s)<tool_call>\s*(\{.*?\})\s*</tool_call>`)
 
 func parseInlineToolCalls(content string, allowed map[string]bool, step int) (string, []ollamaToolReq) {
-	if !strings.Contains(content, "<tool_call>") {
-		return content, nil
-	}
-	matches := reInlineToolCall.FindAllStringSubmatchIndex(content, -1)
-	if len(matches) == 0 {
-		return content, nil
-	}
-	var calls []ollamaToolReq
-	for i, loc := range matches {
-		rawJSON := content[loc[2]:loc[3]]
-		var parsed struct {
-			Name      string         `json:"name"`
-			Arguments map[string]any `json:"arguments"`
-			Args      map[string]any `json:"args"`
-		}
-		if err := repairAndUnmarshalJSON(rawJSON, &parsed); err != nil {
-			continue
-		}
-		name := strings.TrimSpace(parsed.Name)
-		if name == "" || !allowed[name] {
-			continue
-		}
-		args := parsed.Arguments
-		if args == nil {
-			args = parsed.Args
-		}
-		if args == nil {
-			args = map[string]any{}
-		}
-		var tc ollamaToolReq
-		tc.ID = fmt.Sprintf("inline_%d_%d", step, i)
-		tc.Type = "function"
-		tc.Function.Name = name
-		tc.Function.Arguments = args
-		calls = append(calls, tc)
-	}
-	if len(calls) == 0 {
-		return content, nil
-	}
-	cleaned := strings.TrimSpace(reInlineToolCall.ReplaceAllString(content, ""))
+	cleaned, calls, _ := parseUniversalOpenModelToolCalls(content, allowed, step)
 	return cleaned, calls
 }
 
@@ -1633,6 +1595,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		temp = *body.Temperature
 	}
 	opts := map[string]any{"temperature": temp}
+	if body.Seed != nil {
+		opts["seed"] = *body.Seed
+	}
 	if body.NumCtx >= 2048 && body.NumCtx <= 65536 {
 		opts["num_ctx"] = body.NumCtx
 	}
@@ -1720,6 +1685,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		}
 		if memDigest := renderWorkspaceMemoryPromptDigest(workspacePath); memDigest != "" {
 			workspaceDynamicParts = append(workspaceDynamicParts, memDigest)
+		}
+		if refDigest := renderReflexionLessonsPromptDigest(workspacePath, task); refDigest != "" {
+			workspaceDynamicParts = append(workspaceDynamicParts, refDigest)
 		}
 		if body.Memory != "" {
 			workspaceDynamicParts = append(workspaceDynamicParts, "User-maintained project notes:\n"+body.Memory[:min(6000, len(body.Memory))])
@@ -2097,6 +2065,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				"stream":      true,
 				"temperature": temp,
 			}
+			if body.Seed != nil {
+				payload["seed"] = *body.Seed
+			}
 			if body.internal {
 				payload["max_tokens"] = 512
 				if useNative {
@@ -2448,10 +2419,10 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			stepThinking = thinkBuf.String()
 		}
 
-		// Fallback parser for models emitting XML <tool_call>{...}</tool_call> blocks
+		// Fallback parser for open-weight models emitting inline tool calls in 6 formats
 		turnEstOutTok += int64(estimateTokensFromChars(len(stepContent) + len(stepThinking)))
-		if len(stepToolCalls) == 0 && strings.Contains(stepContent, "<tool_call>") {
-			cleaned, parsed := parseInlineToolCalls(stepContent, allowed, step)
+		if len(stepToolCalls) == 0 && strings.TrimSpace(stepContent) != "" {
+			cleaned, parsed, _ := parseUniversalOpenModelToolCalls(stepContent, allowed, step)
 			if len(parsed) > 0 {
 				stepContent = cleaned
 				stepToolCalls = parsed

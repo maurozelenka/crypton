@@ -20,9 +20,11 @@ type orchestratorModelSpec struct {
 	Provider      string `json:"provider"`
 	Model         string `json:"model"`
 	BaseURL       string `json:"baseUrl,omitempty"`
-	APIKey        string `json:"apiKey,omitempty"`
-	ThinkingLevel string `json:"thinkingLevel,omitempty"`
-	Role          string `json:"role,omitempty"`
+	APIKey        string   `json:"apiKey,omitempty"`
+	ThinkingLevel string   `json:"thinkingLevel,omitempty"`
+	Temperature   *float64 `json:"temperature,omitempty"`
+	Seed          *int     `json:"seed,omitempty"`
+	Role          string   `json:"role,omitempty"`
 }
 
 func (m orchestratorModelSpec) displayName() string {
@@ -100,8 +102,12 @@ type orchestratorWorkerOutcome struct {
 	Round        int                   `json:"round,omitempty"`
 	FailoverFrom string                `json:"failoverFrom,omitempty"`
 	Winner       bool                  `json:"winner,omitempty"`
-	Applied      bool                  `json:"applied,omitempty"`
-	Score        int                   `json:"score,omitempty"`
+	Applied      bool     `json:"applied,omitempty"`
+	Score        int      `json:"score,omitempty"`
+	RewardScore  int      `json:"rewardScore,omitempty"`
+	RewardNotes  []string `json:"rewardNotes,omitempty"`
+	Generation   int      `json:"generation,omitempty"`
+	Temperature  *float64 `json:"temperature,omitempty"`
 }
 
 type orchestratorConsensus struct {
@@ -172,6 +178,7 @@ type orchestratorRunRecord struct {
 	Hardening        *orchestratorHardening       `json:"hardening,omitempty"`
 	Contract         *orchestratorContractReport  `json:"contract,omitempty"`
 	Routing          *orchestratorRoutingDecision `json:"routing,omitempty"`
+	Evolution        *orchestratorEvolutionReport `json:"evolution,omitempty"`
 	Error            string                       `json:"error,omitempty"`
 }
 
@@ -205,6 +212,9 @@ func cloneOrchestratorRecord(r orchestratorRunRecord) orchestratorRunRecord {
 	if r.Stages != nil {
 		cp.Stages = append([]orchestratorStageState(nil), r.Stages...)
 	}
+	if r.Evolution != nil {
+		cp.Evolution = cloneOrchestratorEvolution(r.Evolution)
+	}
 	if r.Workers != nil {
 		cp.Workers = make([]orchestratorWorkerOutcome, len(r.Workers))
 		copy(cp.Workers, r.Workers)
@@ -212,6 +222,13 @@ func cloneOrchestratorRecord(r orchestratorRunRecord) orchestratorRunRecord {
 			if r.Workers[i].VerifyPassed != nil {
 				v := *r.Workers[i].VerifyPassed
 				cp.Workers[i].VerifyPassed = &v
+			}
+			if r.Workers[i].Temperature != nil {
+				tv := *r.Workers[i].Temperature
+				cp.Workers[i].Temperature = &tv
+			}
+			if r.Workers[i].RewardNotes != nil {
+				cp.Workers[i].RewardNotes = append([]string(nil), r.Workers[i].RewardNotes...)
 			}
 		}
 	}
@@ -512,6 +529,8 @@ func (s *Server) runOrchestratorAgentStep(
 		BaseURL:       spec.BaseURL,
 		APIKey:        spec.APIKey,
 		ThinkingLevel: spec.ThinkingLevel,
+		Temperature:   spec.Temperature,
+		Seed:          spec.Seed,
 		NumCtx:        numCtx,
 		MaxSteps:      maxSteps,
 		Mode:          mode,
@@ -749,17 +768,20 @@ func chooseRaceWinner(workers []orchestratorWorkerOutcome) string {
 		if wk.Status != "done" || strings.TrimSpace(wk.Output) == "" {
 			continue
 		}
-		score := 10
-		if wk.VerifyPassed != nil && *wk.VerifyPassed {
-			score += 100
-		} else if wk.VerifyPassed != nil && !*wk.VerifyPassed {
-			score -= 20
-		}
-		if strings.TrimSpace(wk.DiffPatch) != "" {
-			score += 20
-		}
-		if wk.DurationMs > 0 {
-			score += 5
+		score := wk.RewardScore
+		if score == 0 {
+			score = 10
+			if wk.VerifyPassed != nil && *wk.VerifyPassed {
+				score += 100
+			} else if wk.VerifyPassed != nil && !*wk.VerifyPassed {
+				score -= 20
+			}
+			if strings.TrimSpace(wk.DiffPatch) != "" {
+				score += 20
+			}
+			if wk.DurationMs > 0 {
+				score += 5
+			}
 		}
 		if bestIdx == -1 || score > bestScore || (score == bestScore && len(wk.Output) < len(workers[bestIdx].Output)) {
 			bestIdx = i
@@ -791,7 +813,7 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 		req.Mode = "orchestrator"
 	}
 	switch req.Mode {
-	case "auto", "orchestrator", "cross_review", "race", "council", "red_blue", "spec_swarm", "autopilot", "pipeline":
+	case "auto", "orchestrator", "cross_review", "race", "council", "red_blue", "spec_swarm", "autopilot", "best_of_n", "cascade", "pipeline":
 	default:
 		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Unsupported mode: " + req.Mode})
 		return
@@ -932,13 +954,15 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 	runOneWorker := func(task orchestratorSubtask, spec orchestratorModelSpec, agentMode string, isolate bool, round int) orchestratorWorkerOutcome {
 		wStart := time.Now()
 		wk := orchestratorWorkerOutcome{
-			WorkerID:   task.WorkerID,
-			Model:      spec,
-			Role:       task.Role,
-			TaskTitle:  task.Title,
-			TaskPrompt: task.Prompt,
-			Status:     "running",
-			Round:      round,
+			WorkerID:    task.WorkerID,
+			Model:       spec,
+			Role:        task.Role,
+			TaskTitle:   task.Title,
+			TaskPrompt:  task.Prompt,
+			Status:      "running",
+			Round:       round,
+			Generation:  round,
+			Temperature: spec.Temperature,
 		}
 		workerWS := ws
 		if isolate && canIsolate && agentMode == "agent" {
@@ -998,7 +1022,13 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 		if req.AutoVerify && workerWS != "" && agentMode == "agent" {
-			if vCmd := selectAutoVerifyCommand(workerWS, nil); vCmd != "" {
+			var modFiles []string
+			if strings.TrimSpace(wk.DiffPatch) != "" {
+				for p := range parseUnifiedDiffFiles(wk.DiffPatch) {
+					modFiles = append(modFiles, p)
+				}
+			}
+			if vCmd := selectAutoVerifyCommandForWorkspace(workerWS, modFiles); vCmd != "" {
 				wk.VerifyCmd = vCmd
 				vOut, vSummary := runLiveCommandWithTimeouts(runCtx, workerWS, vCmd, 90*time.Second, 30*time.Second, nil)
 				passed := !strings.Contains(strings.ToLower(vSummary), "exit ") || strings.Contains(strings.ToLower(vSummary), "exit 0")
@@ -1010,6 +1040,9 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 				addBoard(used.displayName(), task.Role, "verify", fmt.Sprintf("Auto-verify `%s`: %s", vCmd, map[bool]string{true: "PASS", false: "FAIL"}[passed]))
 			}
 		}
+		reward := scoreCandidateOutcome(runCtx, ws, wk)
+		wk.RewardScore = reward.Total
+		wk.RewardNotes = reward.Notes
 		setWorker(wk)
 		return wk
 	}
@@ -1515,6 +1548,18 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 				outSynth = lastOut.Output
 				emitSynth(outSynth)
 			}
+
+		case "best_of_n":
+			outSynth, outWinner, outErr = executeBestOfNMode(
+				runCtx, runID, ws, canIsolate, req, stagePrompt, idPrefix, maxRounds,
+				runOneWorker, setWorker, addBoard, sendEvent, emitSynth,
+			)
+
+		case "cascade":
+			outSynth, outWinner, outErr = executeCascadeMode(
+				runCtx, runID, ws, canIsolate, req, stagePrompt, idPrefix,
+				runOneWorker, setWorker, addBoard, sendEvent, emitSynth,
+			)
 		}
 		return outSynth, outWinner, outErr
 	}
@@ -1783,6 +1828,8 @@ func (s *Server) handleAgentOrchestratePresets(w http.ResponseWriter, r *http.Re
 		{"id": "council", "label": "Blind Council", "description": "Anonymous parallel drafts scored by peer jury with consensus matrix"},
 		{"id": "red_blue", "label": "Red / Blue", "description": "Adversarial builder vs breaker hardening loop"},
 		{"id": "spec_swarm", "label": "Spec Swarm", "description": "Frozen shared contract with disjoint file-ownership build"},
+		{"id": "best_of_n", "label": "Best-of-N Evolve", "description": "Diverse temp/seed sampling + verified evolutionary Generation 2"},
+		{"id": "cascade", "label": "Adaptive Cascade", "description": "Fast draft gated by auto-verify; escalate only on failure"},
 		{"id": "autopilot", "label": "Autopilot", "description": "Edit, auto-verify, and self-heal loop with automatic model failover"},
 		{"id": "pipeline", "label": "Chain Pipeline", "description": "Compose 2 to 4 topologies sequentially"},
 	}

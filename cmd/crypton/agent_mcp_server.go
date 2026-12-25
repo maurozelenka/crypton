@@ -106,6 +106,27 @@ func mcpToolCatalog() []map[string]any {
 				"required": []string{"workspace"},
 			},
 		},
+		{
+			"name":        "crypton_list_reflexion_lessons",
+			"description": "List verified Reflexion lessons learned from prior recovery loops in this workspace.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"workspace": map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			"name":        "crypton_export_trajectories",
+			"description": "Export redacted DPO/SFT training trajectories captured from verified swarm runs.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"workspace": map[string]any{"type": "string"},
+					"format":    map[string]any{"type": "string", "description": "dpo, sft, or jsonl"},
+				},
+			},
+		},
 	}
 }
 
@@ -229,6 +250,24 @@ func (s *Server) handleNativeMCP(w http.ResponseWriter, r *http.Request) {
 		case "crypton_workspace_memory":
 			facts := loadWorkspaceMemoryFacts(strArg(args, "workspace"))
 			out = map[string]any{"facts": facts}
+		case "crypton_list_reflexion_lessons":
+			out = map[string]any{"lessons": defaultReflexionStore.list(strArg(args, "workspace"))}
+		case "crypton_export_trajectories":
+			ws := strArg(args, "workspace")
+			format := strings.ToLower(strArg(args, "format"))
+			if format == "" {
+				format = "dpo"
+			}
+			var data string
+			switch format {
+			case "sft":
+				data = defaultTrajectoryStore.exportSFT(ws)
+			case "jsonl":
+				data = defaultTrajectoryStore.exportRawJSONL(ws)
+			default:
+				data = defaultTrajectoryStore.exportDPO(ws)
+			}
+			out = map[string]any{"format": format, "jsonl": data}
 		default:
 			fail(-32601, "Unknown MCP tool: "+name)
 			return

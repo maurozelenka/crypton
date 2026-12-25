@@ -87,3 +87,58 @@ func selectAutoVerifyCommand(root string, modifiedFiles []string) string {
 	}
 	return ""
 }
+
+// selectAutoVerifyCommandForWorkspace tries modified-file-targeted verification first,
+// then falls back to safe repository-level manifest detection when modifiedFiles is empty.
+func selectAutoVerifyCommandForWorkspace(root string, modifiedFiles []string) string {
+	if cmd := selectAutoVerifyCommand(root, modifiedFiles); cmd != "" {
+		return cmd
+	}
+	if strings.TrimSpace(root) == "" {
+		return ""
+	}
+	if fileExists(filepath.Join(root, "go.mod")) {
+		return "go test ./..."
+	}
+	clientDir := filepath.Join(root, "client")
+	if fileExists(filepath.Join(clientDir, "package.json")) {
+		mgr := detectNodeManager(clientDir)
+		scripts := readPkgScripts(filepath.Join(clientDir, "package.json"))
+		if scripts != nil {
+			if scripts["build"] != "" {
+				if mgr == "npm" {
+					return "npm --prefix client run build"
+				}
+				return mgr + " --dir client run build"
+			}
+			if scripts["test"] != "" {
+				if mgr == "npm" {
+					return "npm --prefix client test"
+				}
+				return mgr + " --dir client test"
+			}
+		}
+	}
+	if fileExists(filepath.Join(root, "package.json")) {
+		mgr := detectNodeManager(root)
+		scripts := readPkgScripts(filepath.Join(root, "package.json"))
+		if scripts != nil {
+			if scripts["test"] != "" {
+				if mgr == "npm" {
+					return "npm test"
+				}
+				return mgr + " run test"
+			}
+			if scripts["build"] != "" {
+				return mgr + " run build"
+			}
+		}
+	}
+	if fileExists(filepath.Join(root, "Cargo.toml")) {
+		return "cargo check"
+	}
+	if fileExists(filepath.Join(root, "pytest.ini")) || fileExists(filepath.Join(root, "pyproject.toml")) {
+		return "pytest -q"
+	}
+	return ""
+}

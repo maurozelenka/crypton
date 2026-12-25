@@ -59,6 +59,12 @@ func chooseOptimalTopology(prompt string, workerCount int, isGitRepo bool) orche
 		"opciones", "variantes", "prueba varios", "alternatives", "fastest", "más rápido",
 		"mas rapido", "redesign", "rediseñ", "redisen", "brainstorm", "prototype", "prototipo",
 	})
+	forgeHits := matchAnyKeyword(lower, []string{
+		"best of n", "best-of-n", "evolve", "evolution", "test-time", "muestre", "explora soluciones",
+	})
+	cascadeHits := matchAnyKeyword(lower, []string{
+		"cascade", "cascada", "fast first", "rápido primero", "rapido primero", "local primero", "escalate",
+	})
 
 	dedupe := func(lists ...[]string) []string {
 		seen := map[string]bool{}
@@ -77,6 +83,22 @@ func chooseOptimalTopology(prompt string, workerCount int, isGitRepo bool) orche
 		return out
 	}
 
+	if len(forgeHits) > 0 {
+		return orchestratorRoutingDecision{
+			ChosenMode: "best_of_n",
+			Confidence: 89,
+			Reason:     "Test-time scaling requested: Best-of-N samples diverse temperatures/seeds and evolves a verified Generation 2 winner.",
+			Signals:    dedupe(forgeHits),
+		}
+	}
+	if len(cascadeHits) > 0 {
+		return orchestratorRoutingDecision{
+			ChosenMode: "cascade",
+			Confidence: 87,
+			Reason:     "Fast-first escalation requested: Cascade verifies a fast draft first and escalates only if the gate fails.",
+			Signals:    dedupe(cascadeHits),
+		}
+	}
 	if len(secHits) > 0 && len(archHits) > 0 {
 		return orchestratorRoutingDecision{
 			ChosenMode: "pipeline",
