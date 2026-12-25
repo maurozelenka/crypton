@@ -25,9 +25,12 @@ type ChatEvent = {
     | "turn_started"
     | "steer_applied"
     | "browser_handoff"
+    | "browser_cdp_updated"
     | "doom_loop_warning"
     | "goal_updated"
     | "claim_verification";
+  action?: string;
+  seq?: number;
   todos?: { id?: string; title?: string; status?: string }[];
   score?: number;
   verified?: boolean;

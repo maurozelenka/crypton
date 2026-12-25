@@ -15,29 +15,45 @@ import {
 } from "@/components/cyberRoles";
 import WebPreviewPane, { type WebPreviewTarget } from "@/project/WebPreviewPane";
 import SwarmPanel, { type SwarmRun } from "@/project/SwarmPanel";
-import OrchestratorSelector, { type OrchestratorConfig } from "@/components/OrchestratorSelector";
+import OrchestratorSelector, { type ExecutionMode, type OrchestratorConfig } from "@/components/OrchestratorSelector";
 import type { CodeRevealTarget } from "@/project/ProjectPanel";
+import "./project/project.css";
 import "./app/studio.css";
 import { Conversation } from "@/components/Conversation";
 import FeedbackWidget from "@/components/FeedbackWidget";
 import { Loading, Skeleton } from "@/components/ui/Skeleton";
 import {
+  Activity,
   BarChart2,
+  Bookmark,
+  BookOpen,
+  Bug,
   CircleDot,
   Compass,
+  FileCode2,
   FileText,
+  Film,
+  FlaskConical,
   GitBranch,
   GitPullRequest,
   Globe,
   Layers,
+  ListChecks,
   Lock,
   MessageSquare,
+  Minimize2,
   PanelBottom,
   PanelRight,
+  Plus,
   Radar,
+  RefreshCw,
+  Search,
   Shield,
   ShieldAlert,
+  Sparkles,
   Target,
+  Wrench,
+  Zap,
 } from "lucide-react";
 import { Tooltip } from "@/components/ui/Tooltip";
 import { ContextMeter } from "@/components/ui/ContextMeter";
@@ -85,6 +101,11 @@ import SnowCap from "@/components/SnowCap";
 import ThoughtLine from "@/components/ThoughtLine";
 import LatticeLoader from "@/components/LatticeLoader";
 import WorkspaceActivityDock, { type ActiveGoalItem } from "@/components/WorkspaceActivityDock";
+import {
+  GoalComposerSheet,
+  SlashCommandPalette,
+  type SlashCommandItem,
+} from "@/components/SlashCommandPalette";
 import InlineAgentWidget, { type InlineWidgetPayload } from "@/components/InlineAgentWidget";
 import VoicePill from "@/components/VoicePill";
 import { PromptBarEffort, PromptBarSpark, SendGlyph } from "@/components/PromptBarEnhancements";
@@ -459,10 +480,18 @@ export default function App() {
   } | null>(null);
   const [handoffNoteDraft, setHandoffNoteDraft] = useState("");
   const [activeGoal, setActiveGoal] = useState<ActiveGoalItem | null>(null);
+  const activeGoalRef = useRef<ActiveGoalItem | null>(null);
+  useEffect(() => {
+    activeGoalRef.current = activeGoal;
+  }, [activeGoal]);
   const [goalPopoverOpen, setGoalPopoverOpen] = useState(false);
   const [goalTitleDraft, setGoalTitleDraft] = useState("");
   const [goalCriteriaDraft, setGoalCriteriaDraft] = useState("");
   const [goalVerifyDraft, setGoalVerifyDraft] = useState("");
+  const [goalMaxLoopsDraft, setGoalMaxLoopsDraft] = useState(4);
+  const [slashIdx, setSlashIdx] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [cdpSyncSeq, setCdpSyncSeq] = useState(0);
   const goalAutoStopRef = useRef(false);
   const streamStartedAtRef = useRef(0);
   const [pendingAskUser, setPendingAskUser] = useState<{
@@ -528,8 +557,8 @@ export default function App() {
     setRevealCode({ path, line, endLine, nonce: uiOpenSeqRef.current++ });
   };
 
-  const openWebInPane = (url: string, title?: string) => {
-    setWebTarget({ url, title, nonce: uiOpenSeqRef.current++ });
+  const openWebInPane = (url: string, title?: string, preferredEngine?: "cdp" | "iframe") => {
+    setWebTarget({ url, title, nonce: uiOpenSeqRef.current++, preferredEngine });
     if (activeWorkspace) {
       setPanelTab("Browser");
       setPanelLoaded(true);
@@ -1820,7 +1849,13 @@ export default function App() {
   const sendMessage = async (
     overrideTextOrOpts?:
       | string
-      | { overrideText?: string; overrideModel?: string; replaceFromIndex?: number },
+      | {
+          overrideText?: string;
+          overrideModel?: string;
+          replaceFromIndex?: number;
+          overrideGoal?: ActiveGoalItem;
+          overrideMode?: ExecutionMode;
+        },
   ) => {
     const opts =
       typeof overrideTextOrOpts === "string"
@@ -1830,6 +1865,195 @@ export default function App() {
     const trimmed = (overrideText ?? input).trim();
     const pendingAttachments = overrideText ? [] : attachments;
     if ((!trimmed && pendingAttachments.length === 0) || isStreaming) return;
+
+    // Direct inline slash command execution (when user presses Enter directly)
+    if (!opts.replaceFromIndex && !overrideText && trimmed.startsWith("/")) {
+      const cmdLower = trimmed.toLowerCase();
+      if (cmdLower === "/goal") {
+        setInput("");
+        if (activeGoal) {
+          setGoalTitleDraft(activeGoal.title);
+          setGoalCriteriaDraft(activeGoal.criteria.map((c) => c.text).join("\n"));
+          setGoalVerifyDraft(activeGoal.verifyCommand || "");
+          setGoalMaxLoopsDraft(activeGoal.maxAutoContinues || 4);
+        } else {
+          setGoalTitleDraft("");
+          setGoalCriteriaDraft("");
+          setGoalVerifyDraft("");
+          setGoalMaxLoopsDraft(4);
+        }
+        setGoalPopoverOpen(true);
+        return;
+      }
+      const goalArgMatch = trimmed.match(/^\/goal\s+([\s\S]+)$/i);
+      if (goalArgMatch) {
+        const objective = goalArgMatch[1].trim();
+        if (objective) {
+          setInput("");
+          if (textareaRef.current) textareaRef.current.style.height = "auto";
+          goalAutoStopRef.current = false;
+          try {
+            const r = await fetch("/api/agent/goals", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                workspace: activeWorkspace?.path || "",
+                threadId: activeThreadId || "",
+                title: objective,
+                criteria: [],
+                verifyCommand: "",
+                maxAutoContinues: 4,
+              }),
+            });
+            if (r.ok) {
+              const d = await r.json();
+              const created = d.goal as ActiveGoalItem | undefined;
+              if (created) {
+                setActiveGoal(created);
+                activeGoalRef.current = created;
+                showToast("Autonomous goal started");
+                void sendMessage({ overrideText: objective, overrideGoal: created });
+                return;
+              }
+            }
+          } catch {
+            /* fall through */
+          }
+          showToast("Could not create goal — sending prompt");
+          void sendMessage({ overrideText: objective });
+          return;
+        }
+      }
+      if (cmdLower === "/compact") {
+        setInput("");
+        void compactActiveThread();
+        return;
+      }
+      if (cmdLower === "/new") {
+        setInput("");
+        createNewThread();
+        return;
+      }
+      if (cmdLower === "/branch") {
+        setInput("");
+        if (activeThread && activeThread.messages.length > 0) {
+          forkAtMessage(activeThread.messages.length - 1);
+        } else {
+          showToast("No messages to branch yet");
+        }
+        return;
+      }
+      if (cmdLower === "/selftest") {
+        setInput("");
+        showToast("Running 12-point engine self-test…");
+        void fetch("/api/agent/engine/selftest")
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => {
+            const rep = d?.report;
+            if (rep) {
+              const passed = Array.isArray(rep.checks) ? rep.checks.filter((c: any) => c.passed).length : 0;
+              const total = Array.isArray(rep.checks) ? rep.checks.length : 12;
+              showToast(`Self-test: ${passed}/${total} passed · ${rep.durationMs ?? 0}ms`);
+            } else {
+              showToast("Self-test failed to respond");
+            }
+          })
+          .catch(() => showToast("Self-test failed"));
+        return;
+      }
+      if (cmdLower === "/swarm") {
+        setInput("");
+        openSwarmPane();
+        return;
+      }
+      const modeCmdMatch = trimmed.match(/^\/(swarm|mcts|tdd|autopilot)(?:\s+([\s\S]+))?$/i);
+      if (modeCmdMatch) {
+        const kw = modeCmdMatch[1].toLowerCase();
+        const task = (modeCmdMatch[2] || "").trim();
+        const targetMode: ExecutionMode = kw === "swarm" ? "orchestrator" : (kw as ExecutionMode);
+        setOrchConfig((prev) => ({ ...prev, mode: targetMode }));
+        setInput("");
+        if (textareaRef.current) textareaRef.current.style.height = "auto";
+        if (task) {
+          showToast(`Running in ${kw.toUpperCase()} mode`);
+          void sendMessage({ overrideText: task, overrideMode: targetMode });
+        } else {
+          showToast(`Mode switched to ${kw.toUpperCase()}`);
+        }
+        return;
+      }
+      const browserMatch = trimmed.match(/^\/browser(?:\s+([\s\S]+))?$/i);
+      if (browserMatch) {
+        const urlArg = (browserMatch[1] || "").trim();
+        setInput("");
+        if (urlArg) {
+          openWebInPane(urlArg, undefined, "cdp");
+        } else if (activeWorkspace) {
+          openProject(activeWorkspace, "Browser");
+        } else {
+          setWebDrawerOpen(true);
+        }
+        return;
+      }
+      const planMatch = trimmed.match(/^\/plan\s+([\s\S]+)$/i);
+      if (planMatch) {
+        setInput("");
+        void sendMessage({
+          overrideText: `Design a clear, concrete step-by-step architecture and implementation plan before editing any files:\n\n${planMatch[1].trim()}`,
+        });
+        return;
+      }
+      const ragMatch = trimmed.match(/^\/rag\s+([\s\S]+)$/i);
+      if (ragMatch) {
+        const q = ragMatch[1].trim();
+        if (!activeWorkspace?.path) {
+          showToast("Open a workspace folder first to run /rag");
+          return;
+        }
+        setInput("");
+        try {
+          const r = await fetch("/api/agent/rag/search", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              workspace: activeWorkspace.path,
+              query: q,
+              topK: 8,
+              maxTokens: 900,
+              includeCallers: true,
+            }),
+          });
+          if (r.ok) {
+            const d = await r.json();
+            const hits = Array.isArray(d?.result?.hits) ? d.result.hits : [];
+            const contextBlock =
+              hits.length > 0
+                ? hits
+                    .map(
+                      (h: any, i: number) =>
+                        `[${i + 1}] ${h.path}:${h.startLine}-${h.endLine} (${h.symbol || h.kind || "chunk"})\n\`\`\`\n${String(h.snippet || "").slice(0, 1200)}\n\`\`\``,
+                    )
+                    .join("\n\n")
+                : "";
+            showToast(`Hybrid RAG: ${hits.length} hit(s)`);
+            void sendMessage({
+              overrideText: contextBlock
+                ? `Hybrid Code RAG results for "${q}":\n\n${contextBlock}\n\nQuestion: ${q}`
+                : q,
+            });
+            return;
+          }
+        } catch {
+          /* fall through */
+        }
+        void sendMessage({ overrideText: q });
+        return;
+      }
+    }
+
+    const turnGoal = opts.overrideGoal ?? activeGoalRef.current;
+    const effectiveMode: ExecutionMode = opts.overrideMode ?? orchConfig.mode;
+    let lastAssistantOutput = "";
     if (cyber && !["native", "ollama", "openai"].includes(settings.provider)) {
       showToast("Cyber requires Native, Ollama or an API model. Switch providers first.");
       return;
@@ -2327,6 +2551,20 @@ export default function App() {
               setActiveGoal(json.data as ActiveGoalItem);
               continue;
             }
+            if (json.agent_event === "browser_cdp_updated") {
+              setCdpSyncSeq((n) => n + 1);
+              if (json.url) {
+                openWebInPane(String(json.url), json.title ? String(json.title) : undefined, "cdp");
+              } else if (activeWorkspace) {
+                setPanelTab("Browser");
+                setPanelLoaded(true);
+                setPanelOpen(true);
+                setWebDrawerOpen(false);
+              } else {
+                setWebDrawerOpen(true);
+              }
+              continue;
+            }
             if (json.agent_event === "browser_handoff" && json.id && json.url) {
               setPendingBrowserHandoff({
                 id: String(json.id),
@@ -2389,7 +2627,10 @@ export default function App() {
               ? rawAccum.replace("</think>", "") + thinkingToken + "</think>"
               : `<think>${thinkingToken}</think>${rawAccum}`;
           }
-          if (token) rawAccum += token;
+          if (token) {
+            rawAccum += token;
+            lastAssistantOutput = splitReasoning(rawAccum).content;
+          }
           if (json.done && json.eval_count && json.eval_duration) {
             const tps = json.eval_count / (json.eval_duration / 1e9);
             finalStats = {
@@ -2443,7 +2684,7 @@ export default function App() {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            mode: orchConfig.mode,
+            mode: effectiveMode,
             prompt: displayContent,
             messages: historyForApi,
             workspacePath: activeWorkspace?.path || "",
@@ -2455,7 +2696,7 @@ export default function App() {
             autoVerify: orchConfig.autoVerify,
             maxRounds: orchConfig.maxRounds,
             timeoutSecs: orchConfig.timeoutSecs || 0,
-            ...(orchConfig.mode === "pipeline" && orchConfig.stages?.length ? { stages: orchConfig.stages } : {}),
+            ...(effectiveMode === "pipeline" && orchConfig.stages?.length ? { stages: orchConfig.stages } : {}),
             approvalMode,
             numCtx: settings.numCtx,
             system: combinedSystem,
@@ -2536,11 +2777,13 @@ export default function App() {
             );
           } else if (kind === "synthesis_delta" && ev.delta) {
             synthAccum += ev.delta;
-            updateAssistant((m) => ({ ...m, content: synthAccum, model: `${orchConfig.mode} · ${workers.length} models` }));
+            lastAssistantOutput = synthAccum;
+            updateAssistant((m) => ({ ...m, content: synthAccum, model: `${effectiveMode} · ${workers.length} models` }));
           } else if (kind === "completed" && ev.run) {
             const doneRun = ev.run as SwarmRun;
             setActiveSwarmRun(doneRun);
             const finalText = doneRun.synthesis || synthAccum || (doneRun.error ? `Error: ${doneRun.error}` : "Swarm completed.");
+            lastAssistantOutput = finalText;
             updateAssistant((m) => ({
               ...m,
               content: finalText,
@@ -2557,7 +2800,7 @@ export default function App() {
     try {
       if (isArena) {
         await Promise.all([streamOneModel(model, 0), streamOneModel(modelB, 1)]);
-      } else if (!cyber && orchConfig.mode !== "single") {
+      } else if (!cyber && effectiveMode !== "single") {
         await streamOrchestrator();
       } else {
         await streamOneModel(model);
@@ -2568,28 +2811,35 @@ export default function App() {
       setStreamingId(null);
       setActiveTurnId("");
       // Autonomous Goal Judge & Auto-Continue (manual queued messages take priority)
-      if (!wasAborted && !goalAutoStopRef.current && activeGoal && activeGoal.status === "active" && queuedMessages.length === 0) {
+      const evalGoal = turnGoal ?? activeGoalRef.current;
+      if (!wasAborted && !goalAutoStopRef.current && evalGoal && evalGoal.status === "active" && queuedMessages.length === 0) {
         try {
           const evalResp = await fetch("/api/agent/goals/evaluate", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              id: activeGoal.id,
+              id: evalGoal.id,
               workspace: activeWorkspace?.path || "",
               threadId,
-              latestOutput: displayContent,
+              latestOutput: lastAssistantOutput || displayContent,
             }),
           });
           if (evalResp.ok) {
             const evalData = await evalResp.json();
-            if (evalData.goal) setActiveGoal(evalData.goal as ActiveGoalItem);
+            if (evalData.goal) {
+              setActiveGoal(evalData.goal as ActiveGoalItem);
+              activeGoalRef.current = evalData.goal as ActiveGoalItem;
+            }
             if (evalData.goal?.status === "achieved") {
-              notifyDesktop("Crypton · Goal achieved", activeGoal.title, "done", threadId);
-              showToast(`Goal achieved: ${activeGoal.title}`);
+              notifyDesktop("Crypton · Goal achieved", evalGoal.title, "done", threadId);
+              showToast(`Goal achieved: ${evalGoal.title}`);
             } else if (evalData.shouldContinue && evalData.nextPrompt && !goalAutoStopRef.current) {
               setTimeout(() => {
                 if (!goalAutoStopRef.current) {
-                  void sendMessage({ overrideText: String(evalData.nextPrompt) });
+                  void sendMessage({
+                    overrideText: String(evalData.nextPrompt),
+                    overrideGoal: (evalData.goal as ActiveGoalItem) || evalGoal,
+                  });
                 }
               }, 350);
             }
@@ -3956,6 +4206,13 @@ export default function App() {
                       if (d.goal) setActiveGoal(d.goal as ActiveGoalItem);
                     }
                   }}
+                  onEditGoal={(g) => {
+                    setGoalTitleDraft(g.title);
+                    setGoalCriteriaDraft(g.criteria.map((c) => c.text).join("\n"));
+                    setGoalVerifyDraft(g.verifyCommand || "");
+                    setGoalMaxLoopsDraft(g.maxAutoContinues || 4);
+                    setGoalPopoverOpen(true);
+                  }}
                   onClearGoal={async (g) => {
                     setActiveGoal(null);
                     await fetch(`/api/agent/goals?workspace=${encodeURIComponent(activeWorkspace?.path || "")}&id=${encodeURIComponent(g.id)}`, { method: "DELETE" }).catch(() => {});
@@ -4100,63 +4357,417 @@ export default function App() {
                   </div>
                 )}
 
+                {goalPopoverOpen && (
+                  <GoalComposerSheet
+                    title={goalTitleDraft}
+                    criteria={goalCriteriaDraft}
+                    verifyCommand={goalVerifyDraft}
+                    maxLoops={goalMaxLoopsDraft}
+                    activeGoal={activeGoal}
+                    onChangeTitle={setGoalTitleDraft}
+                    onChangeCriteria={setGoalCriteriaDraft}
+                    onChangeVerify={setGoalVerifyDraft}
+                    onChangeMaxLoops={setGoalMaxLoopsDraft}
+                    onClose={() => setGoalPopoverOpen(false)}
+                    onTogglePause={
+                      activeGoal
+                        ? async () => {
+                            const action = activeGoal.status === "paused" ? "resume" : "pause";
+                            const r = await fetch("/api/agent/goals", {
+                              method: "POST",
+                              headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify({
+                                id: activeGoal.id,
+                                action,
+                                workspace: activeWorkspace?.path || "",
+                              }),
+                            }).catch(() => null);
+                            if (r?.ok) {
+                              const d = await r.json();
+                              if (d.goal) setActiveGoal(d.goal as ActiveGoalItem);
+                            }
+                          }
+                        : undefined
+                    }
+                    onClear={
+                      activeGoal
+                        ? async () => {
+                            const id = activeGoal.id;
+                            setActiveGoal(null);
+                            activeGoalRef.current = null;
+                            await fetch(
+                              `/api/agent/goals?workspace=${encodeURIComponent(activeWorkspace?.path || "")}&id=${encodeURIComponent(id)}`,
+                              { method: "DELETE" },
+                            ).catch(() => {});
+                            setGoalPopoverOpen(false);
+                          }
+                        : undefined
+                    }
+                    onArmOnly={async () => {
+                      const title = goalTitleDraft.trim();
+                      if (!title) return;
+                      const criteria = goalCriteriaDraft.split("\n").map((s) => s.trim()).filter(Boolean);
+                      const r = await fetch("/api/agent/goals", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                          workspace: activeWorkspace?.path || "",
+                          threadId: activeThreadId || "",
+                          title,
+                          criteria,
+                          verifyCommand: goalVerifyDraft.trim(),
+                          maxAutoContinues: goalMaxLoopsDraft || 4,
+                        }),
+                      }).catch(() => null);
+                      if (r?.ok) {
+                        const d = await r.json();
+                        if (d.goal) {
+                          setActiveGoal(d.goal as ActiveGoalItem);
+                          activeGoalRef.current = d.goal as ActiveGoalItem;
+                        }
+                        setGoalPopoverOpen(false);
+                        showToast("Autonomous goal armed");
+                      }
+                    }}
+                    onStart={async () => {
+                      const title = goalTitleDraft.trim();
+                      if (!title) return;
+                      const criteria = goalCriteriaDraft.split("\n").map((s) => s.trim()).filter(Boolean);
+                      const r = await fetch("/api/agent/goals", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                          workspace: activeWorkspace?.path || "",
+                          threadId: activeThreadId || "",
+                          title,
+                          criteria,
+                          verifyCommand: goalVerifyDraft.trim(),
+                          maxAutoContinues: goalMaxLoopsDraft || 4,
+                        }),
+                      }).catch(() => null);
+                      if (r?.ok) {
+                        const d = await r.json();
+                        const created = d.goal as ActiveGoalItem | undefined;
+                        if (created) {
+                          setActiveGoal(created);
+                          activeGoalRef.current = created;
+                        }
+                        setGoalPopoverOpen(false);
+                        goalAutoStopRef.current = false;
+                        showToast("Autonomous goal started");
+                        void sendMessage({ overrideText: title, overrideGoal: created });
+                      }
+                    }}
+                  />
+                )}
+
                 {(() => {
-                  const slashCommands = [
+                  if (goalPopoverOpen || slashDismissed) return null;
+                  const isSlash = input.startsWith("/") && !input.includes(" ");
+                  if (!isSlash) return null;
+                  const catalog: SlashCommandItem[] = [
                     {
-                      cmd: "/audit",
-                      desc: "Security audit for vulnerabilities & fixes",
-                      prompt:
-                        "Perform a thorough security audit of the attached code or active project. List concrete vulnerabilities, severity, and exact fixes:\n",
+                      cmd: "/goal",
+                      argHint: "<objective>",
+                      desc: "Run autonomously with judge & auto-continue",
+                      group: "Autonomous & Modes",
+                      badge: activeGoal?.status === "active" ? "Active" : "Auto-Judge",
+                      keywords: "objetivo meta target autonomous loop",
+                      insertText: "/goal ",
+                      icon: Target,
+                      accent: "text-sky-300",
                     },
                     {
-                      cmd: "/review",
-                      desc: "Code review for bugs & performance",
-                      prompt:
-                        "Review this code for bugs, edge cases, and performance bottlenecks, with concise fixes:\n",
+                      cmd: "/plan",
+                      argHint: "<task>",
+                      desc: "Design a step-by-step plan before editing",
+                      group: "Autonomous & Modes",
+                      badge: "Plan",
+                      keywords: "architecture design steps",
+                      insertText: "/plan ",
+                      icon: ListChecks,
+                      accent: "text-amber-300",
+                    },
+                    {
+                      cmd: "/mcts",
+                      argHint: "<task>",
+                      desc: "MCTS Tree Search topology (best reasoning path)",
+                      group: "Autonomous & Modes",
+                      badge: "Topology",
+                      keywords: "tree search ucb1 reasoning",
+                      insertText: "/mcts ",
+                      icon: GitBranch,
+                      accent: "text-violet-300",
+                    },
+                    {
+                      cmd: "/tdd",
+                      argHint: "<task>",
+                      desc: "Red-Green-Refactor test-driven topology",
+                      group: "Autonomous & Modes",
+                      badge: "Topology",
+                      keywords: "tests verify red green refactor",
+                      insertText: "/tdd ",
+                      icon: FlaskConical,
+                      accent: "text-emerald-300",
+                    },
+                    {
+                      cmd: "/swarm",
+                      argHint: "[task]",
+                      desc: "Open Swarm Studio or run multi-model orchestrator",
+                      group: "Autonomous & Modes",
+                      badge: "Swarm",
+                      keywords: "orchestrator parallel multi model agents",
+                      insertText: "/swarm ",
+                      icon: Layers,
+                      accent: "text-red-300",
+                    },
+                    {
+                      cmd: "/autopilot",
+                      argHint: "<task>",
+                      desc: "Edit, verify, self-heal loop with failover",
+                      group: "Autonomous & Modes",
+                      badge: "Topology",
+                      keywords: "auto heal verify failover",
+                      insertText: "/autopilot ",
+                      icon: Zap,
+                      accent: "text-orange-300",
+                    },
+                    {
+                      cmd: "/compact",
+                      desc: "Compact conversation context to save tokens",
+                      group: "Session & Engine",
+                      badge: "Action",
+                      keywords: "summarize compress memory tokens",
+                      icon: Minimize2,
+                    },
+                    {
+                      cmd: "/branch",
+                      desc: "Fork conversation from latest checkpoint",
+                      group: "Session & Engine",
+                      badge: "Action",
+                      keywords: "fork split checkpoint",
+                      icon: GitPullRequest,
+                    },
+                    {
+                      cmd: "/rag",
+                      argHint: "<query>",
+                      desc: "Hybrid Code RAG search (BM25 + dense + callers)",
+                      group: "Session & Engine",
+                      badge: "Code RAG",
+                      keywords: "search index context semantic",
+                      insertText: "/rag ",
+                      icon: Search,
+                      accent: "text-cyan-300",
+                    },
+                    {
+                      cmd: "/browser",
+                      argHint: "[url]",
+                      desc: "Open live AI Chromium browser side panel",
+                      group: "Session & Engine",
+                      badge: "CDP",
+                      keywords: "web chrome edge preview navigate",
+                      insertText: "/browser ",
+                      icon: Globe,
+                      accent: "text-emerald-300",
+                    },
+                    {
+                      cmd: "/selftest",
+                      desc: "Run 12-point engine diagnostic self-test",
+                      group: "Session & Engine",
+                      badge: "Action",
+                      keywords: "health check diagnostic benchmark",
+                      icon: Activity,
+                    },
+                    {
+                      cmd: "/new",
+                      desc: "Start a fresh conversation thread",
+                      group: "Session & Engine",
+                      badge: "Action",
+                      keywords: "chat reset clear thread",
+                      icon: Plus,
                     },
                     {
                       cmd: "/fix",
-                      desc: "Debug and fix an error",
+                      desc: "Diagnose and fix an error step by step",
+                      group: "Prompts",
+                      badge: "Template",
                       prompt: "Diagnose and fix this issue step by step:\n",
+                      icon: Bug,
+                    },
+                    {
+                      cmd: "/review",
+                      desc: "Code review for bugs, edge cases & perf",
+                      group: "Prompts",
+                      badge: "Template",
+                      prompt: "Review this code for bugs, edge cases, and performance bottlenecks, with concise fixes:\n",
+                      icon: FileCode2,
+                    },
+                    {
+                      cmd: "/refactor",
+                      desc: "Cleanly simplify structure without changing behavior",
+                      group: "Prompts",
+                      badge: "Template",
+                      prompt: "Refactor this code to be cleaner and more maintainable while preserving exact behavior:\n",
+                      icon: RefreshCw,
+                    },
+                    {
+                      cmd: "/test",
+                      desc: "Write focused unit tests & edge cases",
+                      group: "Prompts",
+                      badge: "Template",
+                      prompt: "Write concise, high-signal unit tests covering the main paths and edge cases for:\n",
+                      icon: Wrench,
                     },
                     {
                       cmd: "/explain",
                       desc: "Explain a file or concept clearly",
+                      group: "Prompts",
+                      badge: "Template",
                       prompt: "Explain clearly and concisely how this works:\n",
+                      icon: BookOpen,
                     },
                     {
                       cmd: "/summary",
-                      desc: "Summarize a PDF, document or repo",
+                      desc: "Summarize a document, PDF or repository",
+                      group: "Prompts",
+                      badge: "Template",
                       prompt: "Summarize the key points and structure of the attached document or project:\n",
+                      icon: Sparkles,
                     },
-                    ...savedPrompts,
+                    {
+                      cmd: "/video",
+                      argHint: "<prompt>",
+                      desc: "Generate local video via Wan 2.2 5B (ComfyUI)",
+                      group: "Prompts",
+                      badge: "Media",
+                      insertText: "/video ",
+                      icon: Film,
+                    },
+                    ...(showCyberSuite
+                      ? [
+                          {
+                            cmd: "/audit",
+                            desc: "Security audit for vulnerabilities & fixes",
+                            group: "Prompts" as const,
+                            badge: "Security",
+                            prompt:
+                              "Perform a thorough security audit of the attached code or active project. List concrete vulnerabilities, severity, and exact fixes:\n",
+                            icon: ShieldAlert,
+                            accent: "text-red-400",
+                          },
+                        ]
+                      : []),
+                    ...savedPrompts.map((sp) => ({
+                      cmd: sp.cmd,
+                      desc: sp.desc,
+                      group: "Saved" as const,
+                      badge: "Saved",
+                      prompt: sp.prompt,
+                      icon: Bookmark,
+                    })),
                   ];
-                  const isSlash = input.startsWith("/") && !input.includes(" ");
-                  const matches = isSlash
-                    ? slashCommands.filter((s) => s.cmd.startsWith(input.toLowerCase()))
-                    : [];
+                  const q = input.toLowerCase().replace(/^\/+/, "");
+                  const matches = !q
+                    ? catalog
+                    : catalog.filter((s) =>
+                        `${s.cmd} ${s.desc} ${s.keywords || ""} ${s.group}`
+                          .toLowerCase()
+                          .includes(q),
+                      );
                   if (matches.length === 0) return null;
+                  const safeIdx = Math.min(slashIdx, matches.length - 1);
+                  const executeSlashItem = (item: SlashCommandItem) => {
+                    if (item.cmd === "/goal") {
+                      setInput("");
+                      if (activeGoal) {
+                        setGoalTitleDraft(activeGoal.title);
+                        setGoalCriteriaDraft(activeGoal.criteria.map((c) => c.text).join("\n"));
+                        setGoalVerifyDraft(activeGoal.verifyCommand || "");
+                        setGoalMaxLoopsDraft(activeGoal.maxAutoContinues || 4);
+                      } else {
+                        setGoalTitleDraft("");
+                        setGoalCriteriaDraft("");
+                        setGoalVerifyDraft("");
+                        setGoalMaxLoopsDraft(4);
+                      }
+                      setGoalPopoverOpen(true);
+                      return;
+                    }
+                    if (item.cmd === "/compact") {
+                      setInput("");
+                      void compactActiveThread();
+                      return;
+                    }
+                    if (item.cmd === "/branch") {
+                      setInput("");
+                      if (activeThread && activeThread.messages.length > 0) {
+                        forkAtMessage(activeThread.messages.length - 1);
+                      } else {
+                        showToast("No messages to branch yet");
+                      }
+                      return;
+                    }
+                    if (item.cmd === "/selftest") {
+                      setInput("");
+                      showToast("Running 12-point engine self-test…");
+                      void fetch("/api/agent/engine/selftest")
+                        .then((r) => (r.ok ? r.json() : null))
+                        .then((d) => {
+                          const rep = d?.report;
+                          if (rep) {
+                            const passed = Array.isArray(rep.checks)
+                              ? rep.checks.filter((c: any) => c.passed).length
+                              : 0;
+                            const total = Array.isArray(rep.checks) ? rep.checks.length : 12;
+                            showToast(`Self-test: ${passed}/${total} passed · ${rep.durationMs ?? 0}ms`);
+                          } else {
+                            showToast("Self-test failed to respond");
+                          }
+                        })
+                        .catch(() => showToast("Self-test failed"));
+                      return;
+                    }
+                    if (item.cmd === "/new") {
+                      setInput("");
+                      createNewThread();
+                      return;
+                    }
+                    if (item.cmd === "/swarm") {
+                      setInput("");
+                      openSwarmPane();
+                      return;
+                    }
+                    if (item.cmd === "/browser") {
+                      setInput("");
+                      if (activeWorkspace) openProject(activeWorkspace, "Browser");
+                      else setWebDrawerOpen(true);
+                      return;
+                    }
+                    if (item.cmd === "/mcts" || item.cmd === "/tdd" || item.cmd === "/autopilot") {
+                      const nextMode = item.cmd.slice(1) as ExecutionMode;
+                      setOrchConfig((prev) => ({ ...prev, mode: nextMode }));
+                      setInput("");
+                      showToast(`Mode: ${nextMode.toUpperCase()}`);
+                      textareaRef.current?.focus();
+                      return;
+                    }
+                    if (item.prompt) {
+                      setInput(item.prompt);
+                      textareaRef.current?.focus();
+                      return;
+                    }
+                    setInput(item.insertText || `${item.cmd} `);
+                    textareaRef.current?.focus();
+                  };
                   return (
-                    <div className="absolute bottom-full left-0 z-40 mb-2 w-80 overflow-hidden rounded-2xl border border-white/[0.1] bg-[#141418] p-1.5 shadow-2xl shadow-black/90">
-                      <div className="px-2.5 py-1 text-[10px] font-medium uppercase tracking-wider text-fg-muted">
-                        Quick commands
-                      </div>
-                      {matches.map((s) => (
-                        <button
-                          key={s.cmd}
-                          type="button"
-                          onMouseDown={(e) => {
-                            e.preventDefault();
-                            setInput(s.prompt);
-                            textareaRef.current?.focus();
-                          }}
-                          className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs hover:bg-white/[0.06] cursor-pointer"
-                        >
-                          <span className="font-mono font-medium text-red-400">{s.cmd}</span>
-                          <span className="truncate text-[11px] text-fg-muted">{s.desc}</span>
-                        </button>
-                      ))}
-                    </div>
+                    <SlashCommandPalette
+                      items={matches}
+                      activeIndex={safeIdx}
+                      query={input}
+                      activeGoal={activeGoal}
+                      onHover={setSlashIdx}
+                      onSelect={executeSlashItem}
+                    />
                   );
                 })()}
 
@@ -4211,6 +4822,8 @@ export default function App() {
                       sparkChargeRef.current = Math.min(1, sparkChargeRef.current + 0.38);
                     }
                     setMentionIdx(0);
+                    setSlashIdx(0);
+                    setSlashDismissed(false);
                     e.target.style.height = "auto";
                     e.target.style.height = `${Math.min(e.target.scrollHeight, 160)}px`;
                   }}
@@ -4224,6 +4837,115 @@ export default function App() {
                     }
                   }}
                   onKeyDown={(e) => {
+                    if (!goalPopoverOpen && !slashDismissed && input.startsWith("/") && !input.includes(" ")) {
+                      const slashCatalog = [
+                        { cmd: "/goal", arg: true, desc: "Run autonomously with judge & auto-continue", keywords: "objetivo meta target autonomous loop", group: "Autonomous & Modes" },
+                        { cmd: "/plan", arg: true, desc: "Design a step-by-step plan before editing", keywords: "architecture design steps", group: "Autonomous & Modes" },
+                        { cmd: "/mcts", arg: true, desc: "MCTS Tree Search topology", keywords: "tree search ucb1 reasoning", group: "Autonomous & Modes" },
+                        { cmd: "/tdd", arg: true, desc: "Red-Green-Refactor test-driven topology", keywords: "tests verify red green refactor", group: "Autonomous & Modes" },
+                        { cmd: "/swarm", arg: true, desc: "Open Swarm Studio or run multi-model orchestrator", keywords: "orchestrator parallel multi model agents", group: "Autonomous & Modes" },
+                        { cmd: "/autopilot", arg: true, desc: "Edit, verify, self-heal loop", keywords: "auto heal verify failover", group: "Autonomous & Modes" },
+                        { cmd: "/compact", arg: false, desc: "Compact conversation context", keywords: "summarize compress memory tokens", group: "Session & Engine" },
+                        { cmd: "/branch", arg: false, desc: "Fork conversation from latest checkpoint", keywords: "fork split checkpoint", group: "Session & Engine" },
+                        { cmd: "/rag", arg: true, desc: "Hybrid Code RAG search", keywords: "search index context semantic", group: "Session & Engine" },
+                        { cmd: "/browser", arg: true, desc: "Open live AI Chromium browser", keywords: "web chrome edge preview navigate", group: "Session & Engine" },
+                        { cmd: "/selftest", arg: false, desc: "Run 12-point engine self-test", keywords: "health check diagnostic benchmark", group: "Session & Engine" },
+                        { cmd: "/new", arg: false, desc: "Start a fresh conversation", keywords: "chat reset clear thread", group: "Session & Engine" },
+                        { cmd: "/fix", arg: false, prompt: "Diagnose and fix this issue step by step:\n", desc: "Debug and fix", keywords: "", group: "Prompts" },
+                        { cmd: "/review", arg: false, prompt: "Review this code for bugs, edge cases, and performance bottlenecks, with concise fixes:\n", desc: "Code review", keywords: "", group: "Prompts" },
+                        { cmd: "/refactor", arg: false, prompt: "Refactor this code to be cleaner and more maintainable while preserving exact behavior:\n", desc: "Refactor", keywords: "", group: "Prompts" },
+                        { cmd: "/test", arg: false, prompt: "Write concise, high-signal unit tests covering the main paths and edge cases for:\n", desc: "Unit tests", keywords: "", group: "Prompts" },
+                        { cmd: "/explain", arg: false, prompt: "Explain clearly and concisely how this works:\n", desc: "Explain", keywords: "", group: "Prompts" },
+                        { cmd: "/summary", arg: false, prompt: "Summarize the key points and structure of the attached document or project:\n", desc: "Summarize", keywords: "", group: "Prompts" },
+                        { cmd: "/video", arg: true, desc: "Generate video", keywords: "comfyui wan", group: "Prompts" },
+                        ...(showCyberSuite
+                          ? [{ cmd: "/audit", arg: false, prompt: "Perform a thorough security audit of the attached code or active project. List concrete vulnerabilities, severity, and exact fixes:\n", desc: "Security audit", keywords: "", group: "Prompts" }]
+                          : []),
+                        ...savedPrompts.map((sp) => ({ cmd: sp.cmd, arg: false, prompt: sp.prompt, desc: sp.desc, keywords: "", group: "Saved" })),
+                      ];
+                      const q = input.toLowerCase().replace(/^\/+/, "");
+                      const hits = !q
+                        ? slashCatalog
+                        : slashCatalog.filter((s) => `${s.cmd} ${s.desc} ${s.keywords} ${s.group}`.toLowerCase().includes(q));
+                      if (hits.length > 0) {
+                        const active = hits[Math.min(slashIdx, hits.length - 1)];
+                        if (e.key === "ArrowDown") {
+                          e.preventDefault();
+                          setSlashIdx((i) => (i + 1) % hits.length);
+                          return;
+                        }
+                        if (e.key === "ArrowUp") {
+                          e.preventDefault();
+                          setSlashIdx((i) => (i - 1 + hits.length) % hits.length);
+                          return;
+                        }
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          setSlashDismissed(true);
+                          return;
+                        }
+                        if (e.key === "Tab") {
+                          e.preventDefault();
+                          setInput("prompt" in active && active.prompt ? active.prompt : `${active.cmd} `);
+                          return;
+                        }
+                        if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          if (active.cmd === "/goal") {
+                            setInput("");
+                            if (activeGoal) {
+                              setGoalTitleDraft(activeGoal.title);
+                              setGoalCriteriaDraft(activeGoal.criteria.map((c) => c.text).join("\n"));
+                              setGoalVerifyDraft(activeGoal.verifyCommand || "");
+                              setGoalMaxLoopsDraft(activeGoal.maxAutoContinues || 4);
+                            } else {
+                              setGoalTitleDraft("");
+                              setGoalCriteriaDraft("");
+                              setGoalVerifyDraft("");
+                              setGoalMaxLoopsDraft(4);
+                            }
+                            setGoalPopoverOpen(true);
+                          } else if (active.cmd === "/compact" || active.cmd === "/new" || active.cmd === "/branch" || active.cmd === "/selftest" || active.cmd === "/swarm" || active.cmd === "/browser") {
+                            if (active.cmd === "/compact") { setInput(""); void compactActiveThread(); }
+                            else if (active.cmd === "/new") { setInput(""); createNewThread(); }
+                            else if (active.cmd === "/branch") {
+                              setInput("");
+                              if (activeThread && activeThread.messages.length > 0) forkAtMessage(activeThread.messages.length - 1);
+                              else showToast("No messages to branch yet");
+                            } else if (active.cmd === "/selftest") {
+                              setInput("");
+                              showToast("Running 12-point engine self-test…");
+                              void fetch("/api/agent/engine/selftest")
+                                .then((r) => (r.ok ? r.json() : null))
+                                .then((d) => {
+                                  const rep = d?.report;
+                                  if (rep) {
+                                    const passed = Array.isArray(rep.checks) ? rep.checks.filter((c: any) => c.passed).length : 0;
+                                    const total = Array.isArray(rep.checks) ? rep.checks.length : 12;
+                                    showToast(`Self-test: ${passed}/${total} passed · ${rep.durationMs ?? 0}ms`);
+                                  } else showToast("Self-test failed to respond");
+                                })
+                                .catch(() => showToast("Self-test failed"));
+                            } else if (active.cmd === "/swarm") { setInput(""); openSwarmPane(); }
+                            else if (active.cmd === "/browser") {
+                              setInput("");
+                              if (activeWorkspace) openProject(activeWorkspace, "Browser");
+                              else setWebDrawerOpen(true);
+                            }
+                          } else if (active.cmd === "/mcts" || active.cmd === "/tdd" || active.cmd === "/autopilot") {
+                            const nextMode = active.cmd.slice(1) as ExecutionMode;
+                            setOrchConfig((prev) => ({ ...prev, mode: nextMode }));
+                            setInput("");
+                            showToast(`Mode: ${nextMode.toUpperCase()}`);
+                          } else if ("prompt" in active && active.prompt) {
+                            setInput(active.prompt);
+                          } else {
+                            setInput(`${active.cmd} `);
+                          }
+                          return;
+                        }
+                      }
+                    }
                     const mentionMatch = activeWorkspace ? input.match(/(?:^|\s)@([^\s@]*)$/) : null;
                     if (mentionMatch) {
                       const q = mentionMatch[1].toLowerCase();
@@ -4683,85 +5405,6 @@ export default function App() {
                         />
                       );
                     })()}
-                  <div className="relative shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setGoalPopoverOpen((v) => !v)}
-                      title="Set autonomous goal with judge & auto-continue"
-                      aria-label="Autonomous goal"
-                      className={cn(
-                        "interactive flex size-8 items-center justify-center rounded-lg cursor-pointer",
-                        activeGoal?.status === "active"
-                          ? "text-sky-300"
-                          : goalPopoverOpen
-                            ? "text-white"
-                            : "text-fg-muted hover:text-white",
-                      )}
-                    >
-                      <Target className="size-4" strokeWidth={1.75} />
-                    </button>
-                    {goalPopoverOpen && (
-                      <div className="absolute bottom-full right-0 z-50 mb-2 w-80 rounded-2xl border border-white/[0.1] bg-[#16161b] p-3 text-[12px] shadow-2xl shadow-black/95">
-                        <div className="mb-2 font-medium text-zinc-100">Autonomous Goal &amp; Judge</div>
-                        <input
-                          value={goalTitleDraft}
-                          onChange={(e) => setGoalTitleDraft(e.target.value)}
-                          placeholder="Goal title (e.g. Make tests pass)"
-                          className="mb-2 w-full rounded-lg border border-white/[0.1] bg-black/40 px-2.5 py-1.5 text-[11.5px] text-zinc-100 outline-none"
-                        />
-                        <textarea
-                          rows={2}
-                          value={goalCriteriaDraft}
-                          onChange={(e) => setGoalCriteriaDraft(e.target.value)}
-                          placeholder="Criteria (one per line)"
-                          className="mb-2 w-full resize-none rounded-lg border border-white/[0.1] bg-black/40 px-2.5 py-1.5 text-[11.5px] text-zinc-100 outline-none"
-                        />
-                        <input
-                          value={goalVerifyDraft}
-                          onChange={(e) => setGoalVerifyDraft(e.target.value)}
-                          placeholder="Optional verify command (e.g. go test ./...)"
-                          className="mb-2.5 w-full rounded-lg border border-white/[0.1] bg-black/40 px-2.5 py-1.5 font-mono text-[11px] text-zinc-100 outline-none"
-                        />
-                        <div className="flex items-center justify-end gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setGoalPopoverOpen(false)}
-                            className="rounded-md px-2.5 py-1 text-[11px] text-zinc-400 hover:text-white cursor-pointer"
-                          >
-                            Close
-                          </button>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              if (!goalTitleDraft.trim()) return;
-                              const criteria = goalCriteriaDraft.split("\n").map((s) => s.trim()).filter(Boolean);
-                              const r = await fetch("/api/agent/goals", {
-                                method: "POST",
-                                headers: { "Content-Type": "application/json" },
-                                body: JSON.stringify({
-                                  workspace: activeWorkspace?.path || "",
-                                  threadId: activeThreadId || "",
-                                  title: goalTitleDraft.trim(),
-                                  criteria,
-                                  verifyCommand: goalVerifyDraft.trim(),
-                                  maxAutoContinues: 4,
-                                }),
-                              }).catch(() => null);
-                              if (r?.ok) {
-                                const d = await r.json();
-                                if (d.goal) setActiveGoal(d.goal as ActiveGoalItem);
-                                setGoalPopoverOpen(false);
-                                showToast("Autonomous goal active");
-                              }
-                            }}
-                            className="rounded-md bg-white/[0.12] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-white/[0.2] cursor-pointer"
-                          >
-                            Set Goal
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
 
                   {isStreaming && input.trim().length > 0 && !cyber && (
                     <div className="flex shrink-0 items-center gap-1">
@@ -5533,6 +6176,7 @@ export default function App() {
             attach={attachProjectText}
             revealCode={revealCode}
             webTarget={webTarget}
+            cdpSyncSeq={cdpSyncSeq}
             activeSwarmRun={activeSwarmRun}
             onSelectSwarmRun={setActiveSwarmRun}
           />
@@ -5542,8 +6186,8 @@ export default function App() {
       {!activeWorkspace && webDrawerOpen && (
         <aside
           aria-label="Live browser preview"
-          className="work-panel"
-          style={{ width: webDrawerWidth, display: "flex" }}
+          className="work-panel relative flex h-full shrink-0 flex-col border-l border-white/[0.08] bg-[#0a0a0d]"
+          style={{ width: webDrawerWidth }}
         >
           <div
             role="separator"
@@ -5561,6 +6205,8 @@ export default function App() {
           <WebPreviewPane
             standalone
             incoming={webTarget}
+            showCyberSuite={showCyberSuite}
+            cdpSyncSeq={cdpSyncSeq}
             onClose={() => setWebDrawerOpen(false)}
           />
         </aside>
@@ -5569,8 +6215,8 @@ export default function App() {
       {!activeWorkspace && swarmDrawerOpen && (
         <aside
           aria-label="Swarm Studio"
-          className="work-panel"
-          style={{ width: webDrawerWidth, display: "flex" }}
+          className="work-panel relative flex h-full shrink-0 flex-col border-l border-white/[0.08] bg-[#0a0a0d]"
+          style={{ width: webDrawerWidth }}
         >
           <div
             role="separator"

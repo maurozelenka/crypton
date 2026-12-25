@@ -38,6 +38,7 @@ type Props = {
   onOpenWeb?: (url: string, title?: string) => void;
   revealCode?: CodeRevealTarget | null;
   webTarget?: WebPreviewTarget | null;
+  cdpSyncSeq?: number;
   showCyberSuite?: boolean;
   activeSwarmRun?: SwarmRun | null;
   onSelectSwarmRun?: (run: SwarmRun) => void;
@@ -46,7 +47,7 @@ type Props = {
 export default function ProjectPanel({
   root, name, open, close, version, options, configure, model, attach, dirtyRef,
   activeTab, onTabChange, initialGitSubTab, defaultDiffLayout, onDockTerminal, onOpenWorkspace, onCyberDraft, onPromptChat, onOpenWeb,
-  revealCode, webTarget, showCyberSuite = false, activeSwarmRun = null, onSelectSwarmRun,
+  revealCode, webTarget, cdpSyncSeq = 0, showCyberSuite = false, activeSwarmRun = null, onSelectSwarmRun,
 }: Props) {
   const [tab, setTab] = useState<string>(activeTab || "Code");
   const [editingSecurity, setEditingSecurity] = useState(false);
@@ -200,10 +201,10 @@ export default function ProjectPanel({
     <nav>{tabs.filter(([label]) => showCyberSuite || (label !== "Ops" && label !== "Security")).map(([label, Icon]) => <button key={label} aria-pressed={tab === label} onClick={() => selectTab(label)}>
       <Icon size={16}/>{label}{label === "Code" && dirty ? " •" : ""}
     </button>)}</nav>
-    <div className={tab === "Browser" || tab === "Swarm" ? "work-body p-0 flex flex-col overflow-hidden" : "work-body"}>
+    <div className={tab === "Browser" || tab === "Swarm" ? "work-body work-body-flush" : "work-body"}>
       {error && tab !== "Browser" && tab !== "Swarm" && <div role="alert" className="mb-3 break-words text-red-300">{error}</div>}
-      <div hidden={tab !== "Browser"} className="min-h-0 flex-1 flex-col" style={{ display: tab === "Browser" ? "flex" : "none" }}>
-        <WebPreviewPane incoming={webTarget} />
+      <div hidden={tab !== "Browser"} className="h-full w-full min-h-0 min-w-0 flex-1 flex-col" style={{ display: tab === "Browser" ? "flex" : "none" }}>
+        <WebPreviewPane incoming={webTarget} showCyberSuite={showCyberSuite} cdpSyncSeq={cdpSyncSeq} />
       </div>
       {tab === "Swarm" && (
         <SwarmPanel

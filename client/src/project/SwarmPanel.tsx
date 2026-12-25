@@ -627,7 +627,7 @@ export default function SwarmPanel({ workspacePath, activeRun, onSelectRun, onCl
   const maxDur = run ? Math.max(1, ...run.workers.map((w) => w.durationMs || 0)) : 1;
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-[#0c0c0f] text-zinc-200">
+    <div className="flex h-full w-full min-h-0 min-w-0 flex-1 flex-col bg-[#0c0c0f] text-zinc-200">
       {/* Header strip */}
       <div className="flex items-center justify-between border-b border-white/[0.06] px-3.5 py-2.5">
         <div className="flex min-w-0 items-center gap-2">

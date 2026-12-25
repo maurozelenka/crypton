@@ -3204,6 +3204,15 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 					res := defaultBrowserAgent.executeAction(r.Context(), browserActionRequest{
 						Action: action, URL: u, Selector: sel, Text: txt, Expression: expr,
 					})
+					if res.OK && strings.ToLower(strings.TrimSpace(action)) != "close" {
+						writeSSE(map[string]any{
+							"agent_event": "browser_cdp_updated",
+							"action":      action,
+							"url":         res.URL,
+							"title":       res.Title,
+							"seq":         res.Seq,
+						})
+					}
 					if res.OK && res.Screenshot != "" {
 						if cleanB64, mime, verr := validateToolImageBase64(res.Screenshot); verr == nil {
 							writeSSE(map[string]any{"agent_event": "tool_image", "mimeType": mime, "data": cleanB64, "label": "Browser screenshot"})

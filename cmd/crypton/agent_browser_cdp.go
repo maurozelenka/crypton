@@ -31,22 +31,39 @@ type browserAXNode struct {
 }
 
 type browserActionRequest struct {
-	Action     string `json:"action"` // navigate | eval | click | click_ax | type | axtree | screenshot | console | close
-	URL        string `json:"url,omitempty"`
-	Selector   string `json:"selector,omitempty"`
-	Text       string `json:"text,omitempty"`
-	Expression string `json:"expression,omitempty"`
-	WSURL      string `json:"wsUrl,omitempty"`
+	Action     string  `json:"action"` // status | navigate | frame | eval | click | click_ax | mouse_click | scroll | key | back | forward | reload | resize | type | axtree | screenshot | console | close
+	URL        string  `json:"url,omitempty"`
+	Selector   string  `json:"selector,omitempty"`
+	Text       string  `json:"text,omitempty"`
+	Expression string  `json:"expression,omitempty"`
+	WSURL      string  `json:"wsUrl,omitempty"`
+	X          float64 `json:"x,omitempty"`
+	Y          float64 `json:"y,omitempty"`
+	DeltaX     float64 `json:"deltaX,omitempty"`
+	DeltaY     float64 `json:"deltaY,omitempty"`
+	Key        string  `json:"key,omitempty"`
+	Code       string  `json:"code,omitempty"`
+	Width      int     `json:"width,omitempty"`
+	Height     int     `json:"height,omitempty"`
+	Format     string  `json:"format,omitempty"`
+	Quality    int     `json:"quality,omitempty"`
 }
 
 type browserActionResult struct {
 	OK          bool                  `json:"ok"`
 	Action      string                `json:"action"`
 	URL         string                `json:"url,omitempty"`
+	Title       string                `json:"title,omitempty"`
 	Result      string                `json:"result,omitempty"`
 	AXTree      []browserAXNode       `json:"axTree,omitempty"`
 	Screenshot  string                `json:"screenshot,omitempty"`
+	Format      string                `json:"format,omitempty"`
 	ConsoleLogs []browserConsoleEntry `json:"consoleLogs,omitempty"`
+	Seq         int64                 `json:"seq,omitempty"`
+	Running     bool                  `json:"running"`
+	BrowserName string                `json:"browserName,omitempty"`
+	ViewportW   int                   `json:"viewportW,omitempty"`
+	ViewportH   int                   `json:"viewportH,omitempty"`
 	Error       string                `json:"error,omitempty"`
 }
 
@@ -392,19 +409,155 @@ func parseCDPFullAXTree(raw json.RawMessage) []browserAXNode {
 	return out
 }
 
+func detectBrowserDisplayName(bin string) string {
+	lower := strings.ToLower(filepath.Base(strings.TrimSpace(bin)))
+	switch {
+	case strings.Contains(lower, "msedge") || strings.Contains(lower, "edge"):
+		return "Microsoft Edge"
+	case strings.Contains(lower, "chrome"):
+		return "Google Chrome"
+	case strings.Contains(lower, "chromium"):
+		return "Chromium"
+	default:
+		return "Browser"
+	}
+}
+
+func specialKeyVirtualCode(key string) (int, bool) {
+	switch key {
+	case "Backspace":
+		return 8, true
+	case "Tab":
+		return 9, true
+	case "Enter":
+		return 13, true
+	case "Escape":
+		return 27, true
+	case "PageUp":
+		return 33, true
+	case "PageDown":
+		return 34, true
+	case "End":
+		return 35, true
+	case "Home":
+		return 36, true
+	case "ArrowLeft":
+		return 37, true
+	case "ArrowUp":
+		return 38, true
+	case "ArrowRight":
+		return 39, true
+	case "ArrowDown":
+		return 40, true
+	case "Delete":
+		return 46, true
+	default:
+		return 0, false
+	}
+}
+
 type browserAgentManager struct {
-	mu      sync.Mutex
-	client  *cdpClient
-	cmd     *exec.Cmd
-	tempDir string
-	wsURL   string
+	mu          sync.Mutex
+	client      *cdpClient
+	cmd         *exec.Cmd
+	tempDir     string
+	wsURL       string
+	currentURL  string
+	title       string
+	viewportW   int
+	viewportH   int
+	seq         int64
+	browserName string
 }
 
 var defaultBrowserAgent = &browserAgentManager{}
 
+func (b *browserAgentManager) setMeta(curURL, title string, bumpSeq bool) (string, string, int64, int, int, string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if curURL != "" && curURL != "about:blank" {
+		b.currentURL = curURL
+	}
+	if title != "" {
+		b.title = title
+	}
+	if b.viewportW == 0 {
+		b.viewportW = 1280
+	}
+	if b.viewportH == 0 {
+		b.viewportH = 800
+	}
+	if bumpSeq {
+		b.seq++
+	}
+	return b.currentURL, b.title, b.seq, b.viewportW, b.viewportH, b.browserName
+}
+
+func (b *browserAgentManager) captureLiveMetaAndFrame(ctx context.Context, cl *cdpClient, format string, quality int, bumpSeq bool) (string, string, string, string, int64, int, int, string) {
+	var evalURL, evalTitle string
+	if raw, err := cl.call(ctx, "Runtime.evaluate", map[string]any{
+		"expression":    `({url: (typeof location !== "undefined" ? location.href : ""), title: (typeof document !== "undefined" ? document.title : "")})`,
+		"returnByValue": true,
+	}); err == nil {
+		var env struct {
+			Result struct {
+				Value struct {
+					URL   string `json:"url"`
+					Title string `json:"title"`
+				} `json:"value"`
+			} `json:"result"`
+		}
+		if json.Unmarshal(raw, &env) == nil {
+			evalURL = strings.TrimSpace(env.Result.Value.URL)
+			evalTitle = strings.TrimSpace(env.Result.Value.Title)
+		}
+	}
+	curURL, title, seq, vw, vh, bName := b.setMeta(evalURL, evalTitle, bumpSeq)
+
+	fmtName := "png"
+	params := map[string]any{"format": "png"}
+	if strings.EqualFold(strings.TrimSpace(format), "jpeg") {
+		q := quality
+		if q <= 0 {
+			q = 72
+		}
+		if q < 40 {
+			q = 40
+		}
+		if q > 95 {
+			q = 95
+		}
+		fmtName = "jpeg"
+		params = map[string]any{"format": "jpeg", "quality": q}
+	}
+	shot := ""
+	if raw, err := cl.call(ctx, "Page.captureScreenshot", params); err == nil {
+		var out struct {
+			Data string `json:"data"`
+		}
+		if json.Unmarshal(raw, &out) == nil {
+			shot = out.Data
+		}
+	}
+	return curURL, title, shot, fmtName, seq, vw, vh, bName
+}
+
+func (b *browserAgentManager) sleepOrDone(ctx context.Context, d time.Duration) {
+	select {
+	case <-time.After(d):
+	case <-ctx.Done():
+	}
+}
+
 func (b *browserAgentManager) ensureSession(ctx context.Context, explicitWS string) (*cdpClient, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.viewportW == 0 {
+		b.viewportW = 1280
+	}
+	if b.viewportH == 0 {
+		b.viewportH = 800
+	}
 	if explicitWS != "" && (b.client == nil || b.wsURL != explicitWS) {
 		if b.client != nil {
 			b.client.close()
@@ -416,9 +569,16 @@ func (b *browserAgentManager) ensureSession(ctx context.Context, explicitWS stri
 		}
 		b.client = cl
 		b.wsURL = explicitWS
+		b.browserName = "CDP Browser"
 		_, _ = cl.call(ctx, "Page.enable", nil)
 		_, _ = cl.call(ctx, "Runtime.enable", nil)
 		_, _ = cl.call(ctx, "Accessibility.enable", nil)
+		_, _ = cl.call(ctx, "Emulation.setDeviceMetricsOverride", map[string]any{
+			"width":             b.viewportW,
+			"height":            b.viewportH,
+			"deviceScaleFactor": 1,
+			"mobile":            b.viewportW <= 480,
+		})
 		return cl, nil
 	}
 	if b.client != nil {
@@ -461,6 +621,7 @@ func (b *browserAgentManager) ensureSession(ctx context.Context, explicitWS stri
 	}
 	b.cmd = cmd
 	b.tempDir = td
+	b.browserName = detectBrowserDisplayName(bin)
 	var ws string
 	hc := &http.Client{Timeout: 1 * time.Second}
 	deadline := time.Now().Add(8 * time.Second)
@@ -499,6 +660,12 @@ func (b *browserAgentManager) ensureSession(ctx context.Context, explicitWS stri
 	_, _ = cl.call(ctx, "Page.enable", nil)
 	_, _ = cl.call(ctx, "Runtime.enable", nil)
 	_, _ = cl.call(ctx, "Accessibility.enable", nil)
+	_, _ = cl.call(ctx, "Emulation.setDeviceMetricsOverride", map[string]any{
+		"width":             b.viewportW,
+		"height":            b.viewportH,
+		"deviceScaleFactor": 1,
+		"mobile":            b.viewportW <= 480,
+	})
 	return cl, nil
 }
 
@@ -508,6 +675,9 @@ func (b *browserAgentManager) closeLocked() {
 		b.client = nil
 	}
 	b.wsURL = ""
+	b.currentURL = ""
+	b.title = ""
+	b.seq++
 	if b.cmd != nil && b.cmd.Process != nil {
 		_ = b.cmd.Process.Kill()
 		_, _ = b.cmd.Process.Wait()
@@ -521,44 +691,342 @@ func (b *browserAgentManager) closeLocked() {
 
 func (b *browserAgentManager) executeAction(ctx context.Context, req browserActionRequest) browserActionResult {
 	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action == "status" {
+		b.mu.Lock()
+		running := false
+		var logs []browserConsoleEntry
+		if b.client != nil {
+			b.client.mu.Lock()
+			running = !b.client.closed
+			b.client.mu.Unlock()
+			if running {
+				logs = b.client.consoleLogs()
+			}
+		}
+		vw, vh := b.viewportW, b.viewportH
+		if vw == 0 {
+			vw = 1280
+		}
+		if vh == 0 {
+			vh = 800
+		}
+		bName := b.browserName
+		curURL := b.currentURL
+		title := b.title
+		seq := b.seq
+		b.mu.Unlock()
+		if bName == "" {
+			if bin := findHeadlessBrowserBinary(); bin != "" {
+				bName = detectBrowserDisplayName(bin)
+			}
+		}
+		return browserActionResult{
+			OK:          true,
+			Action:      "status",
+			Running:     running,
+			URL:         curURL,
+			Title:       title,
+			Seq:         seq,
+			BrowserName: bName,
+			ViewportW:   vw,
+			ViewportH:   vh,
+			ConsoleLogs: logs,
+		}
+	}
 	if action == "close" {
 		b.mu.Lock()
 		b.closeLocked()
+		seq := b.seq
+		bName := b.browserName
 		b.mu.Unlock()
-		return browserActionResult{OK: true, Action: "close", Result: "Browser session closed"}
+		return browserActionResult{OK: true, Action: "close", Running: false, Seq: seq, BrowserName: bName, Result: "Browser session closed"}
 	}
 	c, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	cl, err := b.ensureSession(c, strings.TrimSpace(req.WSURL))
 	if err != nil {
-		return browserActionResult{OK: false, Action: action, Error: err.Error()}
+		return browserActionResult{OK: false, Action: action, Running: false, Error: err.Error()}
 	}
 	switch action {
 	case "navigate":
 		if err := validateBrowserTargetURL(req.URL); err != nil {
-			return browserActionResult{OK: false, Action: action, Error: err.Error()}
+			return browserActionResult{OK: false, Action: action, Running: true, Error: err.Error()}
 		}
 		loadCh := cl.registerLoadWaiter()
 		raw, cerr := cl.call(c, "Page.navigate", map[string]any{"url": req.URL})
 		if cerr != nil {
-			return browserActionResult{OK: false, Action: action, Error: cerr.Error()}
+			return browserActionResult{OK: false, Action: action, Running: true, Error: cerr.Error()}
 		}
 		select {
 		case <-loadCh:
 		case <-time.After(1500 * time.Millisecond):
 		case <-c.Done():
 		}
+		b.setMeta(req.URL, "", true)
+		wantJPEG := strings.EqualFold(strings.TrimSpace(req.Format), "jpeg")
+		if wantJPEG {
+			curURL, title, shot, fmtName, seq, vw, vh, bName := b.captureLiveMetaAndFrame(c, cl, "jpeg", req.Quality, false)
+			return browserActionResult{
+				OK:          true,
+				Action:      action,
+				URL:         curURL,
+				Title:       title,
+				Result:      string(raw),
+				Screenshot:  shot,
+				Format:      fmtName,
+				Seq:         seq,
+				Running:     true,
+				BrowserName: bName,
+				ViewportW:   vw,
+				ViewportH:   vh,
+				ConsoleLogs: cl.consoleLogs(),
+			}
+		}
+		curURL, title, seq, vw, vh, bName := b.setMeta(req.URL, "", false)
 		return browserActionResult{
 			OK:          true,
 			Action:      action,
-			URL:         req.URL,
+			URL:         curURL,
+			Title:       title,
 			Result:      string(raw),
+			Seq:         seq,
+			Running:     true,
+			BrowserName: bName,
+			ViewportW:   vw,
+			ViewportH:   vh,
+			ConsoleLogs: cl.consoleLogs(),
+		}
+	case "frame":
+		curURL, title, shot, fmtName, seq, vw, vh, bName := b.captureLiveMetaAndFrame(c, cl, "jpeg", req.Quality, false)
+		return browserActionResult{
+			OK:          true,
+			Action:      action,
+			URL:         curURL,
+			Title:       title,
+			Screenshot:  shot,
+			Format:      fmtName,
+			Seq:         seq,
+			Running:     true,
+			BrowserName: bName,
+			ViewportW:   vw,
+			ViewportH:   vh,
+			ConsoleLogs: cl.consoleLogs(),
+		}
+	case "mouse_click":
+		_, _ = cl.call(c, "Input.dispatchMouseEvent", map[string]any{
+			"type": "mouseMoved",
+			"x":    req.X,
+			"y":    req.Y,
+		})
+		_, _ = cl.call(c, "Input.dispatchMouseEvent", map[string]any{
+			"type":       "mousePressed",
+			"x":          req.X,
+			"y":          req.Y,
+			"button":     "left",
+			"clickCount": 1,
+		})
+		_, _ = cl.call(c, "Input.dispatchMouseEvent", map[string]any{
+			"type":       "mouseReleased",
+			"x":          req.X,
+			"y":          req.Y,
+			"button":     "left",
+			"clickCount": 1,
+		})
+		b.sleepOrDone(c, 120*time.Millisecond)
+		curURL, title, shot, fmtName, seq, vw, vh, bName := b.captureLiveMetaAndFrame(c, cl, "jpeg", req.Quality, true)
+		return browserActionResult{
+			OK:          true,
+			Action:      action,
+			URL:         curURL,
+			Title:       title,
+			Screenshot:  shot,
+			Format:      fmtName,
+			Seq:         seq,
+			Running:     true,
+			BrowserName: bName,
+			ViewportW:   vw,
+			ViewportH:   vh,
+			ConsoleLogs: cl.consoleLogs(),
+		}
+	case "scroll":
+		_, _ = cl.call(c, "Input.dispatchMouseEvent", map[string]any{
+			"type":   "mouseWheel",
+			"x":      req.X,
+			"y":      req.Y,
+			"deltaX": req.DeltaX,
+			"deltaY": req.DeltaY,
+		})
+		b.sleepOrDone(c, 80*time.Millisecond)
+		curURL, title, shot, fmtName, seq, vw, vh, bName := b.captureLiveMetaAndFrame(c, cl, "jpeg", req.Quality, true)
+		return browserActionResult{
+			OK:          true,
+			Action:      action,
+			URL:         curURL,
+			Title:       title,
+			Screenshot:  shot,
+			Format:      fmtName,
+			Seq:         seq,
+			Running:     true,
+			BrowserName: bName,
+			ViewportW:   vw,
+			ViewportH:   vh,
+			ConsoleLogs: cl.consoleLogs(),
+		}
+	case "key":
+		key := req.Key
+		if vCode, isSpecial := specialKeyVirtualCode(key); isSpecial {
+			downParams := map[string]any{
+				"type":                  "rawKeyDown",
+				"key":                   key,
+				"windowsVirtualKeyCode": vCode,
+				"nativeVirtualKeyCode":  vCode,
+			}
+			if key == "Enter" {
+				downParams["type"] = "keyDown"
+				downParams["text"] = "\r"
+				downParams["unmodifiedText"] = "\r"
+			}
+			_, _ = cl.call(c, "Input.dispatchKeyEvent", downParams)
+			_, _ = cl.call(c, "Input.dispatchKeyEvent", map[string]any{
+				"type":                  "keyUp",
+				"key":                   key,
+				"windowsVirtualKeyCode": vCode,
+				"nativeVirtualKeyCode":  vCode,
+			})
+		} else if req.Text != "" {
+			_, _ = cl.call(c, "Input.insertText", map[string]any{"text": req.Text})
+		}
+		b.sleepOrDone(c, 80*time.Millisecond)
+		curURL, title, shot, fmtName, seq, vw, vh, bName := b.captureLiveMetaAndFrame(c, cl, "jpeg", req.Quality, true)
+		return browserActionResult{
+			OK:          true,
+			Action:      action,
+			URL:         curURL,
+			Title:       title,
+			Screenshot:  shot,
+			Format:      fmtName,
+			Seq:         seq,
+			Running:     true,
+			BrowserName: bName,
+			ViewportW:   vw,
+			ViewportH:   vh,
+			ConsoleLogs: cl.consoleLogs(),
+		}
+	case "back", "forward":
+		raw, cerr := cl.call(c, "Page.getNavigationHistory", nil)
+		if cerr != nil {
+			return browserActionResult{OK: false, Action: action, Running: true, Error: cerr.Error()}
+		}
+		var hist struct {
+			CurrentIndex int `json:"currentIndex"`
+			Entries      []struct {
+				ID    int    `json:"id"`
+				URL   string `json:"url"`
+				Title string `json:"title"`
+			} `json:"entries"`
+		}
+		if json.Unmarshal(raw, &hist) == nil && len(hist.Entries) > 0 {
+			targetIdx := hist.CurrentIndex - 1
+			if action == "forward" {
+				targetIdx = hist.CurrentIndex + 1
+			}
+			if targetIdx >= 0 && targetIdx < len(hist.Entries) {
+				entry := hist.Entries[targetIdx]
+				_, _ = cl.call(c, "Page.navigateToHistoryEntry", map[string]any{"entryId": entry.ID})
+				b.setMeta(entry.URL, entry.Title, true)
+				b.sleepOrDone(c, 150*time.Millisecond)
+			}
+		}
+		curURL, title, shot, fmtName, seq, vw, vh, bName := b.captureLiveMetaAndFrame(c, cl, "jpeg", req.Quality, false)
+		return browserActionResult{
+			OK:          true,
+			Action:      action,
+			URL:         curURL,
+			Title:       title,
+			Screenshot:  shot,
+			Format:      fmtName,
+			Seq:         seq,
+			Running:     true,
+			BrowserName: bName,
+			ViewportW:   vw,
+			ViewportH:   vh,
+			ConsoleLogs: cl.consoleLogs(),
+		}
+	case "reload":
+		_, cerr := cl.call(c, "Page.reload", nil)
+		if cerr != nil {
+			return browserActionResult{OK: false, Action: action, Running: true, Error: cerr.Error()}
+		}
+		b.sleepOrDone(c, 250*time.Millisecond)
+		curURL, title, shot, fmtName, seq, vw, vh, bName := b.captureLiveMetaAndFrame(c, cl, "jpeg", req.Quality, true)
+		return browserActionResult{
+			OK:          true,
+			Action:      action,
+			URL:         curURL,
+			Title:       title,
+			Screenshot:  shot,
+			Format:      fmtName,
+			Seq:         seq,
+			Running:     true,
+			BrowserName: bName,
+			ViewportW:   vw,
+			ViewportH:   vh,
+			ConsoleLogs: cl.consoleLogs(),
+		}
+	case "resize":
+		w := req.Width
+		h := req.Height
+		if w == 0 {
+			w = 1280
+		}
+		if h == 0 {
+			h = 800
+		}
+		if w < 320 {
+			w = 320
+		}
+		if w > 1920 {
+			w = 1920
+		}
+		if h < 480 {
+			h = 480
+		}
+		if h > 1200 {
+			h = 1200
+		}
+		_, cerr := cl.call(c, "Emulation.setDeviceMetricsOverride", map[string]any{
+			"width":             w,
+			"height":            h,
+			"deviceScaleFactor": 1,
+			"mobile":            w <= 480,
+		})
+		if cerr != nil {
+			return browserActionResult{OK: false, Action: action, Running: true, Error: cerr.Error()}
+		}
+		b.mu.Lock()
+		b.viewportW = w
+		b.viewportH = h
+		b.seq++
+		b.mu.Unlock()
+		curURL, title, shot, fmtName, seq, vw, vh, bName := b.captureLiveMetaAndFrame(c, cl, "jpeg", req.Quality, false)
+		return browserActionResult{
+			OK:          true,
+			Action:      action,
+			URL:         curURL,
+			Title:       title,
+			Screenshot:  shot,
+			Format:      fmtName,
+			Seq:         seq,
+			Running:     true,
+			BrowserName: bName,
+			ViewportW:   vw,
+			ViewportH:   vh,
 			ConsoleLogs: cl.consoleLogs(),
 		}
 	case "axtree":
 		raw, cerr := cl.call(c, "Accessibility.getFullAXTree", nil)
 		if cerr != nil {
-			return browserActionResult{OK: false, Action: action, Error: cerr.Error()}
+			return browserActionResult{OK: false, Action: action, Running: true, Error: cerr.Error()}
 		}
 		nodes := parseCDPFullAXTree(raw)
 		cl.mu.Lock()
@@ -567,10 +1035,18 @@ func (b *browserAgentManager) executeAction(ctx context.Context, req browserActi
 			cl.lastAX[n.Ref] = n
 		}
 		cl.mu.Unlock()
+		curURL, title, seq, vw, vh, bName := b.setMeta("", "", false)
 		return browserActionResult{
 			OK:          true,
 			Action:      action,
+			URL:         curURL,
+			Title:       title,
 			AXTree:      nodes,
+			Seq:         seq,
+			Running:     true,
+			BrowserName: bName,
+			ViewportW:   vw,
+			ViewportH:   vh,
 			ConsoleLogs: cl.consoleLogs(),
 		}
 	case "click_ax":
@@ -584,27 +1060,36 @@ func (b *browserAgentManager) executeAction(ctx context.Context, req browserActi
 			cl.mu.Unlock()
 		}
 		if targetName == "" {
-			return browserActionResult{OK: false, Action: action, Error: "unknown AX ref or empty target name"}
+			return browserActionResult{OK: false, Action: action, Running: true, Error: "unknown AX ref or empty target name"}
 		}
 		nameJSON, _ := json.Marshal(strings.ToLower(targetName))
 		expr := fmt.Sprintf(`(()=>{const want=%s;const els=Array.from(document.querySelectorAll('button,a,input,select,textarea,[role="button"],[role="link"],[role="tab"],[role="menuitem"]'));const el=els.find(e=>((e.getAttribute('aria-label')||e.innerText||e.value||e.textContent||'').trim().toLowerCase().includes(want)));if(!el)return {ok:false,error:"ax target not found"};el.click();return {ok:true,tag:el.tagName,text:(el.innerText||el.getAttribute('aria-label')||'').slice(0,60)};})()`, string(nameJSON))
 		raw, cerr := cl.call(c, "Runtime.evaluate", map[string]any{"expression": expr, "returnByValue": true})
 		if cerr != nil {
-			return browserActionResult{OK: false, Action: action, Error: cerr.Error()}
+			return browserActionResult{OK: false, Action: action, Running: true, Error: cerr.Error()}
 		}
-		return browserActionResult{OK: true, Action: action, Result: string(raw), ConsoleLogs: cl.consoleLogs()}
+		curURL, title, seq, vw, vh, bName := b.setMeta("", "", true)
+		return browserActionResult{OK: true, Action: action, URL: curURL, Title: title, Result: string(raw), Seq: seq, Running: true, BrowserName: bName, ViewportW: vw, ViewportH: vh, ConsoleLogs: cl.consoleLogs()}
 	case "eval":
 		raw, cerr := cl.call(c, "Runtime.evaluate", map[string]any{
 			"expression":    req.Expression,
 			"returnByValue": true,
 		})
 		if cerr != nil {
-			return browserActionResult{OK: false, Action: action, Error: cerr.Error()}
+			return browserActionResult{OK: false, Action: action, Running: true, Error: cerr.Error()}
 		}
+		curURL, title, seq, vw, vh, bName := b.setMeta("", "", true)
 		return browserActionResult{
 			OK:          true,
 			Action:      action,
+			URL:         curURL,
+			Title:       title,
 			Result:      string(raw),
+			Seq:         seq,
+			Running:     true,
+			BrowserName: bName,
+			ViewportW:   vw,
+			ViewportH:   vh,
 			ConsoleLogs: cl.consoleLogs(),
 		}
 	case "click":
@@ -612,32 +1097,28 @@ func (b *browserAgentManager) executeAction(ctx context.Context, req browserActi
 		expr := fmt.Sprintf(`(()=>{const el=document.querySelector(%s);if(!el)return {ok:false,error:"selector not found"};el.click();return {ok:true,tag:el.tagName};})()`, string(selJSON))
 		raw, cerr := cl.call(c, "Runtime.evaluate", map[string]any{"expression": expr, "returnByValue": true})
 		if cerr != nil {
-			return browserActionResult{OK: false, Action: action, Error: cerr.Error()}
+			return browserActionResult{OK: false, Action: action, Running: true, Error: cerr.Error()}
 		}
-		return browserActionResult{OK: true, Action: action, Result: string(raw), ConsoleLogs: cl.consoleLogs()}
+		curURL, title, seq, vw, vh, bName := b.setMeta("", "", true)
+		return browserActionResult{OK: true, Action: action, URL: curURL, Title: title, Result: string(raw), Seq: seq, Running: true, BrowserName: bName, ViewportW: vw, ViewportH: vh, ConsoleLogs: cl.consoleLogs()}
 	case "type":
 		selJSON, _ := json.Marshal(req.Selector)
 		txtJSON, _ := json.Marshal(req.Text)
 		expr := fmt.Sprintf(`(()=>{const el=document.querySelector(%s);if(!el)return {ok:false,error:"selector not found"};el.focus();el.value=%s;el.dispatchEvent(new Event("input",{bubbles:true}));el.dispatchEvent(new Event("change",{bubbles:true}));return {ok:true};})()`, string(selJSON), string(txtJSON))
 		raw, cerr := cl.call(c, "Runtime.evaluate", map[string]any{"expression": expr, "returnByValue": true})
 		if cerr != nil {
-			return browserActionResult{OK: false, Action: action, Error: cerr.Error()}
+			return browserActionResult{OK: false, Action: action, Running: true, Error: cerr.Error()}
 		}
-		return browserActionResult{OK: true, Action: action, Result: string(raw), ConsoleLogs: cl.consoleLogs()}
+		curURL, title, seq, vw, vh, bName := b.setMeta("", "", true)
+		return browserActionResult{OK: true, Action: action, URL: curURL, Title: title, Result: string(raw), Seq: seq, Running: true, BrowserName: bName, ViewportW: vw, ViewportH: vh, ConsoleLogs: cl.consoleLogs()}
 	case "screenshot":
-		raw, cerr := cl.call(c, "Page.captureScreenshot", map[string]any{"format": "png"})
-		if cerr != nil {
-			return browserActionResult{OK: false, Action: action, Error: cerr.Error()}
-		}
-		var out struct {
-			Data string `json:"data"`
-		}
-		_ = json.Unmarshal(raw, &out)
-		return browserActionResult{OK: true, Action: action, Screenshot: out.Data, ConsoleLogs: cl.consoleLogs()}
+		curURL, title, shot, fmtName, seq, vw, vh, bName := b.captureLiveMetaAndFrame(c, cl, req.Format, req.Quality, false)
+		return browserActionResult{OK: true, Action: action, URL: curURL, Title: title, Screenshot: shot, Format: fmtName, Seq: seq, Running: true, BrowserName: bName, ViewportW: vw, ViewportH: vh, ConsoleLogs: cl.consoleLogs()}
 	case "console":
-		return browserActionResult{OK: true, Action: action, ConsoleLogs: cl.consoleLogs()}
+		curURL, title, seq, vw, vh, bName := b.setMeta("", "", false)
+		return browserActionResult{OK: true, Action: action, URL: curURL, Title: title, Seq: seq, Running: true, BrowserName: bName, ViewportW: vw, ViewportH: vh, ConsoleLogs: cl.consoleLogs()}
 	default:
-		return browserActionResult{OK: false, Action: action, Error: "unknown browser action: " + action}
+		return browserActionResult{OK: false, Action: action, Running: true, Error: "unknown browser action: " + action}
 	}
 }
 

@@ -72,6 +72,7 @@ type Props = {
   onReviewDiff?: () => void;
   onOpenSwarm?: () => void;
   onTogglePauseGoal?: (goal: ActiveGoalItem) => void;
+  onEditGoal?: (goal: ActiveGoalItem) => void;
   onClearGoal?: (goal: ActiveGoalItem) => void;
 };
 
@@ -218,6 +219,7 @@ export default function WorkspaceActivityDock({
   onReviewDiff,
   onOpenSwarm,
   onTogglePauseGoal,
+  onEditGoal,
   onClearGoal,
 }: Props) {
   const [gitChanges, setGitChanges] = useState<GitChangeEntry[]>([]);
@@ -453,6 +455,15 @@ export default function WorkspaceActivityDock({
               </span>
             </button>
             <div className="flex shrink-0 items-center gap-2 text-[10.5px]">
+              {onEditGoal && (
+                <button
+                  type="button"
+                  onClick={() => onEditGoal(activeGoal)}
+                  className="text-zinc-400 hover:text-white cursor-pointer"
+                >
+                  Edit
+                </button>
+              )}
               {activeGoal.status !== "achieved" && onTogglePauseGoal && (
                 <button
                   type="button"
