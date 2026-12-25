@@ -75,6 +75,9 @@ func proposeFile(root, tool string, args map[string]any) (*fileProposal, error) 
 		if !ok {
 			return nil, fmt.Errorf("missing content")
 		}
+		if blocked, reason := checkTruncatedWrite(path, p.before, content); blocked {
+			return nil, fmt.Errorf("%s", reason)
+		}
 		p.after = content
 	case "edit_file":
 		old, _ := args["old_text"].(string)

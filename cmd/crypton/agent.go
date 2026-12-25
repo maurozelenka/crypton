@@ -1622,10 +1622,22 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		activeTools = append(activeTools, projectTool("find_symbol", "Find project declarations and paths by name. Read matching lines before editing.", map[string]any{"query": map[string]string{"type": "string"}}, "query"))
 		allowed["find_symbol"] = true
 		if !body.internal {
-			activeTools = append(activeTools, spawnSubagentToolDef(), writeTodosToolDef(), toolSearchToolDef())
+			activeTools = append(activeTools,
+				spawnSubagentToolDef(),
+				writeTodosToolDef(),
+				toolSearchToolDef(),
+				proposeWriteFileToolDef(),
+				proposeEditFileToolDef(),
+				askUserToolDef(),
+				readLibraryDocsToolDef(),
+			)
 			allowed["spawn_subagent"] = true
 			allowed["write_todos"] = true
 			allowed["tool_search"] = true
+			allowed["propose_write_file"] = true
+			allowed["propose_edit_file"] = true
+			allowed["ask_user"] = true
+			allowed["read_library_docs"] = true
 		}
 		if body.internal {
 			filtered := []map[string]any{}
@@ -1854,6 +1866,8 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 
 	seenReadCalls := map[string]int{}
 	loopGuard := newAgentLoopGuard()
+	editLoop := newFileEditLoopTracker()
+	todoNudges := 0
 	ledger := newTurnLedger()
 	fileTracker := newTurnFileTracker()
 	var subagentDisp *subagentDispatcher
@@ -2446,6 +2460,16 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				})
 				continue
 			}
+			if !body.internal && todoNudges < 2 && step < maxSteps && r.Context().Err() == nil {
+				if openN, openTitles := defaultTodoStore.unfinishedCount(body.ThreadID, workspacePath); openN > 0 {
+					todoNudges++
+					convo = append(convo, agentMessage{
+						Role:    "user",
+						Content: fmt.Sprintf("[TODO closure check: %d task(s) are still pending/in_progress: %s. Complete them now or update their status with write_todos (done/blocked) and explain why before finishing.]", openN, strings.Join(openTitles, "; ")),
+					})
+					continue
+				}
+			}
 			if body.AutoVerify && !effectiveReadOnly && workspacePath != "" && liveApprovalMode == "full" && !autoVerifyRan && step < maxSteps && ledger.needsAutoVerify() {
 				if verifyCmd := selectAutoVerifyCommand(workspacePath, ledger.modifiedFilesCopy()); verifyCmd != "" {
 					autoVerifyRan = true
@@ -2651,8 +2675,106 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				} else {
 					msg = run.call(r.Context(), call)
 				}
+			case "propose_write_file", "propose_edit_file":
+				if allowed[call.Function.Name] {
+					mappedTool := "write_file"
+					if call.Function.Name == "propose_edit_file" {
+						mappedTool = "edit_file"
+					}
+					sp, perr := defaultProposalStore.stage(workspacePath, mappedTool, call.Function.Arguments)
+					if perr != nil {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: " + perr.Error()}
+					} else {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: fmt.Sprintf("Staged dry-run proposal %s for %s (disk NOT modified):\n%s", sp.ID, sp.Path, sp.UnifiedDiff)}
+					}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "ask_user":
+				if allowed["ask_user"] {
+					qText, _ := call.Function.Arguments["question"].(string)
+					var opts []string
+					if rawOpts, ok := call.Function.Arguments["options"].([]any); ok {
+						for _, o := range rawOpts {
+							if s, ok := o.(string); ok && strings.TrimSpace(s) != "" {
+								opts = append(opts, strings.TrimSpace(s))
+							}
+						}
+					}
+					allowFree := true
+					if af, ok := call.Function.Arguments["allow_free_text"].(bool); ok {
+						allowFree = af
+					}
+					pq := defaultAskUserBroker.create(turnID, qText, opts, allowFree)
+					writeSSE(map[string]any{
+						"agent_event":   "ask_user",
+						"questionId":    pq.ID,
+						"question":      pq.Question,
+						"options":       pq.Options,
+						"allowFreeText": pq.AllowFreeText,
+					})
+					ans, aerr := defaultAskUserBroker.wait(r.Context(), pq)
+					if aerr != nil {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: " + aerr.Error()}
+					} else {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "User answered: " + ans}
+					}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "read_library_docs":
+				if allowed["read_library_docs"] {
+					lib, _ := call.Function.Arguments["library"].(string)
+					topic, _ := call.Function.Arguments["topic"].(string)
+					ver, _ := call.Function.Arguments["version"].(string)
+					res, derr := readLibraryDocs(r.Context(), workspacePath, lib, topic, ver, false)
+					if derr != nil {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: " + derr.Error()}
+					} else {
+						b, _ := json.MarshalIndent(res, "", "  ")
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: string(b)}
+					}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
 			default:
-				msg = run.call(r.Context(), call)
+				if (call.Function.Name == "write_file" || call.Function.Name == "edit_file" || call.Function.Name == "multi_edit") && workspacePath != "" {
+					targetPath, _ := call.Function.Arguments["path"].(string)
+					if nudge, block := editLoop.recordEdit(targetPath, false); block {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: nudge}
+						break
+					}
+					msg = run.call(r.Context(), call)
+					failed := strings.HasPrefix(msg.Content, "Error:") || strings.HasPrefix(msg.Content, "Rejected")
+					if !failed && targetPath != "" {
+						if hookRes := runMatchingFileHooks(r.Context(), workspacePath, targetPath); len(hookRes) > 0 {
+							writeSSE(map[string]any{"agent_event": "file_hook", "path": targetPath, "results": hookRes})
+							var hb strings.Builder
+							hb.WriteString("\n[Repo file hooks]")
+							for _, hr := range hookRes {
+								status := "PASS"
+								if !hr.Passed {
+									status = "FAIL"
+								}
+								fmt.Fprintf(&hb, "\n- %s (%s): %s", hr.Name, status, headTailTrim(hr.Output, 180, 120))
+							}
+							msg.Content += hb.String()
+						}
+					} else if failed && targetPath != "" {
+						if nudge, _ := editLoop.recordEdit(targetPath, true); nudge != "" {
+							msg.Content += nudge
+						}
+					}
+				} else {
+					msg = run.call(r.Context(), call)
+					if call.Function.Name == "read_file" || call.Function.Name == "file_outline" {
+						if p, _ := call.Function.Arguments["path"].(string); p != "" {
+							editLoop.reset(p)
+						}
+					} else if call.Function.Name == "run_command" {
+						editLoop.reset("")
+					}
+				}
 			}
 			ledger.recordToolTimed(call.Function.Name, call.Function.Arguments, msg.Content, time.Since(toolStart).Milliseconds())
 			if hint := loopGuard.recordResult(call.Function.Name, canonArgs, msg.Content); hint != "" {

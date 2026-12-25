@@ -151,6 +151,20 @@ func (ts *agentTodoStore) digest(threadID, workspace string) string {
 	return strings.TrimSpace(b.String())
 }
 
+func (ts *agentTodoStore) unfinishedCount(threadID, workspace string) (int, []string) {
+	items := ts.get(threadID, workspace)
+	if len(items) == 0 {
+		return 0, nil
+	}
+	var open []string
+	for _, it := range items {
+		if it.Status == "pending" || it.Status == "in_progress" {
+			open = append(open, fmt.Sprintf("[%s] %s", it.Status, it.Title))
+		}
+	}
+	return len(open), open
+}
+
 func writeTodosToolDef() map[string]any {
 	return map[string]any{
 		"type": "function",
