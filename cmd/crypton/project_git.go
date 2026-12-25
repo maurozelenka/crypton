@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -81,6 +83,31 @@ func parseNumstat(raw string, stats map[string][2]int) {
 		cur[1] += del
 		stats[p] = cur
 	}
+}
+
+func countUntrackedFileLines(root, relPath string) int {
+	absPath, err := safeWorkspacePath(root, relPath)
+	if err != nil {
+		return 0
+	}
+	info, err := os.Lstat(absPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 2*1024*1024 {
+		return 0
+	}
+	f, err := os.Open(absPath)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 2*1024*1024))
+	if err != nil || len(data) == 0 || bytes.IndexByte(data, 0) >= 0 {
+		return 0
+	}
+	count := bytes.Count(data, []byte{'\n'})
+	if data[len(data)-1] != '\n' {
+		count++
+	}
+	return count
 }
 
 var checkpointIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{4,64}$`)
@@ -184,11 +211,16 @@ func projectGit(parent context.Context, b projectRequest) (any, error) {
 		for _, row := range strings.Split(raw, "\x00") {
 			if len(row) > 3 {
 				p := row[3:]
+				status := row[:2]
 				st := numstats[filepath.ToSlash(p)]
+				additions := st[0]
+				if status == "??" && additions == 0 && st[1] == 0 {
+					additions = countUntrackedFileLines(b.Root, p)
+				}
 				state.Changes = append(state.Changes, gitEntry{
 					Path:      p,
-					Status:    row[:2],
-					Additions: st[0],
+					Status:    status,
+					Additions: additions,
 					Deletions: st[1],
 				})
 			}

@@ -239,3 +239,57 @@ func TestRunningNativeSpecialist(t *testing.T) {
 		t.Fatalf("expected file evidence in report, received %q", report[:min(len(report), 150)])
 	}
 }
+
+func TestProjectGitStatusCountsUntrackedFileLines(t *testing.T) {
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		if _, err := gitOutput(context.Background(), dir, args...); err != nil {
+			t.Fatalf("git %v failed: %v", args, err)
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@crypton.local")
+	runGit("config", "user.name", "Crypton Test")
+
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("line1\nline2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "tracked.txt")
+	runGit("commit", "-m", "initial")
+
+	// Modify tracked file (+2 lines, -1 line).
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("line1\nline2-mod\nline3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Create untracked text file without trailing newline (3 lines).
+	if err := os.WriteFile(filepath.Join(dir, "new_notes.txt"), []byte("a\nb\nc"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Create untracked binary file containing NUL byte (0 lines).
+	if err := os.WriteFile(filepath.Join(dir, "blob.bin"), []byte{'a', 0x00, 'b', '\n', 'c'}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := projectGit(context.Background(), projectRequest{Root: dir, Action: "status"})
+	if err != nil {
+		t.Fatalf("projectGit status failed: %v", err)
+	}
+	state, ok := raw.(gitState)
+	if !ok {
+		t.Fatalf("expected gitState, got %T", raw)
+	}
+	found := map[string]gitEntry{}
+	for _, ch := range state.Changes {
+		found[filepath.ToSlash(ch.Path)] = ch
+	}
+	if tr, ok := found["tracked.txt"]; !ok || tr.Additions != 2 || tr.Deletions != 1 {
+		t.Fatalf("unexpected tracked.txt entry: %+v", tr)
+	}
+	if nw, ok := found["new_notes.txt"]; !ok || nw.Additions != 3 || nw.Deletions != 0 {
+		t.Fatalf("expected new_notes.txt to report 3 additions, got %+v", nw)
+	}
+	if bn, ok := found["blob.bin"]; !ok || bn.Additions != 0 || bn.Deletions != 0 {
+		t.Fatalf("expected binary blob.bin to report 0 additions, got %+v", bn)
+	}
+}
