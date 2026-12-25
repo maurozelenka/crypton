@@ -63,7 +63,8 @@ func (s *turnEventLogStore) shouldPersistEvent(ev map[string]any) bool {
 	switch kind {
 	case "role_active", "tool_call", "tool_result", "plan_updated",
 		"finding_recorded", "finding_updated", "checkpoint",
-		"security_hook_alert", "context_compacted", "model_fallback", "turn_summary", "followups":
+		"security_hook_alert", "context_compacted", "model_fallback", "turn_summary", "followups",
+		"claim_verification", "steer_applied", "doom_loop_warning", "browser_handoff":
 		return true
 	default:
 		return false

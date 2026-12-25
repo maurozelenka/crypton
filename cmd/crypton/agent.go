@@ -1650,6 +1650,8 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				remoteWorkspaceToolDef(),
 				semanticRecallToolDef(),
 				repoMapToolDef(),
+				codeRAGToolDef(),
+				verifyClaimsToolDef(),
 				preflightVerifyToolDef(),
 				fetchPRCommentsToolDef(),
 			)
@@ -1678,6 +1680,8 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			allowed["remote_workspace"] = true
 			allowed["semantic_recall"] = true
 			allowed["repo_map"] = true
+			allowed["code_rag"] = true
+			allowed["verify_claims"] = true
 			allowed["preflight_verify"] = true
 			allowed["fetch_pr_comments"] = true
 			for i, gt := range defaultMCPGateway.listConnectedTools() {
@@ -1753,6 +1757,16 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		if len(idx.Files) >= 4 {
 			if rmap := s.renderRankedRepoMap(r.Context(), workspacePath, task, 1200); rmap != "" {
 				workspaceDynamicParts = append(workspaceDynamicParts, rmap)
+			}
+		}
+		if !body.internal && len(idx.Files) >= 8 {
+			ragRes := searchHybridCodeRAG(r.Context(), workspacePath, task, 4, 240, true)
+			if ragRes.PackedContext != "" {
+				snippet := ragRes.PackedContext
+				if len(snippet) > 900 {
+					snippet = snippet[:900] + "\n..."
+				}
+				workspaceDynamicParts = append(workspaceDynamicParts, "Hybrid RAG relevant chunks (BM25+Vector+RRF+callers):\n"+snippet)
 			}
 		}
 		if gitCtx := workspaceGitContext(r.Context(), workspacePath); gitCtx != "" {
@@ -1935,6 +1949,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 	doomLoop := newDoomLoopDetector()
 	editLoop := newFileEditLoopTracker()
 	todoNudges := 0
+	claimNudges := 0
 	ledger := newTurnLedger()
 	fileTracker := newTurnFileTracker()
 	var subagentDisp *subagentDispatcher
@@ -2041,6 +2056,19 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				"provider": body.Provider,
 				"steps":    stepsTaken,
 			})
+			banditCat, _ := classifyBanditTask(task)
+			reward := 85.0
+			if status != "completed" {
+				reward = 25.0
+			} else if tTools > 0 && tFailed > 0 {
+				failRatio := float64(tFailed) / float64(tTools)
+				reward = 85.0 - (failRatio * 40.0)
+			}
+			estCost := 0.0
+			if body.Provider != "ollama" && body.Provider != "native" {
+				estCost = float64(turnEstInputTok+turnEstOutTok) * 0.000002
+			}
+			defaultBanditRouter.recordOutcome(body.Provider, body.Model, banditCat, status == "completed", reward, time.Since(startAll).Milliseconds(), estCost)
 			if r.Context().Err() == nil {
 				if fups := computeTurnFollowups(activeDomain.ID, activeSpec.ID, workspacePath, ledger); len(fups) > 0 {
 					emitMu.Lock()
@@ -2644,6 +2672,32 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 					continue
 				}
 			}
+			if !body.internal && strings.TrimSpace(stepContent) != "" {
+				cRep := verifyResponseClaims(workspacePath, stepContent, ledger)
+				claimEv := map[string]any{
+					"agent_event": "claim_verification",
+					"score":       cRep.Score,
+					"verified":    cRep.Verified,
+					"issues":      cRep.Issues,
+					"summary":     cRep.Summary,
+				}
+				defaultTurnEventLog.append(turnID, claimEv)
+				writeSSE(claimEv)
+				if !cRep.Verified && claimNudges < 1 && step < maxSteps && r.Context().Err() == nil {
+					claimNudges++
+					var cb strings.Builder
+					cb.WriteString("[Claim verification guard: your draft response contains ungrounded claims:\n")
+					for _, iss := range cRep.Issues {
+						fmt.Fprintf(&cb, "- (%s) %s\n", iss.Kind, iss.Detail)
+					}
+					cb.WriteString("Verify the cited files or run the missing checks before giving your final answer.]")
+					convo = append(convo,
+						agentMessage{Role: "assistant", Content: stepContent},
+						agentMessage{Role: "user", Content: cb.String()},
+					)
+					continue
+				}
+			}
 			if body.AutoVerify && !effectiveReadOnly && workspacePath != "" && liveApprovalMode == "full" && !autoVerifyRan && step < maxSteps && ledger.needsAutoVerify() {
 				if verifyCmd := selectAutoVerifyCommand(workspacePath, ledger.modifiedFilesCopy()); verifyCmd != "" {
 					autoVerifyRan = true
@@ -3192,6 +3246,29 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				} else {
 					msg = run.call(r.Context(), call)
 				}
+			case "code_rag":
+				if allowed["code_rag"] {
+					q, _ := call.Function.Arguments["query"].(string)
+					maxTok := anyToInt(call.Function.Arguments["max_tokens"])
+					incCallers := true
+					if ic, ok := call.Function.Arguments["include_callers"].(bool); ok {
+						incCallers = ic
+					}
+					res := searchHybridCodeRAG(r.Context(), workspacePath, q, 8, maxTok, incCallers)
+					b, _ := json.MarshalIndent(res, "", "  ")
+					msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: string(b)}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "verify_claims":
+				if allowed["verify_claims"] {
+					respTxt, _ := call.Function.Arguments["response_text"].(string)
+					rep := verifyResponseClaims(workspacePath, respTxt, ledger)
+					b, _ := json.MarshalIndent(rep, "", "  ")
+					msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: string(b)}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
 			case "repo_map":
 				if allowed["repo_map"] {
 					q, _ := call.Function.Arguments["query"].(string)
@@ -3325,6 +3402,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				}
 			}
 			if isMutating && !strings.HasPrefix(msg.Content, "Error:") && !strings.HasPrefix(msg.Content, "Rejected") {
+				defaultHybridRAGCache.invalidate(workspacePath)
 				emitMu.Lock()
 				clear(seenReadCalls)
 				emitMu.Unlock()

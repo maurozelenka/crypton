@@ -44,6 +44,7 @@ export type ExecutionMode =
   | "best_of_n"
   | "cascade"
   | "tdd"
+  | "mcts"
   | "autopilot"
   | "pipeline";
 
@@ -113,6 +114,7 @@ const MODES: ModeMeta[] = [
   { id: "best_of_n", label: "Best-of-N", short: "Evolve", desc: "Diverse sampling + Gen 2 evolution", icon: Flame },
   { id: "cascade", label: "Cascade", short: "Cascade", desc: "Fast draft + verify gate escalation", icon: TrendingUp },
   { id: "tdd", label: "TDD Red→Green", short: "TDD", desc: "Failing tests first, minimal fix, refactor", icon: Check },
+  { id: "mcts", label: "MCTS Tree", short: "MCTS", desc: "Tree search + UCB1 verified patches", icon: GitBranch },
   { id: "autopilot", label: "Autopilot", short: "Autopilot", desc: "Edit, verify, heal with failover", icon: RefreshCw },
   { id: "pipeline", label: "Chain", short: "Chain", desc: "Combine 2–4 topologies in order", icon: Workflow },
 ];
@@ -124,6 +126,7 @@ const CHAIN_CYCLE: ChainableMode[] = [
   "best_of_n",
   "cascade",
   "tdd",
+  "mcts",
   "race",
   "cross_review",
   "red_blue",
@@ -140,6 +143,7 @@ const CHAIN_LABELS: Record<ChainableMode, string> = {
   best_of_n: "Best-of-N",
   cascade: "Cascade",
   tdd: "TDD Red→Green",
+  mcts: "MCTS Tree",
   autopilot: "Autopilot",
 };
 

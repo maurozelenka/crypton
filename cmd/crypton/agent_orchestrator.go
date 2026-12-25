@@ -844,7 +844,7 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 		req.Mode = "orchestrator"
 	}
 	switch req.Mode {
-	case "auto", "orchestrator", "cross_review", "race", "council", "red_blue", "spec_swarm", "autopilot", "best_of_n", "cascade", "tdd", "pipeline":
+	case "auto", "orchestrator", "cross_review", "race", "council", "red_blue", "spec_swarm", "autopilot", "best_of_n", "cascade", "tdd", "mcts", "pipeline":
 	default:
 		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "Unsupported mode: " + req.Mode})
 		return
@@ -1600,6 +1600,12 @@ func (s *Server) handleAgentOrchestrate(w http.ResponseWriter, r *http.Request) 
 				runCtx, runID, ws, canIsolate, req, stagePrompt, idPrefix, maxRounds,
 				runOneWorker, setWorker, addBoard, sendEvent, emitSynth,
 			)
+
+		case "mcts":
+			outSynth, outWinner, outErr = executeMCTSMode(
+				runCtx, runID, ws, canIsolate, req, stagePrompt, idPrefix, maxRounds,
+				runOneWorker, setWorker, addBoard, sendEvent, emitSynth,
+			)
 		}
 		return outSynth, outWinner, outErr
 	}
@@ -1875,6 +1881,7 @@ func (s *Server) handleAgentOrchestratePresets(w http.ResponseWriter, r *http.Re
 		{"id": "best_of_n", "label": "Best-of-N Evolve", "description": "Diverse temp/seed sampling + verified evolutionary Generation 2"},
 		{"id": "cascade", "label": "Adaptive Cascade", "description": "Fast draft gated by auto-verify; escalate only on failure"},
 		{"id": "tdd", "label": "TDD Red-Green-Refactor", "description": "Write failing tests first, implement minimal passing code, refactor safely"},
+		{"id": "mcts", "label": "MCTS Tree", "description": "Monte Carlo Tree Search with UCB1 selection and execution-grounded rewards"},
 		{"id": "autopilot", "label": "Autopilot", "description": "Edit, auto-verify, and self-heal loop with automatic model failover"},
 		{"id": "pipeline", "label": "Chain Pipeline", "description": "Compose 2 to 4 topologies sequentially"},
 	}

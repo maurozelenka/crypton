@@ -26,8 +26,12 @@ type ChatEvent = {
     | "steer_applied"
     | "browser_handoff"
     | "doom_loop_warning"
-    | "goal_updated";
+    | "goal_updated"
+    | "claim_verification";
   todos?: { id?: string; title?: string; status?: string }[];
+  score?: number;
+  verified?: boolean;
+  issues?: { severity: string; kind: string; claim: string; detail: string }[];
   turnId?: string;
   threadId?: string;
   reason?: string;

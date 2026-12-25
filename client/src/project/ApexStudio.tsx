@@ -416,3 +416,288 @@ export function PRWorkflowBar({
     </div>
   );
 }
+
+type RAGHitRow = {
+  path: string;
+  symbol: string;
+  kind: string;
+  startLine: number;
+  endLine: number;
+  rrfScore: number;
+  via: string;
+};
+
+type BanditArmRow = {
+  provider: string;
+  model: string;
+  category: string;
+  successes: number;
+  failures: number;
+  userUps: number;
+  userDowns: number;
+  avgReward: number;
+};
+
+type TimeTravelTurnRow = {
+  turnId: string;
+  model?: string;
+  status?: string;
+  goal?: string;
+  toolsRun?: number;
+};
+
+type TimeTravelStepRow = {
+  seq: number;
+  event: string;
+  tool?: string;
+  target?: string;
+  durationMs?: number;
+  failed?: boolean;
+};
+
+type SelfTestCheckRow = {
+  name: string;
+  passed: boolean;
+  durationMs: number;
+  detail: string;
+};
+
+export function SingularityHubSection({ workspacePath }: { workspacePath?: string }) {
+  const [tab, setTab] = useState<"rag" | "bandit" | "timetravel" | "selftest">("rag");
+  const [ragQuery, setRagQuery] = useState("");
+  const [ragHits, setRagHits] = useState<RAGHitRow[]>([]);
+  const [ragMeta, setRagMeta] = useState("");
+  const [arms, setArms] = useState<BanditArmRow[]>([]);
+  const [turns, setTurns] = useState<TimeTravelTurnRow[]>([]);
+  const [selectedTurn, setSelectedTurn] = useState("");
+  const [steps, setSteps] = useState<TimeTravelStepRow[]>([]);
+  const [forkNote, setForkNote] = useState("");
+  const [selfTest, setSelfTest] = useState<{ passed: number; total: number; durationMs: number; checks: SelfTestCheckRow[] } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const runRAG = async () => {
+    if (!workspacePath || !ragQuery.trim()) return;
+    setBusy(true);
+    try {
+      const r = await fetch("/api/agent/rag/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ workspace: workspacePath, query: ragQuery.trim(), topK: 8, maxTokens: 600, includeCallers: true }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok && d.result) {
+        setRagHits(Array.isArray(d.result.hits) ? d.result.hits : []);
+        setRagMeta(`${d.result.totalChunks} chunks · ${d.result.durationMs}ms`);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const loadBandit = async () => {
+    const r = await fetch("/api/agent/bandit/stats");
+    if (r.ok) {
+      const d = await r.json();
+      setArms(Array.isArray(d.arms) ? d.arms : []);
+    }
+  };
+
+  const loadTurns = async () => {
+    const r = await fetch("/api/agent/timetravel/turns");
+    if (r.ok) {
+      const d = await r.json();
+      setTurns(Array.isArray(d.turns) ? d.turns : []);
+    }
+  };
+
+  const inspectTurn = async (tid: string) => {
+    setSelectedTurn(tid);
+    const r = await fetch(`/api/agent/timetravel/inspect?turnId=${encodeURIComponent(tid)}`);
+    if (r.ok) {
+      const d = await r.json();
+      setSteps(Array.isArray(d.turn?.steps) ? d.turn.steps : []);
+    }
+  };
+
+  const copyForkPrompt = async (upToSeq: number) => {
+    if (!selectedTurn) return;
+    const r = await fetch("/api/agent/timetravel/fork-step", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ turnId: selectedTurn, upToSeq }),
+    });
+    if (r.ok) {
+      const d = await r.json();
+      const prompt = String(d.fork?.forkPrompt || "");
+      if (prompt) {
+        await navigator.clipboard.writeText(prompt).catch(() => {});
+        setForkNote(`Copied fork prompt at #${upToSeq}`);
+        setTimeout(() => setForkNote(""), 2000);
+      }
+    }
+  };
+
+  const runSelfTest = async () => {
+    setBusy(true);
+    try {
+      const r = await fetch("/api/agent/engine/selftest");
+      const d = await r.json().catch(() => ({}));
+      if (d.report) setSelfTest(d.report);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === "bandit") void loadBandit();
+    if (tab === "timetravel") void loadTurns();
+  }, [tab]);
+
+  const tabCls = (active: boolean) =>
+    `border-0 bg-transparent px-2 py-1 text-[10.5px] font-medium cursor-pointer border-b-2 transition-colors ${
+      active ? "border-sky-400 text-white" : "border-transparent text-zinc-500 hover:text-zinc-200"
+    }`;
+
+  return (
+    <div className="border-b border-white/[0.06] px-3.5 py-3 text-[11px]">
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-violet-300">
+          <Sparkles size={11.5} />
+          Singularity Intelligence Hub
+        </div>
+        {busy && <LatticeLoader status="working" label="Running" grid={3} cellSize={3.5} fontSize={10} showTimer={false} />}
+      </div>
+
+      <div className="mt-2 flex items-center gap-1 border-b border-white/[0.06]">
+        <button type="button" onClick={() => setTab("rag")} className={tabCls(tab === "rag")}>Hybrid RAG</button>
+        <button type="button" onClick={() => setTab("bandit")} className={tabCls(tab === "bandit")}>Bandit</button>
+        <button type="button" onClick={() => setTab("timetravel")} className={tabCls(tab === "timetravel")}>Time-Travel</button>
+        <button type="button" onClick={() => setTab("selftest")} className={tabCls(tab === "selftest")}>Self-Test 12/12</button>
+      </div>
+
+      {tab === "rag" && (
+        <div className="mt-2 space-y-1.5">
+          <div className="flex items-center gap-1.5">
+            <input
+              value={ragQuery}
+              onChange={(e) => setRagQuery(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") void runRAG(); }}
+              placeholder={workspacePath ? "Search symbols, logic, callers…" : "Open a project folder first"}
+              className="min-w-0 flex-1 rounded-md border border-white/[0.08] bg-white/[0.03] px-2 py-1 text-[10.5px] text-zinc-100 outline-none"
+            />
+            <button
+              type="button"
+              onClick={() => void runRAG()}
+              disabled={!workspacePath || busy}
+              className="rounded-md bg-white/[0.08] px-2 py-1 text-[10.5px] text-zinc-100 hover:bg-white/[0.14] disabled:opacity-40 cursor-pointer"
+            >
+              Search
+            </button>
+          </div>
+          {ragMeta && <div className="font-mono text-[9.5px] text-zinc-500">{ragMeta}</div>}
+          <div className="max-h-40 divide-y divide-white/[0.04] overflow-y-auto">
+            {ragHits.map((h, i) => (
+              <div key={`${h.path}-${h.startLine}-${i}`} className="flex items-center justify-between gap-2 py-1">
+                <div className="min-w-0 truncate font-mono text-[10px]">
+                  <span className="text-zinc-200">{h.symbol}</span>{" "}
+                  <span className="text-zinc-500">{h.path}:{h.startLine}</span>
+                </div>
+                <span className={`shrink-0 font-mono text-[9.5px] ${h.via.includes("caller") ? "text-amber-300" : "text-sky-300"}`}>
+                  {h.via}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {tab === "bandit" && (
+        <div className="mt-2 space-y-1">
+          <div className="flex items-center justify-between text-[10px] text-zinc-500">
+            <span>Empirical UCB1 win rates</span>
+            <button type="button" onClick={() => void loadBandit()} className="border-0 bg-transparent text-zinc-400 hover:text-white cursor-pointer">
+              Refresh
+            </button>
+          </div>
+          <div className="max-h-40 divide-y divide-white/[0.04] overflow-y-auto">
+            {arms.length === 0 ? (
+              <div className="py-1 text-[10px] text-zinc-500">No bandit telemetry recorded yet.</div>
+            ) : (
+              arms.map((a, i) => (
+                <div key={`${a.provider}-${a.model}-${a.category}-${i}`} className="flex items-center justify-between gap-2 py-1 font-mono text-[10px]">
+                  <span className="min-w-0 truncate text-zinc-200">{a.model} · <span className="text-zinc-500">{a.category}</span></span>
+                  <span className="shrink-0 text-emerald-300">{Math.round(a.avgReward)} pts ({a.successes}/{a.successes + a.failures})</span>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {tab === "timetravel" && (
+        <div className="mt-2 space-y-1.5">
+          {forkNote && <div className="font-mono text-[10px] text-emerald-300">{forkNote}</div>}
+          <div className="flex items-center gap-1.5">
+            <select
+              value={selectedTurn}
+              onChange={(e) => void inspectTurn(e.target.value)}
+              className="min-w-0 flex-1 rounded-md border border-white/[0.08] bg-[#141418] px-1.5 py-1 font-mono text-[10px] text-zinc-200 outline-none"
+            >
+              <option value="">Select turn…</option>
+              {turns.map((t) => (
+                <option key={t.turnId} value={t.turnId}>{t.turnId} · {t.model || t.status}</option>
+              ))}
+            </select>
+            <button type="button" onClick={() => void loadTurns()} className="border-0 bg-transparent text-[10px] text-zinc-400 hover:text-white cursor-pointer">
+              Refresh
+            </button>
+          </div>
+          <div className="max-h-40 divide-y divide-white/[0.04] overflow-y-auto">
+            {steps.map((st) => (
+              <div key={st.seq} className="flex items-center justify-between gap-2 py-1 font-mono text-[10px]">
+                <span className={`min-w-0 truncate ${st.failed ? "text-red-300" : "text-zinc-300"}`}>
+                  #{st.seq} {st.tool || st.event} {st.target ? `· ${st.target}` : ""}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void copyForkPrompt(st.seq)}
+                  className="shrink-0 border-0 bg-transparent text-[9.5px] text-sky-300 hover:text-sky-200 cursor-pointer"
+                >
+                  Fork
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {tab === "selftest" && (
+        <div className="mt-2 space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="font-mono text-[10px] text-zinc-400">
+              {selfTest ? `${selfTest.passed}/${selfTest.total} passed · ${selfTest.durationMs}ms` : "Verify all 12 core subsystems offline"}
+            </span>
+            <button
+              type="button"
+              onClick={() => void runSelfTest()}
+              disabled={busy}
+              className="rounded-md bg-emerald-500/20 px-2 py-1 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-40 cursor-pointer"
+            >
+              Run 12/12
+            </button>
+          </div>
+          {selfTest && (
+            <div className="max-h-44 divide-y divide-white/[0.04] overflow-y-auto">
+              {selfTest.checks.map((c) => (
+                <div key={c.name} className="flex items-center justify-between gap-2 py-1 font-mono text-[10px]">
+                  <span className={c.passed ? "text-emerald-300" : "text-red-300"}>{c.passed ? "✓" : "✗"} {c.name}</span>
+                  <span className="shrink-0 text-zinc-500">{c.durationMs}ms</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

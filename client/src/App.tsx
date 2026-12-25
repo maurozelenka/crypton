@@ -2298,6 +2298,18 @@ export default function App() {
               }
               continue;
             }
+            if (json.agent_event === "claim_verification" && typeof json.score === "number") {
+              updateAssistant((m) => ({
+                ...m,
+                claimVerification: {
+                  score: json.score!,
+                  verified: Boolean(json.verified),
+                  summary: json.summary,
+                  issues: Array.isArray(json.issues) ? json.issues : undefined,
+                },
+              }));
+              continue;
+            }
             if (json.agent_event === "turn_started" && json.turnId) {
               setActiveTurnId(String(json.turnId));
               continue;
@@ -2592,6 +2604,21 @@ export default function App() {
 
   const rateMessage = (msgId: string, vote: "up" | "down") => {
     if (!activeThread) return;
+    const msgIdx = activeThread.messages.findIndex((m) => m.id === msgId);
+    const targetMsg = msgIdx >= 0 ? activeThread.messages[msgIdx] : undefined;
+    const prevPrompt = msgIdx > 0 ? activeThread.messages[msgIdx - 1]?.content || "" : "";
+    if (targetMsg?.model) {
+      void fetch("/api/agent/bandit/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: settings.provider,
+          model: targetMsg.model,
+          prompt: prevPrompt,
+          up: vote === "up",
+        }),
+      }).catch(() => {});
+    }
     setThreads((prev) =>
       prev.map((t) =>
         t.id === activeThread.id
@@ -5414,6 +5441,23 @@ export default function App() {
                             ) : null}
                             {msg.stats?.tokPerSec && <span>· {msg.stats.tokPerSec} tok/s</span>}
                             {msg.stats?.ttft && <span>· {msg.stats.ttft}</span>}
+                            {msg.claimVerification && (
+                              <span
+                                title={
+                                  msg.claimVerification.issues?.length
+                                    ? msg.claimVerification.issues.map((i) => `${i.kind}: ${i.detail}`).join("\n")
+                                    : msg.claimVerification.summary || "Claims verified"
+                                }
+                                className={cn(
+                                  "ml-1 rounded px-1 py-0.5 font-mono text-[10px]",
+                                  msg.claimVerification.verified
+                                    ? "text-emerald-400/90"
+                                    : "text-amber-300/90",
+                                )}
+                              >
+                                · {msg.claimVerification.verified ? `Verified ${msg.claimVerification.score}%` : `Verify ${msg.claimVerification.score}%`}
+                              </span>
+                            )}
                           </span>
                         </div>
                       )}

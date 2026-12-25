@@ -30,7 +30,7 @@ import {
 import LatticeLoader from "@/components/LatticeLoader";
 import { SmoothDisclosure, SpringHighlight, TextShimmer } from "@/components/ui/MotionPrimitives";
 import HunkReviewModal from "@/project/HunkReviewModal";
-import { OpenBenchSection, PRWorkflowBar, WorkflowsTab } from "@/project/ApexStudio";
+import { OpenBenchSection, PRWorkflowBar, SingularityHubSection, WorkflowsTab } from "@/project/ApexStudio";
 import { cn } from "@/lib/utils";
 
 export type SwarmModelSpec = {
@@ -737,6 +737,7 @@ export default function SwarmPanel({ workspacePath, activeRun, onSelectRun, onCl
         ) : view === "forge" ? (
           <div className="flex flex-col text-[11px]">
             <OpenBenchSection />
+            <SingularityHubSection workspacePath={workspacePath} />
             <div className="border-b border-white/[0.06] px-3.5 py-3">
               <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-orange-300">
                 <Flame size={11.5} />

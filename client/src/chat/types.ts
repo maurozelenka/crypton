@@ -80,6 +80,12 @@ export type Message = {
   thoughtTime?: string;
   stats?: InferenceStats;
   rating?: "up" | "down";
+  claimVerification?: {
+    score: number;
+    verified: boolean;
+    summary?: string;
+    issues?: { severity: string; kind: string; claim: string; detail: string }[];
+  };
   compare?: [CompareBranch, CompareBranch];
   model?: string;
   contextSize?: number;
