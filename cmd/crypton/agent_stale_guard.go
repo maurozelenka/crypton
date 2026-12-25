@@ -40,6 +40,17 @@ func (t *turnFileTracker) recordPath(root, relPath string) {
 	t.recordAbs(absPath)
 }
 
+func canonicalStampPath(p string) string {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+		clean = filepath.Clean(resolved)
+	}
+	if abs, err := filepath.Abs(clean); err == nil && abs != "" {
+		clean = filepath.Clean(abs)
+	}
+	return clean
+}
+
 func (t *turnFileTracker) recordAbs(absPath string) {
 	if t == nil || absPath == "" {
 		return
@@ -52,7 +63,7 @@ func (t *turnFileTracker) recordAbs(absPath string) {
 	if t.stamps == nil {
 		t.stamps = make(map[string]fileStamp)
 	}
-	t.stamps[filepath.Clean(absPath)] = fileStamp{
+	t.stamps[canonicalStampPath(absPath)] = fileStamp{
 		modNano: info.ModTime().UnixNano(),
 		size:    info.Size(),
 	}
@@ -65,7 +76,7 @@ func (t *turnFileTracker) checkBeforeMutate(absPath, displayPath string) error {
 	if t == nil || absPath == "" {
 		return nil
 	}
-	clean := filepath.Clean(absPath)
+	clean := canonicalStampPath(absPath)
 	t.mu.Lock()
 	prev, seen := t.stamps[clean]
 	t.mu.Unlock()
@@ -92,6 +103,7 @@ func (t *turnFileTracker) detectExternalChanges(workspaceRoot string) []string {
 	if t == nil || workspaceRoot == "" {
 		return nil
 	}
+	rootClean := canonicalStampPath(workspaceRoot)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if len(t.stamps) == 0 {
@@ -101,7 +113,7 @@ func (t *turnFileTracker) detectExternalChanges(workspaceRoot string) []string {
 	for absPath, prev := range t.stamps {
 		info, err := os.Lstat(absPath)
 		if os.IsNotExist(err) {
-			if rel, rerr := filepath.Rel(workspaceRoot, absPath); rerr == nil {
+			if rel, rerr := filepath.Rel(rootClean, absPath); rerr == nil {
 				changed = append(changed, filepath.ToSlash(rel)+" (deleted)")
 			}
 			continue
@@ -110,7 +122,7 @@ func (t *turnFileTracker) detectExternalChanges(workspaceRoot string) []string {
 			continue
 		}
 		if info.ModTime().UnixNano() != prev.modNano || info.Size() != prev.size {
-			if rel, rerr := filepath.Rel(workspaceRoot, absPath); rerr == nil {
+			if rel, rerr := filepath.Rel(rootClean, absPath); rerr == nil {
 				changed = append(changed, filepath.ToSlash(rel))
 			}
 			// Keep the stale stamp intact so checkBeforeMutate still enforces a fresh read_file before editing!

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -258,18 +259,27 @@ func TestTerminalSentinelExitCodeCapture(t *testing.T) {
 	mgr := &agentTerminalManager{sessions: make(map[string]*agentTerminalSession)}
 	defer mgr.closeAll()
 
-	info, err := mgr.start(context.Background(), t.TempDir(), "powershell -NoProfile -NoExit -Command -", "sentinel-test")
+	shellCmd := "sh"
+	okCmd := "echo SENTINEL_OK"
+	failCmd := "(exit 7)"
+	if runtime.GOOS == "windows" {
+		shellCmd = "powershell -NoProfile -NoExit -Command -"
+		okCmd = "Write-Output 'SENTINEL_OK'"
+		failCmd = "cmd /c exit 7"
+	}
+
+	info, err := mgr.start(context.Background(), t.TempDir(), shellCmd, "sentinel-test")
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Give shell a tiny moment to initialize stdin.
 	time.Sleep(150 * time.Millisecond)
 
-	out0, ec0, err := mgr.runCommandWithSentinel(info.SessionID, "Write-Output 'SENTINEL_OK'", 8000)
+	out0, ec0, err := mgr.runCommandWithSentinel(info.SessionID, okCmd, 8000)
 	if err != nil || ec0 != 0 || !strings.Contains(out0, "SENTINEL_OK") {
 		t.Fatalf("expected exit 0 with SENTINEL_OK, got ec=%d out=%q err=%v", ec0, out0, err)
 	}
-	_, ec1, err := mgr.runCommandWithSentinel(info.SessionID, "cmd /c exit 7", 8000)
+	_, ec1, err := mgr.runCommandWithSentinel(info.SessionID, failCmd, 8000)
 	if err != nil || ec1 != 7 {
 		t.Fatalf("expected exit 7, got ec=%d err=%v", ec1, err)
 	}
