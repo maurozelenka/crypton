@@ -91,6 +91,10 @@ export type Thread = {
   pinned?: boolean;
   archived?: boolean;
   unread?: boolean;
+  attention?: "approval" | "question" | "handoff" | "done" | "error";
+  parentThreadId?: string;
+  branchedFromMessageId?: string;
+  branchIndex?: number;
   workspaceName?: string;
   cliSessions?: Record<string, string>;
   title: string;

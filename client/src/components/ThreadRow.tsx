@@ -1,4 +1,4 @@
-import { DotsThreeIcon, PushPinSimpleIcon } from "@phosphor-icons/react";
+import { DotsThreeIcon, GitForkIcon, PushPinSimpleIcon } from "@phosphor-icons/react";
 import type { Thread } from "@/chat/types";
 import { cn } from "@/lib/utils";
 
@@ -49,8 +49,33 @@ export function ThreadRow({
           : "text-fg-secondary hover:bg-white/[0.04] hover:text-white",
       )}
     >
-      {thread.unread && (
+      {thread.attention ? (
+        <span
+          title={
+            thread.attention === "approval"
+              ? "Approval needed"
+              : thread.attention === "question"
+                ? "Input needed"
+                : thread.attention === "handoff"
+                  ? "Browser handoff waiting"
+                  : thread.attention === "error"
+                    ? "Attention needed"
+                    : "Task finished"
+          }
+          className={cn(
+            "size-1.5 shrink-0 rounded-full",
+            thread.attention === "done"
+              ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]"
+              : thread.attention === "error"
+                ? "bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.9)]"
+                : "animate-pulse bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.9)]",
+          )}
+        />
+      ) : thread.unread ? (
         <span className="size-1.5 shrink-0 rounded-full bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.9)]" />
+      ) : null}
+      {thread.parentThreadId && !isRenaming && (
+        <GitForkIcon className="size-3 shrink-0 text-zinc-500" />
       )}
       {isRenaming ? (
         <input

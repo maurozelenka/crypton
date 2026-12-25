@@ -49,16 +49,30 @@ export type LiveTodoItem = {
   status: string;
 };
 
+export type ActiveGoalItem = {
+  id: string;
+  title: string;
+  status: "active" | "achieved" | "paused" | "failed";
+  iteration: number;
+  maxAutoContinues: number;
+  verifyCommand?: string;
+  criteria: { id: string; text: string; met: boolean; evidence?: string }[];
+  lastVerdict?: { achieved: boolean; confidence: number; summary: string };
+};
+
 type Props = {
   workspacePath?: string;
   projectVersion: number;
   isStreaming: boolean;
   latestSteps?: AgentStep[];
   todos?: LiveTodoItem[];
+  activeGoal?: ActiveGoalItem | null;
   activeSwarmRun?: SwarmRun | null;
   onOpenFile?: (path: string) => void;
   onReviewDiff?: () => void;
   onOpenSwarm?: () => void;
+  onTogglePauseGoal?: (goal: ActiveGoalItem) => void;
+  onClearGoal?: (goal: ActiveGoalItem) => void;
 };
 
 function extractDockTargetFromObj(obj: Record<string, unknown>): string {
@@ -198,16 +212,20 @@ export default function WorkspaceActivityDock({
   isStreaming,
   latestSteps,
   todos,
+  activeGoal,
   activeSwarmRun,
   onOpenFile,
   onReviewDiff,
   onOpenSwarm,
+  onTogglePauseGoal,
+  onClearGoal,
 }: Props) {
   const [gitChanges, setGitChanges] = useState<GitChangeEntry[]>([]);
   const [gitExpanded, setGitExpanded] = useState(false);
   const [gitRefreshing, setGitRefreshing] = useState(false);
   const [activeRuns, setActiveRuns] = useState<ActiveBackendRun[]>([]);
   const [tasksCollapsed, setTasksCollapsed] = useState(false);
+  const [goalExpanded, setGoalExpanded] = useState(false);
   const [dismissedKey, setDismissedKey] = useState<string>("");
 
   const fetchGitChanges = useCallback(async () => {
@@ -404,11 +422,80 @@ export default function WorkspaceActivityDock({
     return { totalAdd: add, totalDel: del };
   }, [gitChanges]);
   const showGit = Boolean(workspacePath) && gitChanges.length > 0;
+  const showGoal = Boolean(activeGoal);
 
-  if (!showTasks && !showGit) return null;
+  if (!showTasks && !showGit && !showGoal) return null;
 
   return (
     <div className="relative z-20 mb-4 flex flex-col gap-1.5">
+      {showGoal && activeGoal && (
+        <div className="rounded-xl border border-white/[0.08] bg-[#0d0d11]/95 px-3.5 py-2 text-[12px] shadow-[0_8px_24px_-12px_rgba(0,0,0,0.9)]">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setGoalExpanded((v) => !v)}
+              className="flex min-w-0 items-center gap-2 text-left text-zinc-200 hover:text-white cursor-pointer"
+            >
+              {goalExpanded ? <ChevronDown size={12} className="text-zinc-500" /> : <ChevronRight size={12} className="text-zinc-500" />}
+              <span
+                className={cn(
+                  "size-2 shrink-0 rounded-full",
+                  activeGoal.status === "achieved"
+                    ? "bg-emerald-400"
+                    : activeGoal.status === "paused"
+                      ? "bg-amber-400"
+                      : "animate-pulse bg-sky-400",
+                )}
+              />
+              <span className="truncate font-medium">Goal: {activeGoal.title}</span>
+              <span className="shrink-0 font-mono text-[10px] text-zinc-500">
+                iter {activeGoal.iteration}/{activeGoal.maxAutoContinues}
+              </span>
+            </button>
+            <div className="flex shrink-0 items-center gap-2 text-[10.5px]">
+              {activeGoal.status !== "achieved" && onTogglePauseGoal && (
+                <button
+                  type="button"
+                  onClick={() => onTogglePauseGoal(activeGoal)}
+                  className="text-zinc-400 hover:text-white cursor-pointer"
+                >
+                  {activeGoal.status === "paused" ? "Resume" : "Pause"}
+                </button>
+              )}
+              {onClearGoal && (
+                <button
+                  type="button"
+                  aria-label="Clear goal"
+                  onClick={() => onClearGoal(activeGoal)}
+                  className="rounded p-0.5 text-zinc-500 hover:bg-white/[0.08] hover:text-zinc-200 cursor-pointer"
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+          </div>
+          {goalExpanded && (
+            <div className="mt-2 space-y-1 border-t border-white/[0.06] pt-2 text-[11px]">
+              {activeGoal.criteria.map((c) => (
+                <div key={c.id} className="flex items-start gap-1.5 text-zinc-400">
+                  <span className={c.met ? "text-emerald-400" : "text-zinc-600"}>{c.met ? "✓" : "○"}</span>
+                  <span className={c.met ? "text-zinc-300" : "text-zinc-400"}>{c.text}</span>
+                </div>
+              ))}
+              {activeGoal.verifyCommand && (
+                <div className="font-mono text-[10px] text-zinc-500">
+                  verify: <span className="text-zinc-300">{activeGoal.verifyCommand}</span>
+                </div>
+              )}
+              {activeGoal.lastVerdict && (
+                <div className="text-[10.5px] text-zinc-400">
+                  {activeGoal.lastVerdict.summary} ({activeGoal.lastVerdict.confidence}% confidence)
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
       {showTasks && (
         taskRows.length === 1 && !isSwarmSource && hasRunningTasks ? (
           <div className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#0d0d11]/95 px-3.5 py-2 text-[12px] shadow-[0_8px_24px_-12px_rgba(0,0,0,0.9)]">

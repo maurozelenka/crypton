@@ -21,8 +21,19 @@ type ChatEvent = {
     | "todos_updated"
     | "ask_user"
     | "render_ui"
-    | "file_hook";
+    | "file_hook"
+    | "turn_started"
+    | "steer_applied"
+    | "browser_handoff"
+    | "doom_loop_warning"
+    | "goal_updated";
   todos?: { id?: string; title?: string; status?: string }[];
+  turnId?: string;
+  threadId?: string;
+  reason?: string;
+  instructions?: string;
+  messages?: string[];
+  pattern?: string;
   questionId?: string;
   question?: string;
   options?: string[];

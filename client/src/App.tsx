@@ -24,6 +24,7 @@ import { Loading, Skeleton } from "@/components/ui/Skeleton";
 import {
   BarChart2,
   CircleDot,
+  Compass,
   FileText,
   GitBranch,
   GitPullRequest,
@@ -36,6 +37,7 @@ import {
   Radar,
   Shield,
   ShieldAlert,
+  Target,
 } from "lucide-react";
 import { Tooltip } from "@/components/ui/Tooltip";
 import { ContextMeter } from "@/components/ui/ContextMeter";
@@ -82,7 +84,7 @@ import { VideoGenCard } from "@/components/VideoGenCard";
 import SnowCap from "@/components/SnowCap";
 import ThoughtLine from "@/components/ThoughtLine";
 import LatticeLoader from "@/components/LatticeLoader";
-import WorkspaceActivityDock from "@/components/WorkspaceActivityDock";
+import WorkspaceActivityDock, { type ActiveGoalItem } from "@/components/WorkspaceActivityDock";
 import InlineAgentWidget, { type InlineWidgetPayload } from "@/components/InlineAgentWidget";
 import VoicePill from "@/components/VoicePill";
 import { PromptBarEffort, PromptBarSpark, SendGlyph } from "@/components/PromptBarEnhancements";
@@ -151,6 +153,10 @@ type Thread = {
   pinned?: boolean;
   archived?: boolean;
   unread?: boolean;
+  attention?: "approval" | "question" | "handoff" | "done" | "error";
+  parentThreadId?: string;
+  branchedFromMessageId?: string;
+  branchIndex?: number;
   workspaceName?: string;
   cliSessions?: Record<string, string>;
   title: string;
@@ -444,6 +450,21 @@ export default function App() {
   const [swarmDrawerOpen, setSwarmDrawerOpen] = useState(false);
   const [activeSwarmRun, setActiveSwarmRun] = useState<SwarmRun | null>(null);
   const [liveTodos, setLiveTodos] = useState<{ id: string; title: string; status: string }[]>([]);
+  const [activeTurnId, setActiveTurnId] = useState<string>("");
+  const [pendingBrowserHandoff, setPendingBrowserHandoff] = useState<{
+    id: string;
+    url: string;
+    reason: string;
+    instructions?: string;
+  } | null>(null);
+  const [handoffNoteDraft, setHandoffNoteDraft] = useState("");
+  const [activeGoal, setActiveGoal] = useState<ActiveGoalItem | null>(null);
+  const [goalPopoverOpen, setGoalPopoverOpen] = useState(false);
+  const [goalTitleDraft, setGoalTitleDraft] = useState("");
+  const [goalCriteriaDraft, setGoalCriteriaDraft] = useState("");
+  const [goalVerifyDraft, setGoalVerifyDraft] = useState("");
+  const goalAutoStopRef = useRef(false);
+  const streamStartedAtRef = useRef(0);
   const [pendingAskUser, setPendingAskUser] = useState<{
     questionId: string;
     question: string;
@@ -724,22 +745,47 @@ export default function App() {
     try { localStorage.setItem("crypton.providerProfiles", JSON.stringify(savedProfiles)); } catch { /* ignore */ }
   }, [savedProfiles]);
 
-  const notifyDesktop = (title: string, body: string) => {
-    if (!desktopNotifications || typeof window === "undefined" || !("Notification" in window)) return;
-    if (document.visibilityState === "visible" && document.hasFocus()) return;
-    if (Notification.permission === "granted") {
+  const notifyDesktop = (
+    title: string,
+    body: string,
+    attentionKind?: Thread["attention"],
+    targetThreadId?: string,
+  ) => {
+    const tid = targetThreadId || activeThreadId;
+    const isUnfocused = typeof document !== "undefined" && (document.visibilityState !== "visible" || !document.hasFocus());
+    if (attentionKind && tid && (isUnfocused || (targetThreadId && targetThreadId !== activeThreadId))) {
+      setThreads((prev) =>
+        prev.map((t) => (t.id === tid ? { ...t, attention: attentionKind, unread: true } : t)),
+      );
+    }
+    if (!desktopNotifications || typeof window === "undefined") return;
+    if (!isUnfocused) return;
+    if ("Notification" in window && Notification.permission === "granted") {
       try {
         new Notification(title, { body });
       } catch {
         /* ignore */
       }
     }
+    void fetch("/api/system/notify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, body }),
+    }).catch(() => {});
   };
 
   const wasStreamingRef = useRef(false);
   useEffect(() => {
+    if (!wasStreamingRef.current && isStreaming) {
+      streamStartedAtRef.current = Date.now();
+    }
     if (wasStreamingRef.current && !isStreaming) {
-      notifyDesktop("Crypton", "Response finished.");
+      const elapsedMs = Date.now() - (streamStartedAtRef.current || Date.now());
+      if (elapsedMs >= 10000) {
+        notifyDesktop("Crypton", "Long-running task finished.", "done", activeThreadId || undefined);
+      } else {
+        notifyDesktop("Crypton", "Response finished.");
+      }
       if (autoSpeak && activeThread?.messages.length) {
         const last = [...activeThread.messages].reverse().find((m) => m.role === "assistant" && m.content);
         if (last) toggleSpeak(last.id, last.content);
@@ -1216,19 +1262,51 @@ export default function App() {
   const forkAtMessage = (msgIndex: number) => {
     if (!activeThread) return;
     const sliced = activeThread.messages.slice(0, msgIndex + 1);
+    const parentId = activeThread.parentThreadId || activeThread.id;
+    const siblingCount = threads.filter((t) => t.parentThreadId === parentId).length;
     const branched: Thread = {
       ...activeThread,
       id: `t-${Date.now()}`,
-      title: `${activeThread.title} (branch)`,
+      title: `${activeThread.title.replace(/\s*\(branch(?:\s+\d+)?\)$/i, "")} (branch ${siblingCount + 1})`,
       pinned: false,
       archived: false,
       unread: false,
+      attention: undefined,
+      parentThreadId: parentId,
+      branchedFromMessageId: activeThread.messages[msgIndex]?.id,
+      branchIndex: siblingCount + 1,
+      cliSessions: undefined,
       updatedAt: Date.now(),
       messages: sliced.map((m, i) => ({ ...m, id: `${m.id}-b${i}` })),
     };
     setThreads((prev) => [branched, ...prev]);
     setActiveThreadId(branched.id);
     showToast("Branched conversation from checkpoint");
+  };
+
+  const sendLiveSteer = async (textOverride?: string) => {
+    const text = (textOverride ?? input).trim();
+    if (!text) return;
+    try {
+      const r = await fetch("/api/agent/steer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          threadId: activeThreadId || "",
+          turnId: activeTurnId || "",
+          message: text,
+        }),
+      });
+      if (r.ok) {
+        if (!textOverride) {
+          setInput("");
+          if (textareaRef.current) textareaRef.current.style.height = "auto";
+        }
+        showToast("Steer sent to running agent");
+      }
+    } catch {
+      showToast("Failed to send live steer");
+    }
   };
 
   useEffect(() => {
@@ -2150,6 +2228,7 @@ export default function App() {
             numCtx: settings.numCtx,
             ...(!cyber && {
               maxSteps: maxAgentSteps,
+              threadId,
               workspacePath: activeWorkspace?.path || "",
               approvalMode, autoVerify, autoCheckpoint, autoCompact, cliPaths,
               mode: activeWorkspace ? projectMode : "agent",
@@ -2219,6 +2298,34 @@ export default function App() {
               }
               continue;
             }
+            if (json.agent_event === "turn_started" && json.turnId) {
+              setActiveTurnId(String(json.turnId));
+              continue;
+            }
+            if (json.agent_event === "steer_applied") {
+              const count = Array.isArray(json.messages) ? json.messages.length : 1;
+              showToast(`Live steer applied (${count})`);
+              continue;
+            }
+            if (json.agent_event === "doom_loop_warning") {
+              showToast(`Loop guard intervened: ${json.pattern || "repeated pattern"}`);
+              continue;
+            }
+            if (json.agent_event === "goal_updated" && json.data) {
+              setActiveGoal(json.data as ActiveGoalItem);
+              continue;
+            }
+            if (json.agent_event === "browser_handoff" && json.id && json.url) {
+              setPendingBrowserHandoff({
+                id: String(json.id),
+                url: String(json.url),
+                reason: String(json.reason || "Human action required"),
+                instructions: json.instructions ? String(json.instructions) : undefined,
+              });
+              setHandoffNoteDraft("");
+              notifyDesktop("Crypton · Browser Handoff", `${json.reason || "Manual step required"}: ${json.url}`, "handoff", threadId);
+              continue;
+            }
             if (json.agent_event === "ask_user" && json.questionId && json.question) {
               setPendingAskUser({
                 questionId: json.questionId,
@@ -2227,7 +2334,7 @@ export default function App() {
                 allowFreeText: json.allowFreeText !== false,
               });
               setAskUserDraft("");
-              notifyDesktop("Crypton · Input needed", json.question);
+              notifyDesktop("Crypton · Input needed", json.question, "question", threadId);
               continue;
             }
             if (json.agent_event === "render_ui" && json.kind && json.title && json.data) {
@@ -2247,7 +2354,7 @@ export default function App() {
               continue;
             }
             if (json.agent_event === "approval_request") {
-              notifyDesktop("Crypton · Approval needed", `${json.tool || "Action"}: ${json.target || ""}`);
+              notifyDesktop("Crypton · Approval needed", `${json.tool || "Action"}: ${json.target || ""}`, "approval", threadId);
             }
             if (json.agent_event === "tool_result" && (json.tool === "write_file" || json.tool === "edit_file" || json.tool === "multi_edit" || json.tool === "run_command") &&
                 !json.rejected && activeWorkspace?.path) {
@@ -2444,8 +2551,42 @@ export default function App() {
         await streamOneModel(model);
       }
     } finally {
+      const wasAborted = controller.signal.aborted;
       abortRef.current = null;
       setStreamingId(null);
+      setActiveTurnId("");
+      // Autonomous Goal Judge & Auto-Continue (manual queued messages take priority)
+      if (!wasAborted && !goalAutoStopRef.current && activeGoal && activeGoal.status === "active" && queuedMessages.length === 0) {
+        try {
+          const evalResp = await fetch("/api/agent/goals/evaluate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              id: activeGoal.id,
+              workspace: activeWorkspace?.path || "",
+              threadId,
+              latestOutput: displayContent,
+            }),
+          });
+          if (evalResp.ok) {
+            const evalData = await evalResp.json();
+            if (evalData.goal) setActiveGoal(evalData.goal as ActiveGoalItem);
+            if (evalData.goal?.status === "achieved") {
+              notifyDesktop("Crypton · Goal achieved", activeGoal.title, "done", threadId);
+              showToast(`Goal achieved: ${activeGoal.title}`);
+            } else if (evalData.shouldContinue && evalData.nextPrompt && !goalAutoStopRef.current) {
+              setTimeout(() => {
+                if (!goalAutoStopRef.current) {
+                  void sendMessage({ overrideText: String(evalData.nextPrompt) });
+                }
+              }, 350);
+            }
+          }
+        } catch {
+          /* ignore eval errors */
+        }
+      }
+      goalAutoStopRef.current = false;
     }
   };
 
@@ -3012,7 +3153,7 @@ export default function App() {
                       onSelect={() => {
                         setActiveThreadId(t.id);
                         if (innerWidth <= 760) setShowSidebar(false);
-                        if (t.unread) toggleUnread(t.id);
+                        if (t.unread || t.attention) setThreads((prev) => prev.map((x) => (x.id === t.id ? { ...x, unread: false, attention: undefined } : x)));
                       }}
                       onContextMenu={(e) => openThreadMenu(e, t.id)}
                     />
@@ -3048,7 +3189,7 @@ export default function App() {
                         onSelect={() => {
                           setActiveThreadId(t.id);
                           if (innerWidth <= 760) setShowSidebar(false);
-                          if (t.unread) toggleUnread(t.id);
+                          if (t.unread || t.attention) setThreads((prev) => prev.map((x) => (x.id === t.id ? { ...x, unread: false, attention: undefined } : x)));
                         }}
                         onContextMenu={(e) => openThreadMenu(e, t.id)}
                       />
@@ -3083,7 +3224,7 @@ export default function App() {
                         onSelect={() => {
                           setActiveThreadId(t.id);
                           if (innerWidth <= 760) setShowSidebar(false);
-                          if (t.unread) toggleUnread(t.id);
+                          if (t.unread || t.attention) setThreads((prev) => prev.map((x) => (x.id === t.id ? { ...x, unread: false, attention: undefined } : x)));
                         }}
                         onContextMenu={(e) => openThreadMenu(e, t.id)}
                       />
@@ -3649,6 +3790,67 @@ export default function App() {
                   ))}
                 </div>
               )}
+              {pendingBrowserHandoff && (
+                <div className="mb-2 border-l-2 border-sky-400/80 bg-white/[0.03] px-3.5 py-2.5 text-[12px] backdrop-blur-md">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-[11px] font-medium text-sky-200">
+                      Browser Handoff · {pendingBrowserHandoff.reason}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openWebInPane(pendingBrowserHandoff.url, pendingBrowserHandoff.reason)}
+                      className="rounded-md bg-sky-500/20 px-2 py-0.5 text-[10.5px] text-sky-200 hover:bg-sky-500/30 cursor-pointer"
+                    >
+                      Open in Browser
+                    </button>
+                  </div>
+                  <div className="mt-0.5 truncate font-mono text-[10.5px] text-zinc-400">{pendingBrowserHandoff.url}</div>
+                  {pendingBrowserHandoff.instructions && (
+                    <div className="mt-1 text-[11px] text-zinc-300">{pendingBrowserHandoff.instructions}</div>
+                  )}
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <input
+                      value={handoffNoteDraft}
+                      onChange={(e) => setHandoffNoteDraft(e.target.value)}
+                      placeholder="Optional note (e.g. Logged in as admin)…"
+                      className="min-w-[160px] flex-1 rounded-md border border-white/[0.1] bg-black/30 px-2.5 py-1 text-[11.5px] text-zinc-100 placeholder:text-zinc-500 outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const hid = pendingBrowserHandoff.id;
+                        const note = handoffNoteDraft.trim();
+                        setPendingBrowserHandoff(null);
+                        setHandoffNoteDraft("");
+                        await fetch("/api/agent/browser-handoff/resolve", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({ id: hid, action: "resume", note }),
+                        }).catch(() => {});
+                      }}
+                      className="rounded-md bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/30 cursor-pointer"
+                    >
+                      Resume Agent
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const hid = pendingBrowserHandoff.id;
+                        setPendingBrowserHandoff(null);
+                        setHandoffNoteDraft("");
+                        await fetch("/api/agent/browser-handoff/resolve", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({ id: hid, action: "cancel" }),
+                        }).catch(() => {});
+                      }}
+                      className="rounded-md bg-white/[0.06] px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-white/[0.12] cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
               {pendingAskUser && (
                 <div className="mb-2 border-l-2 border-amber-400/70 bg-white/[0.03] px-3.5 py-2.5 text-[12px] backdrop-blur-md">
                   <div className="text-[11px] font-medium text-amber-200">{pendingAskUser.question}</div>
@@ -3714,6 +3916,23 @@ export default function App() {
                   isStreaming={isStreaming}
                   latestSteps={latestAssistantMsg?.agentSteps}
                   todos={liveTodos}
+                  activeGoal={activeGoal}
+                  onTogglePauseGoal={async (g) => {
+                    const action = g.status === "paused" ? "resume" : "pause";
+                    const r = await fetch("/api/agent/goals", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ id: g.id, action, workspace: activeWorkspace?.path || "" }),
+                    }).catch(() => null);
+                    if (r?.ok) {
+                      const d = await r.json();
+                      if (d.goal) setActiveGoal(d.goal as ActiveGoalItem);
+                    }
+                  }}
+                  onClearGoal={async (g) => {
+                    setActiveGoal(null);
+                    await fetch(`/api/agent/goals?workspace=${encodeURIComponent(activeWorkspace?.path || "")}&id=${encodeURIComponent(g.id)}`, { method: "DELETE" }).catch(() => {});
+                  }}
                   activeSwarmRun={activeSwarmRun}
                   onOpenFile={(p) => openCodeInPane(p)}
                   onReviewDiff={() => {
@@ -4012,17 +4231,22 @@ export default function App() {
                       if (isStreaming) {
                         const text = input.trim();
                         if (text) {
-                          setQueuedMessages((prev) => [...prev, text]);
-                          setInput("");
-                          if (textareaRef.current) textareaRef.current.style.height = "auto";
-                          showToast("Queued — will send when ready");
+                          if (["native", "ollama", "openai"].includes(settings.provider) && !cyber) {
+                            void sendLiveSteer(text);
+                          } else {
+                            setQueuedMessages((prev) => [...prev, text]);
+                            setInput("");
+                            if (textareaRef.current) textareaRef.current.style.height = "auto";
+                            showToast("Queued — will send when ready");
+                          }
                         }
                       } else {
+                        goalAutoStopRef.current = false;
                         sendMessage();
                       }
                     }
                   }}
-                  placeholder={isStreaming ? "Type next message to queue…" : cyber ? "Review evidence or plan remediation…" : "Ask anything, or type / for shortcuts…"}
+                  placeholder={isStreaming ? (["native", "ollama", "openai"].includes(settings.provider) && !cyber ? "Steer agent live (Enter) or use Queue…" : "Type next message to queue…") : cyber ? "Review evidence or plan remediation…" : "Ask anything, or type / for shortcuts…"}
                   className="max-h-[160px] w-full resize-none bg-transparent px-1 text-[14px] leading-relaxed text-fg outline-none placeholder:text-fg-muted"
                 />
 
@@ -4432,6 +4656,118 @@ export default function App() {
                         />
                       );
                     })()}
+                  <div className="relative shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setGoalPopoverOpen((v) => !v)}
+                      title="Set autonomous goal with judge & auto-continue"
+                      aria-label="Autonomous goal"
+                      className={cn(
+                        "interactive flex size-8 items-center justify-center rounded-lg cursor-pointer",
+                        activeGoal?.status === "active"
+                          ? "text-sky-300"
+                          : goalPopoverOpen
+                            ? "text-white"
+                            : "text-fg-muted hover:text-white",
+                      )}
+                    >
+                      <Target className="size-4" strokeWidth={1.75} />
+                    </button>
+                    {goalPopoverOpen && (
+                      <div className="absolute bottom-full right-0 z-50 mb-2 w-80 rounded-2xl border border-white/[0.1] bg-[#16161b] p-3 text-[12px] shadow-2xl shadow-black/95">
+                        <div className="mb-2 font-medium text-zinc-100">Autonomous Goal &amp; Judge</div>
+                        <input
+                          value={goalTitleDraft}
+                          onChange={(e) => setGoalTitleDraft(e.target.value)}
+                          placeholder="Goal title (e.g. Make tests pass)"
+                          className="mb-2 w-full rounded-lg border border-white/[0.1] bg-black/40 px-2.5 py-1.5 text-[11.5px] text-zinc-100 outline-none"
+                        />
+                        <textarea
+                          rows={2}
+                          value={goalCriteriaDraft}
+                          onChange={(e) => setGoalCriteriaDraft(e.target.value)}
+                          placeholder="Criteria (one per line)"
+                          className="mb-2 w-full resize-none rounded-lg border border-white/[0.1] bg-black/40 px-2.5 py-1.5 text-[11.5px] text-zinc-100 outline-none"
+                        />
+                        <input
+                          value={goalVerifyDraft}
+                          onChange={(e) => setGoalVerifyDraft(e.target.value)}
+                          placeholder="Optional verify command (e.g. go test ./...)"
+                          className="mb-2.5 w-full rounded-lg border border-white/[0.1] bg-black/40 px-2.5 py-1.5 font-mono text-[11px] text-zinc-100 outline-none"
+                        />
+                        <div className="flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setGoalPopoverOpen(false)}
+                            className="rounded-md px-2.5 py-1 text-[11px] text-zinc-400 hover:text-white cursor-pointer"
+                          >
+                            Close
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (!goalTitleDraft.trim()) return;
+                              const criteria = goalCriteriaDraft.split("\n").map((s) => s.trim()).filter(Boolean);
+                              const r = await fetch("/api/agent/goals", {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify({
+                                  workspace: activeWorkspace?.path || "",
+                                  threadId: activeThreadId || "",
+                                  title: goalTitleDraft.trim(),
+                                  criteria,
+                                  verifyCommand: goalVerifyDraft.trim(),
+                                  maxAutoContinues: 4,
+                                }),
+                              }).catch(() => null);
+                              if (r?.ok) {
+                                const d = await r.json();
+                                if (d.goal) setActiveGoal(d.goal as ActiveGoalItem);
+                                setGoalPopoverOpen(false);
+                                showToast("Autonomous goal active");
+                              }
+                            }}
+                            className="rounded-md bg-white/[0.12] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-white/[0.2] cursor-pointer"
+                          >
+                            Set Goal
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {isStreaming && input.trim().length > 0 && !cyber && (
+                    <div className="flex shrink-0 items-center gap-1">
+                      {["native", "ollama", "openai"].includes(settings.provider) && (
+                        <button
+                          type="button"
+                          onClick={() => void sendLiveSteer()}
+                          title="Inject correction into running turn immediately"
+                          className="inline-flex items-center gap-1 rounded-md bg-amber-500/20 px-2 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/30 cursor-pointer"
+                        >
+                          <Compass className="size-3" />
+                          Steer
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const text = input.trim();
+                          if (text) {
+                            setQueuedMessages((prev) => [...prev, text]);
+                            setInput("");
+                            if (textareaRef.current) textareaRef.current.style.height = "auto";
+                            showToast("Queued — will send when ready");
+                          }
+                        }}
+                        title="Queue as next turn"
+                        className="rounded-md bg-white/[0.08] px-2 py-1 text-[11px] text-zinc-200 hover:bg-white/[0.14] cursor-pointer"
+                      >
+                        Queue
+                      </button>
+                    </div>
+                  )}
+
                   {(() => {
                     const canSend = (input.trim().length > 0 || attachments.length > 0) && ollamaOnline;
                     const armed = isStreaming || canSend;
@@ -4452,8 +4788,13 @@ export default function App() {
                         onPointerCancel={() => setSendPressed(false)}
                         onPointerLeave={() => setSendPressed(false)}
                         onClick={() => {
-                          if (isStreaming) abortRef.current?.abort();
-                          else sendMessage();
+                          if (isStreaming) {
+                            goalAutoStopRef.current = true;
+                            abortRef.current?.abort();
+                          } else {
+                            goalAutoStopRef.current = false;
+                            sendMessage();
+                          }
                         }}
                       >
                         <SendGlyph busy={isStreaming} morphDuration={240} squash={0.12} tilt={8} />
@@ -4486,8 +4827,36 @@ export default function App() {
             );
           }
 
+          const branchRootId = activeThread.parentThreadId || activeThread.id;
+          const siblingBranches = threads.filter((t) => t.parentThreadId === branchRootId && t.id !== activeThread.id);
+          const parentThread = activeThread.parentThreadId ? threads.find((t) => t.id === activeThread.parentThreadId) : undefined;
+          const showBranchBar = Boolean(parentThread || siblingBranches.length > 0);
           return (
             <>
+              {showBranchBar && (
+                <div className="mx-auto flex w-full max-w-[740px] flex-wrap items-center gap-2 px-4 pb-1 pt-2 text-[11px] text-zinc-400">
+                  <GitForkIcon className="size-3.5 text-zinc-500" />
+                  {parentThread && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveThreadId(parentThread.id)}
+                      className="rounded-md bg-white/[0.04] px-2 py-0.5 text-zinc-300 hover:bg-white/[0.09] hover:text-white cursor-pointer"
+                    >
+                      ← Parent: {parentThread.title.slice(0, 26)}
+                    </button>
+                  )}
+                  {siblingBranches.slice(0, 4).map((b) => (
+                    <button
+                      key={b.id}
+                      type="button"
+                      onClick={() => setActiveThreadId(b.id)}
+                      className="rounded-md bg-white/[0.04] px-2 py-0.5 text-zinc-400 hover:bg-white/[0.09] hover:text-white cursor-pointer"
+                    >
+                      Branch {b.branchIndex || ""}: {b.title.slice(0, 20)}
+                    </button>
+                  ))}
+                </div>
+              )}
               <Conversation key={activeThread.id} messages={activeThread.messages}>
                 {(msg, idx) => {
                   const isLastAssistant =
@@ -4952,6 +5321,14 @@ export default function App() {
                               className="size-3.5"
                               weight={msg.rating === "down" ? "fill" : "regular"}
                             />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => forkAtMessage(idx)}
+                            title="Branch conversation from this response"
+                            className="interactive rounded-md p-1.5 hover:bg-white/[0.06] hover:text-fg cursor-pointer"
+                          >
+                            <GitForkIcon className="size-3.5" />
                           </button>
                           <button
                             type="button"

@@ -247,6 +247,7 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 	}
 	canUndo := false
 	finish := func(text, summary string, failed, rejected bool, sources []WebSource) agentMessage {
+		text = defaultSavedLogins.redactText(text)
 		output := text
 		spillID := ""
 		spillNote := ""
@@ -1095,8 +1096,16 @@ func (a agentRun) call(ctx context.Context, tc ollamaToolReq) agentMessage {
 		}
 		return finish(msg, "Applied", false, false, nil)
 	}
-	text, summary := runLiveCommand(ctx, a.root, target, func(chunk string) {
-		a.emit(map[string]any{"agent_event": "tool_output", "id": id, "tool": name, "output": chunk})
-	})
+	sbxCfg := loadWorkspaceSandboxConfig(a.root)
+	var text, summary string
+	if sbxCfg.Mode != "" && sbxCfg.Mode != "local" {
+		text, summary = executeInSandbox(ctx, a.root, sbxCfg, target, func(chunk string) {
+			a.emit(map[string]any{"agent_event": "tool_output", "id": id, "tool": name, "output": defaultSavedLogins.redactText(chunk)})
+		})
+	} else {
+		text, summary = runLiveCommand(ctx, a.root, target, func(chunk string) {
+			a.emit(map[string]any{"agent_event": "tool_output", "id": id, "tool": name, "output": defaultSavedLogins.redactText(chunk)})
+		})
+	}
 	return finish(text, summary, summary != "Exit 0", false, nil)
 }

@@ -1642,6 +1642,10 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				lspDiagnosticsToolDef(),
 				lspQueryToolDef(),
 				browserActionToolDef(),
+				browserHandoffToolDef(),
+				setGoalToolDef(),
+				checkGoalToolDef(),
+				authenticatedFetchToolDef(),
 				remoteSSHExecToolDef(),
 				remoteWorkspaceToolDef(),
 				semanticRecallToolDef(),
@@ -1666,6 +1670,10 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			allowed["lsp_diagnostics"] = true
 			allowed["lsp_query"] = true
 			allowed["browser_action"] = true
+			allowed["browser_handoff"] = true
+			allowed["set_goal"] = true
+			allowed["check_goal"] = true
+			allowed["authenticated_fetch"] = true
 			allowed["remote_ssh_exec"] = true
 			allowed["remote_workspace"] = true
 			allowed["semantic_recall"] = true
@@ -1924,6 +1932,7 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 
 	seenReadCalls := map[string]int{}
 	loopGuard := newAgentLoopGuard()
+	doomLoop := newDoomLoopDetector()
 	editLoop := newFileEditLoopTracker()
 	todoNudges := 0
 	ledger := newTurnLedger()
@@ -1972,6 +1981,11 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 		}
 		defaultRunRegistry.register(turnID, body.ThreadID, workspacePath, body.Model, body.Provider, cancelRun)
 		defaultTurnJournal.begin(turnID, body.ThreadID, workspacePath, body.Model, body.Provider, task)
+		writeSSE(map[string]any{
+			"agent_event": "turn_started",
+			"turnId":      turnID,
+			"threadId":    body.ThreadID,
+		})
 		roleEv := map[string]any{
 			"agent_event":    "role_active",
 			"domain":         activeDomain.ID,
@@ -2065,6 +2079,23 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				})
 			}
 		}
+		if !body.internal {
+			if steers := defaultSteerBus.drain(body.ThreadID, turnID); len(steers) > 0 {
+				var sb strings.Builder
+				sb.WriteString("[LIVE USER STEERING — adjust your approach immediately without restarting:]")
+				steerTexts := make([]string, 0, len(steers))
+				for _, st := range steers {
+					fmt.Fprintf(&sb, "\n- %s", st.Message)
+					steerTexts = append(steerTexts, st.Message)
+				}
+				convo = append(convo, agentMessage{Role: "user", Content: sb.String()})
+				writeSSE(map[string]any{
+					"agent_event": "steer_applied",
+					"turnId":      turnID,
+					"messages":    steerTexts,
+				})
+			}
+		}
 		if step > 1 && autoCompact {
 			var cStats compactStats
 			combinedDigest := ledger.planDigest()
@@ -2075,7 +2106,38 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 					combinedDigest = todoDigest
 				}
 			}
-			convo, cStats = pruneAndCompactCacheAware(convo, effectiveCtx, combinedDigest, lastStepAt, 5*time.Minute)
+			// Surgical old-tool-output pruning preserving retained tail before full compaction
+			var prunedOld, savedOld int
+			convo, prunedOld, savedOld = pruneOldToolOutputsWithRetainedTail(convo, effectiveCtx, 4)
+			if savedOld > 0 {
+				cStats.TrimmedTools += prunedOld
+				cStats.SavedChars += savedOld
+			}
+			pressurePct := int((float64(convoCharLen(convo)) / float64(effectiveCtx*4)) * 100)
+			bgReady := false
+			if !body.internal && body.ThreadID != "" {
+				if snap, ok := defaultBgCompactor.status(body.ThreadID); ok && snap.Ready {
+					bgReady = true
+				}
+				if pressurePct >= 68 && pressurePct <= 82 && !bgReady {
+					defaultBgCompactor.schedule(body.ThreadID, convo, effectiveCtx, combinedDigest)
+				} else if pressurePct > 80 {
+					if pre, ok := defaultBgCompactor.consume(body.ThreadID, len(convo)); ok && len(pre) > 0 {
+						saved := max(0, convoCharLen(convo)-convoCharLen(pre))
+						convo = pre
+						cStats.SavedChars += saved
+						cStats.CompactedMessages++
+						bgReady = false
+					}
+				}
+				defaultContextDiagnostics.update(body.ThreadID, pressurePct, prunedOld, savedOld, 0, "", bgReady)
+			}
+			var compStats compactStats
+			convo, compStats = pruneAndCompactCacheAware(convo, effectiveCtx, combinedDigest, lastStepAt, 5*time.Minute)
+			cStats.DeduplicatedReads += compStats.DeduplicatedReads
+			cStats.TrimmedTools += compStats.TrimmedTools
+			cStats.CompactedMessages += compStats.CompactedMessages
+			cStats.SavedChars += compStats.SavedChars
 			if cStats.SavedChars > 0 {
 				ledger.recordCompaction(cStats.SavedChars)
 			}
@@ -2092,6 +2154,9 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			}
 		}
 		convo, _ = enforceContextSizeGuard(convo, effectiveCtx)
+		if !body.internal {
+			convo, _ = adaptConvoImagesForTextModel(r.Context(), s.httpClient, body.Provider, body.Model, convo)
+		}
 		turnEstInputTok += int64(estimateTokensFromChars(convoCharLen(convo)))
 		var stepContent, stepThinking string
 		var stepToolCalls []ollamaToolReq
@@ -2216,6 +2281,13 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 					stopKeepalive()
 					s.streamNativeFallbackBodyOnly(w, r, flusher, body.Model, temp, agentSummaryMessages(convo))
 					return
+				}
+				if resp.StatusCode == http.StatusBadRequest && isVisionUnsupportedError(string(errBytes)) {
+					if adapted, nConv := adaptConvoImagesForTextModel(r.Context(), s.httpClient, "text-only", "text-only", convo); nConv > 0 {
+						convo = adapted
+						step--
+						continue
+					}
 				}
 				if resp.StatusCode == http.StatusBadRequest && strings.Contains(strings.ToLower(string(errBytes)), "tool") {
 					delete(payload, "tools")
@@ -2528,8 +2600,29 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 			stepToolCalls = sanitizeStepToolCalls(stepToolCalls, 12)
 		}
 
-		// No tool calls -> check for reasoning-overrun recovery or auto-verify before finishing!
+		// No tool calls -> check live steering, reasoning recovery, TODO closure, or auto-verify before finishing!
 		if len(stepToolCalls) == 0 {
+			if !body.internal && step < maxSteps && r.Context().Err() == nil {
+				if steers := defaultSteerBus.drain(body.ThreadID, turnID); len(steers) > 0 {
+					var sb strings.Builder
+					sb.WriteString("[LIVE USER STEERING — adjust your response immediately:]")
+					steerTexts := make([]string, 0, len(steers))
+					for _, st := range steers {
+						fmt.Fprintf(&sb, "\n- %s", st.Message)
+						steerTexts = append(steerTexts, st.Message)
+					}
+					convo = append(convo,
+						agentMessage{Role: "assistant", Content: stepContent},
+						agentMessage{Role: "user", Content: sb.String()},
+					)
+					writeSSE(map[string]any{
+						"agent_event": "steer_applied",
+						"turnId":      turnID,
+						"messages":    steerTexts,
+					})
+					continue
+				}
+			}
 			// Freebuff stream-recovery pattern: if a reasoning model spent its output solely on
 			// thinking without emitting content or tool calls, nudge once or twice instead of aborting.
 			if strings.TrimSpace(stepContent) == "" && strings.TrimSpace(stepThinking) != "" && streamRecoveries < 2 && step < maxSteps && r.Context().Err() == nil {
@@ -2937,6 +3030,116 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 				} else {
 					msg = run.call(r.Context(), call)
 				}
+			case "browser_handoff":
+				if allowed["browser_handoff"] {
+					u, _ := call.Function.Arguments["url"].(string)
+					reason, _ := call.Function.Arguments["reason"].(string)
+					instr, _ := call.Function.Arguments["instructions"].(string)
+					if verr := validateBrowserTargetURL(u); verr != nil {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: " + verr.Error()}
+						break
+					}
+					h := defaultBrowserHandoff.create(turnID, body.ThreadID, u, reason, instr)
+					writeSSE(map[string]any{
+						"agent_event":  "browser_handoff",
+						"id":           h.ID,
+						"url":          h.URL,
+						"reason":       h.Reason,
+						"instructions": h.Instructions,
+						"turnId":       turnID,
+						"threadId":     body.ThreadID,
+					})
+					dec, herr := defaultBrowserHandoff.wait(r.Context(), h)
+					if herr != nil {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: " + herr.Error()}
+					} else if dec.Action == "cancel" {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "User cancelled browser handoff." + func() string { if dec.Note != "" { return " Note: " + dec.Note }; return "" }()}
+					} else {
+						note := "User completed manual browser interaction and resumed the agent."
+						if dec.Note != "" {
+							note += " User note: " + dec.Note
+						}
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: note}
+					}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "set_goal":
+				if allowed["set_goal"] {
+					title, _ := call.Function.Arguments["title"].(string)
+					vcmd, _ := call.Function.Arguments["verify_command"].(string)
+					maxC := anyToInt(call.Function.Arguments["max_auto_continues"])
+					var criteria []goalCriterion
+					if raw, ok := call.Function.Arguments["criteria"].([]any); ok {
+						for i, item := range raw {
+							if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+								criteria = append(criteria, goalCriterion{ID: fmt.Sprintf("c%d", i+1), Text: strings.TrimSpace(s)})
+							}
+						}
+					}
+					saved, gerr := defaultGoalStore.upsert(agentGoal{
+						Workspace:        workspacePath,
+						ThreadID:         body.ThreadID,
+						Title:            title,
+						Criteria:         criteria,
+						VerifyCommand:    vcmd,
+						MaxAutoContinues: maxC,
+						Status:           "active",
+					})
+					if gerr != nil {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: " + gerr.Error()}
+					} else {
+						writeSSE(map[string]any{"agent_event": "goal_updated", "data": saved})
+						b, _ := json.MarshalIndent(saved, "", "  ")
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: string(b)}
+					}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "check_goal":
+				if allowed["check_goal"] {
+					gid, _ := call.Function.Arguments["goal_id"].(string)
+					latestOut, _ := call.Function.Arguments["latest_output"].(string)
+					var g agentGoal
+					var found bool
+					if gid != "" {
+						g, found = defaultGoalStore.get(workspacePath, gid)
+					} else {
+						for _, item := range defaultGoalStore.list(workspacePath, body.ThreadID) {
+							if item.Status == "active" {
+								g = item
+								found = true
+								break
+							}
+						}
+					}
+					if !found {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "No active goal found for this thread."}
+					} else {
+						updated, verdict, shouldCont := evaluateAgentGoal(r.Context(), g, latestOut)
+						saved, _ := defaultGoalStore.upsert(updated)
+						writeSSE(map[string]any{"agent_event": "goal_updated", "data": saved})
+						b, _ := json.MarshalIndent(map[string]any{"goal": saved, "verdict": verdict, "shouldContinue": shouldCont}, "", "  ")
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: string(b)}
+					}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
+			case "authenticated_fetch":
+				if allowed["authenticated_fetch"] {
+					lid, _ := call.Function.Arguments["login_id"].(string)
+					u, _ := call.Function.Arguments["url"].(string)
+					method, _ := call.Function.Arguments["method"].(string)
+					reqBody, _ := call.Function.Arguments["body"].(string)
+					out, ferr := executeAuthenticatedFetch(r.Context(), s.httpClient, lid, u, method, reqBody)
+					if ferr != nil {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: "Error: " + defaultSavedLogins.redactText(ferr.Error())}
+					} else {
+						msg = agentMessage{Role: "tool", ToolCallID: call.ID, Content: out}
+					}
+				} else {
+					msg = run.call(r.Context(), call)
+				}
 			case "browser_action":
 				if allowed["browser_action"] {
 					action, _ := call.Function.Arguments["action"].(string)
@@ -3097,9 +3300,29 @@ func (s *Server) runAgent(w http.ResponseWriter, r *http.Request, body agentRequ
 					}
 				}
 			}
+			msg.Content = defaultSavedLogins.redactText(msg.Content)
 			ledger.recordToolTimed(call.Function.Name, call.Function.Arguments, msg.Content, time.Since(toolStart).Milliseconds())
 			if hint := loopGuard.recordResult(call.Function.Name, canonArgs, msg.Content); hint != "" {
 				msg.Content += hint
+			}
+			doomTarget, _ := call.Function.Arguments["path"].(string)
+			if doomTarget == "" {
+				doomTarget, _ = call.Function.Arguments["command"].(string)
+			}
+			if doomTarget == "" {
+				doomTarget, _ = call.Function.Arguments["query"].(string)
+			}
+			if trig, pat, interv := doomLoop.record(call.Function.Name, doomTarget, canonArgs, msg.Content); trig {
+				msg.Content += interv
+				writeSSE(map[string]any{
+					"agent_event": "doom_loop_warning",
+					"pattern":     pat,
+					"tool":        call.Function.Name,
+					"target":      doomTarget,
+				})
+				if !body.internal && body.ThreadID != "" {
+					defaultContextDiagnostics.update(body.ThreadID, -1, 0, 0, 1, pat, false)
+				}
 			}
 			if isMutating && !strings.HasPrefix(msg.Content, "Error:") && !strings.HasPrefix(msg.Content, "Rejected") {
 				emitMu.Lock()

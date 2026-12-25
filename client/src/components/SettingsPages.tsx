@@ -26,7 +26,7 @@ import { GlassSlider } from "@/components/ui/glass-controls";
 import { accents } from "@/components/Welcome";
 import { cn } from "@/lib/utils";
 import KeyReveal from "@/components/KeyReveal";
-import { MCPGatewaySection, RemoteSSHSection, SecretVaultAndImportSection, SystemDoctorSection } from "@/components/SettingsIntegrations";
+import { AuxVisionSection, HybridSandboxSection, MCPGatewaySection, RemoteSSHSection, SavedLoginsSection, SecretVaultAndImportSection, SystemDoctorSection } from "@/components/SettingsIntegrations";
 
 function Switch({
   checked,
@@ -186,10 +186,16 @@ export function buildSettingsPages(p: SettingsPagesProps): Record<SettingsPageId
         <RemoteSSHSection onToast={p.onToast} />
       </>
     ),
-    models: <ModelsPage {...p} />,
+    models: (
+      <>
+        <ModelsPage {...p} />
+        <AuxVisionSection onToast={p.onToast} />
+      </>
+    ),
     agents: (
       <>
         <AgentsPage {...p} />
+        <HybridSandboxSection onToast={p.onToast} />
         <MCPGatewaySection onToast={p.onToast} />
       </>
     ),
@@ -198,6 +204,7 @@ export function buildSettingsPages(p: SettingsPagesProps): Record<SettingsPageId
     storage: (
       <>
         <StoragePage {...p} />
+        <SavedLoginsSection onToast={p.onToast} />
         <SecretVaultAndImportSection onToast={p.onToast} />
       </>
     ),

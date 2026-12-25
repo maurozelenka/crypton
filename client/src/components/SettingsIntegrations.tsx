@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Copy, Download, KeyRound, Plug, Plus, RefreshCw, Server, Stethoscope, Trash2 } from "lucide-react";
+import { Box, Copy, Download, Eye, KeyRound, Lock, Plug, Plus, RefreshCw, Server, Stethoscope, Trash2 } from "lucide-react";
 import KeyReveal from "@/components/KeyReveal";
 
 type MCPSrv = {
@@ -502,6 +502,326 @@ export function SystemDoctorSection({ onToast }: { onToast: (msg: string) => voi
             ) : (
               <span className="text-[10px] text-amber-300">missing</span>
             )}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function AuxVisionSection({ onToast }: { onToast: (msg: string) => void }) {
+  const [enabled, setEnabled] = useState(true);
+  const [provider, setProvider] = useState<"auto" | "ollama" | "openai">("auto");
+  const [model, setModel] = useState("");
+  const [baseUrl, setBaseUrl] = useState("");
+  const [autoDetect, setAutoDetect] = useState(true);
+
+  useEffect(() => {
+    fetch("/api/agent/aux-vision/config")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.config) {
+          setEnabled(Boolean(d.config.enabled));
+          setProvider(d.config.provider || "auto");
+          setModel(d.config.model || "");
+          setBaseUrl(d.config.baseUrl || "");
+          setAutoDetect(d.config.autoDetectOllama !== false);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const save = async () => {
+    const r = await fetch("/api/agent/aux-vision/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled, provider, model: model.trim(), baseUrl: baseUrl.trim(), autoDetectOllama: autoDetect }),
+    });
+    onToast(r.ok ? "Auxiliary Vision saved" : "Failed to save Auxiliary Vision config");
+  };
+
+  return (
+    <div className="mt-5 border-t border-white/[0.08] pt-4">
+      <div className="setting-section-title flex items-center gap-1.5">
+        <Eye size={13} /> Auxiliary Vision Fallback (Text-Only Models)
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-2 text-[12px]">
+        <label className="inline-flex items-center gap-1.5 text-zinc-300">
+          <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+          Enabled
+        </label>
+        <select
+          value={provider}
+          onChange={(e) => setProvider(e.target.value as "auto" | "ollama" | "openai")}
+          className="rounded-md border border-white/[0.1] bg-[#141418] px-2 py-1 text-zinc-200 outline-none"
+        >
+          <option value="auto">auto</option>
+          <option value="ollama">ollama</option>
+          <option value="openai">openai-compatible</option>
+        </select>
+        <input
+          value={model}
+          onChange={(e) => setModel(e.target.value)}
+          placeholder="qwen2.5vl:7b / gpt-4o-mini"
+          className="min-w-[160px] flex-1 rounded-md border border-white/[0.1] bg-white/[0.03] px-2 py-1 text-zinc-100 outline-none"
+        />
+        <input
+          value={baseUrl}
+          onChange={(e) => setBaseUrl(e.target.value)}
+          placeholder="Optional OpenAI baseUrl"
+          className="min-w-[160px] flex-1 rounded-md border border-white/[0.1] bg-white/[0.03] px-2 py-1 text-zinc-100 outline-none"
+        />
+        <button
+          type="button"
+          onClick={() => void save()}
+          className="rounded-md bg-white/[0.1] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-white/[0.18] cursor-pointer"
+        >
+          Save
+        </button>
+      </div>
+      <label className="mt-2 inline-flex items-center gap-1.5 text-[11px] text-zinc-500">
+        <input type="checkbox" checked={autoDetect} onChange={(e) => setAutoDetect(e.target.checked)} />
+        Auto-detect local Ollama vision model when model field is empty
+      </label>
+    </div>
+  );
+}
+
+export function HybridSandboxSection({ onToast }: { onToast: (msg: string) => void }) {
+  const [mode, setMode] = useState<"local" | "docker" | "ssh" | "e2b">("local");
+  const [dockerImage, setDockerImage] = useState("alpine:3.20");
+  const [dockerNetwork, setDockerNetwork] = useState<"none" | "bridge">("none");
+  const [sshHostId, setSshHostId] = useState("");
+  const [e2bTemplate, setE2bTemplate] = useState("base");
+  const [health, setHealth] = useState<{ healthy?: boolean; detail?: string } | null>(null);
+
+  const loadHealth = async () => {
+    try {
+      const r = await fetch("/api/agent/sandbox/health");
+      if (r.ok) {
+        const d = await r.json();
+        setHealth(d.health || null);
+      }
+    } catch { /* ignore */ }
+  };
+
+  useEffect(() => {
+    fetch("/api/agent/sandbox/config")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.config) {
+          setMode(d.config.mode || "local");
+          setDockerImage(d.config.dockerImage || "alpine:3.20");
+          setDockerNetwork(d.config.dockerNetwork || "none");
+          setSshHostId(d.config.sshHostId || "");
+          setE2bTemplate(d.config.e2bTemplate || "base");
+        }
+      })
+      .catch(() => {});
+    void loadHealth();
+  }, []);
+
+  const save = async () => {
+    const r = await fetch("/api/agent/sandbox/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        config: { mode, dockerImage: dockerImage.trim(), dockerNetwork, sshHostId: sshHostId.trim(), e2bTemplate: e2bTemplate.trim() },
+      }),
+    });
+    if (r.ok) {
+      onToast(`Sandbox mode set to ${mode}`);
+      await loadHealth();
+    }
+  };
+
+  return (
+    <div className="mt-5 border-t border-white/[0.08] pt-4">
+      <div className="flex items-center justify-between">
+        <div className="setting-section-title flex items-center gap-1.5">
+          <Box size={13} /> Hybrid Sandbox Runtime (Local / Docker / SSH / E2B)
+        </div>
+        {health && (
+          <span className={`font-mono text-[10px] ${health.healthy ? "text-emerald-400" : "text-amber-300"}`}>
+            {health.healthy ? "● Ready" : "○ Check setup"}
+          </span>
+        )}
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-2 text-[12px]">
+        <select
+          value={mode}
+          onChange={(e) => setMode(e.target.value as "local" | "docker" | "ssh" | "e2b")}
+          className="rounded-md border border-white/[0.1] bg-[#141418] px-2 py-1 text-zinc-200 outline-none"
+        >
+          <option value="local">local</option>
+          <option value="docker">docker</option>
+          <option value="ssh">ssh</option>
+          <option value="e2b">e2b</option>
+        </select>
+        {mode === "docker" && (
+          <>
+            <input
+              value={dockerImage}
+              onChange={(e) => setDockerImage(e.target.value)}
+              placeholder="alpine:3.20"
+              className="w-36 rounded-md border border-white/[0.1] bg-white/[0.03] px-2 py-1 font-mono text-zinc-100 outline-none"
+            />
+            <select
+              value={dockerNetwork}
+              onChange={(e) => setDockerNetwork(e.target.value as "none" | "bridge")}
+              className="rounded-md border border-white/[0.1] bg-[#141418] px-2 py-1 text-zinc-200 outline-none"
+            >
+              <option value="none">network: none</option>
+              <option value="bridge">network: bridge</option>
+            </select>
+          </>
+        )}
+        {mode === "ssh" && (
+          <input
+            value={sshHostId}
+            onChange={(e) => setSshHostId(e.target.value)}
+            placeholder="SSH host ID"
+            className="w-40 rounded-md border border-white/[0.1] bg-white/[0.03] px-2 py-1 font-mono text-zinc-100 outline-none"
+          />
+        )}
+        {mode === "e2b" && (
+          <input
+            value={e2bTemplate}
+            onChange={(e) => setE2bTemplate(e.target.value)}
+            placeholder="base"
+            className="w-36 rounded-md border border-white/[0.1] bg-white/[0.03] px-2 py-1 font-mono text-zinc-100 outline-none"
+          />
+        )}
+        <button
+          type="button"
+          onClick={() => void save()}
+          className="rounded-md bg-white/[0.1] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-white/[0.18] cursor-pointer"
+        >
+          Apply
+        </button>
+      </div>
+      {health?.detail && <div className="mt-1 font-mono text-[10px] text-zinc-500">{health.detail}</div>}
+    </div>
+  );
+}
+
+type SavedLoginRow = {
+  id: string;
+  label: string;
+  allowedOrigins: string[];
+  authType: string;
+  maskedPreview: string;
+};
+
+export function SavedLoginsSection({ onToast }: { onToast: (msg: string) => void }) {
+  const [logins, setLogins] = useState<SavedLoginRow[]>([]);
+  const [label, setLabel] = useState("");
+  const [origin, setOrigin] = useState("");
+  const [authType, setAuthType] = useState<"bearer" | "cookie" | "basic" | "header">("bearer");
+  const [secret, setSecret] = useState("");
+
+  const load = async () => {
+    try {
+      const r = await fetch("/api/agent/saved-logins");
+      if (r.ok) {
+        const d = await r.json();
+        if (Array.isArray(d.logins)) setLogins(d.logins);
+      }
+    } catch { /* ignore */ }
+  };
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  const add = async () => {
+    if (!label.trim() || !origin.trim() || !secret.trim()) return;
+    const r = await fetch("/api/agent/saved-logins", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        label: label.trim(),
+        allowedOrigins: [origin.trim()],
+        authType,
+        secret: secret.trim(),
+      }),
+    });
+    if (r.ok) {
+      setLabel("");
+      setOrigin("");
+      setSecret("");
+      onToast("Origin-locked login saved (encrypted)");
+      await load();
+    } else {
+      const d = await r.json().catch(() => ({}));
+      onToast(String(d.error || "Failed to save login"));
+    }
+  };
+
+  const remove = async (id: string) => {
+    await fetch(`/api/agent/saved-logins?id=${encodeURIComponent(id)}`, { method: "DELETE" });
+    await load();
+  };
+
+  return (
+    <div className="mt-5 border-t border-white/[0.08] pt-4">
+      <div className="setting-section-title flex items-center gap-1.5">
+        <Lock size={13} /> Saved Logins Vault (Origin-Locked &amp; Auto-Redacted)
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-2 text-[12px]">
+        <input
+          value={label}
+          onChange={(e) => setLabel(e.target.value)}
+          placeholder="Staging API"
+          className="w-28 rounded-md border border-white/[0.1] bg-white/[0.03] px-2 py-1 text-zinc-100 outline-none"
+        />
+        <input
+          value={origin}
+          onChange={(e) => setOrigin(e.target.value)}
+          placeholder="https://api.example.com"
+          className="min-w-[160px] flex-1 rounded-md border border-white/[0.1] bg-white/[0.03] px-2 py-1 font-mono text-zinc-100 outline-none"
+        />
+        <select
+          value={authType}
+          onChange={(e) => setAuthType(e.target.value as "bearer" | "cookie" | "basic" | "header")}
+          className="rounded-md border border-white/[0.1] bg-[#141418] px-2 py-1 text-zinc-200 outline-none"
+        >
+          <option value="bearer">bearer</option>
+          <option value="cookie">cookie</option>
+          <option value="header">header</option>
+          <option value="basic">basic</option>
+        </select>
+        <input
+          type="password"
+          value={secret}
+          onChange={(e) => setSecret(e.target.value)}
+          placeholder="Token / Cookie"
+          className="w-36 rounded-md border border-white/[0.1] bg-white/[0.03] px-2 py-1 text-zinc-100 outline-none"
+        />
+        <button
+          type="button"
+          onClick={() => void add()}
+          className="inline-flex items-center gap-1 rounded-md bg-white/[0.1] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-white/[0.18] cursor-pointer"
+        >
+          <Plus size={12} /> Save
+        </button>
+      </div>
+      <div className="mt-2 divide-y divide-white/[0.05] text-[12px]">
+        {logins.map((l) => (
+          <div key={l.id} className="flex items-center justify-between gap-2 py-1.5">
+            <div className="min-w-0">
+              <span className="font-medium text-zinc-100">{l.label}</span>
+              <span className="ml-2 font-mono text-[10px] text-zinc-500">
+                {l.authType} · {l.allowedOrigins.join(", ")} · {l.maskedPreview}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void remove(l.id)}
+              className="border-0 bg-transparent text-zinc-500 hover:text-red-300 cursor-pointer"
+            >
+              <Trash2 size={12} />
+            </button>
           </div>
         ))}
       </div>
