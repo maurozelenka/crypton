@@ -4151,5 +4151,21 @@
         "tools": true,
         "bestPick": false,
         "family": "qwen"
+    },
+    {
+        "name": "hf.co/mradermacher/Gemma-4-12B-it-AEON-Abliterated-K4-BF16-GGUF:Q4_K_M",
+        "label": "Gemma-4-12B-it-AEON-Abliterated-K4-BF16",
+        "rawName": "Gemma-4-12B-it-AEON-Abliterated-K4-BF16-GGUF",
+        "params": "12B",
+        "size": 7.4,
+        "ram": 16,
+        "ugi": null,
+        "score": 82,
+        "answers": "",
+        "thinking": false,
+        "vision": false,
+        "tools": true,
+        "bestPick": false,
+        "family": "gemma"
     }
 ]
