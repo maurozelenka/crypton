@@ -4167,5 +4167,53 @@
         "tools": true,
         "bestPick": false,
         "family": "gemma"
+    },
+    {
+        "name": "hf.co/mradermacher/qwen2.5-7b-abliterated-by-zach0028-GGUF:Q4_K_M",
+        "label": "qwen2.5-7b-abliterated-by-zach0028",
+        "rawName": "qwen2.5-7b-abliterated-by-zach0028-GGUF",
+        "params": "7B",
+        "size": 4.3,
+        "ram": 8,
+        "ugi": null,
+        "score": 82,
+        "answers": "",
+        "thinking": false,
+        "vision": false,
+        "tools": false,
+        "bestPick": false,
+        "family": "qwen"
+    },
+    {
+        "name": "hf.co/mradermacher/Llama_3.x_70b_Nemotron-L3.3_abliterated_fusion_v2-GGUF:Q4_K_M",
+        "label": "Llama_3.x_70b_Nemotron-L3.3_abliterated_fusion_v2",
+        "rawName": "Llama_3.x_70b_Nemotron-L3.3_abliterated_fusion_v2-GGUF",
+        "params": "GGUF",
+        "size": 4.8,
+        "ram": 8,
+        "ugi": null,
+        "score": 82,
+        "answers": "",
+        "thinking": false,
+        "vision": false,
+        "tools": false,
+        "bestPick": false,
+        "family": "mistral"
+    },
+    {
+        "name": "hf.co/mradermacher/gemma-4-31B-it-uncensored-heretic-i1-GGUF:Q4_K_M",
+        "label": "gemma-4-31B-it-uncensored-heretic-i1",
+        "rawName": "gemma-4-31B-it-uncensored-heretic-i1-GGUF",
+        "params": "31B",
+        "size": 19.2,
+        "ram": 32,
+        "ugi": null,
+        "score": 82,
+        "answers": "",
+        "thinking": false,
+        "vision": false,
+        "tools": true,
+        "bestPick": false,
+        "family": "gemma"
     }
 ]
