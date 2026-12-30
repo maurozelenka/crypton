@@ -4382,5 +4382,22 @@
         "bestPick":  false,
         "context":  "1M",
         "family":  "ling"
+    },
+    {
+        "name":  "hf.co/aimlapi/GLM-5.4-Uncensored-Abliterated-GGUF:IQ1_M",
+        "label":  "GLM 5.4 Uncensored Abliterated (IQ1_M)",
+        "rawName":  "GLM-5.4-Uncensored-GSQ-RCO-IQ1_M",
+        "params":  "MoE",
+        "size":  185,
+        "ram":  256,
+        "ugi":  null,
+        "score":  95,
+        "answers":  "",
+        "thinking":  true,
+        "vision":  false,
+        "tools":  true,
+        "bestPick":  false,
+        "context":  "200K",
+        "family":  "glm"
     }
 ]
