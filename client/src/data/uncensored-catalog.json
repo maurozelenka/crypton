@@ -4365,5 +4365,22 @@
         "bestPick":  false,
         "context":  "128K",
         "family":  "deepseek"
+    },
+    {
+        "name":  "hf.co/aimlapi/Ling-3.3-flash-Uncensored-Abliterated-GGUF:IQ2_XXS",
+        "label":  "Ling 3.3 Flash 560B Uncensored (IQ2_XXS, prox.)",
+        "rawName":  "Ling-3.3-flash-Uncensored-Abliterated-IQ2_XXS",
+        "params":  "560B-A25B",
+        "size":  175,
+        "ram":  256,
+        "ugi":  null,
+        "score":  93,
+        "answers":  "",
+        "thinking":  false,
+        "vision":  true,
+        "tools":  true,
+        "bestPick":  false,
+        "context":  "1M",
+        "family":  "ling"
     }
 ]
